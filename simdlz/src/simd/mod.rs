@@ -16,6 +16,7 @@ use crate::enc::{EncScratch, IndexRef};
 use crate::{Error, Isa};
 
 pub(crate) mod scalar;
+#[cfg(feature = "internal-test")]
 mod selftest;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -45,6 +46,8 @@ pub(crate) struct Kernels {
     pub(crate) dec_append: AppendFn,
     /// The replay-built dictionary index (`dict.rs`).
     pub(crate) build_replay: unsafe fn(&[u8], &[u8]) -> Vec<u32>,
+    /// The primitive self-test (feature `internal-test`).
+    #[cfg(feature = "internal-test")]
     pub(crate) selftest: unsafe fn() -> Result<u64, String>,
 }
 
@@ -222,6 +225,7 @@ macro_rules! level_entries {
             // SAFETY: forwarded caller contract.
             unsafe { $crate::dict::replay_impl::<$S>(dict, prefix) }
         }
+        #[cfg(feature = "internal-test")]
         $(#[target_feature(enable = $feat)])?
         pub(crate) unsafe fn selftest() -> Result<u64, String> {
             // SAFETY: forwarded caller contract.
@@ -242,6 +246,7 @@ macro_rules! kernels_of {
             dec_exact: $m::dec_exact,
             dec_append: $m::dec_append,
             build_replay: $m::build_replay,
+            #[cfg(feature = "internal-test")]
             selftest: $m::selftest,
         }
     };
