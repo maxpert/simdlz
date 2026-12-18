@@ -32,7 +32,7 @@ Where SIMD helps:
 - **Decoder:** SIMD does the literal and match copies and the overlapping-match shuffles, as in the C decoder. The
   speed comes from the loop structure (one contiguous `[dictionary | block]` buffer, no per-copy bound checks in
   the fast loop) rather than from wider vectors: the SIMD levels are only 1.01–1.02× faster than scalar on NEON and
-  1.05–1.11× on SSE4.2.
+  1.06–1.11× on SSE4.2.
 
 ## Supported instruction sets
 
@@ -102,14 +102,15 @@ call the functions rather than hard-coding the numbers.
 
 - **Padded `dst`** (`dst.len() >= decompressed_buffer_len(raw_len)`): the fast path. Bytes of `dst` past `raw_len`
   are scratch and unspecified afterwards.
-- **Exact-size `dst`** (`dst.len() == raw_len`): a slower, careful path that touches only `dst[..raw_len]`. Use it
-  when the destination is a slice of a larger buffer that you cannot pad.
+- **Shorter than `decompressed_buffer_len(raw_len)`** (for example exactly `raw_len`): a slower, careful path that
+  touches only `dst[..raw_len]`. Use it when the destination is a slice of a larger buffer that you cannot pad.
 - `dst` shorter than `raw_len`: `Err(OutputTooSmall)`.
 
 On error the contents of `dst` are unspecified. The `append` variants (`compress_block_append`,
 `decompress_block_append`) write into a `Vec<u8>`, never clear it, and manage their own working room.
-`DictDecompressor::decompress_block_into` always decodes in the context's own `[dictionary | block]` buffer and
-copies `raw_len` bytes out, whatever `dst.len()` is; `decompress_block_ref` skips that copy.
+With a non-empty dictionary, `DictDecompressor::decompress_block_into` decodes in the context's own
+`[dictionary | block]` buffer and copies `raw_len` bytes out, whatever `dst.len()` is (an empty dictionary takes the
+`Decompressor` paths); `decompress_block_ref` skips that copy.
 
 ```rust
 let mut dec = simdlz::Decompressor::new();
@@ -146,7 +147,7 @@ simdlz = { version = "0.1", features = ["frame"] }
 ```
 
 `simdlz::frame` wraps independent blocks in a small self-describing container: magic, version, content size,
-optional dictionary id and a content checksum (XXH3-64). `frame::compress(src, dict, &opts)` and
+optional dictionary id and a content checksum (both the low 32 bits of XXH3-64). `frame::compress(src, dict, &opts)` and
 `frame::decompress(src, dict, max_size)` handle content larger than one block; `max_size` caps the allocation that
 a hostile header can ask for. Use it when you have no framing of your own and want integrity checking. Without it,
 you store the block length and `raw_len` yourself.
@@ -157,9 +158,10 @@ you store the block length and `raw_len` yourself.
   panics, never loops without progress and never writes outside the destination. Every size and parameter is
   validated: empty or oversize input, an oversize dictionary, a small destination and bad training parameters are
   all errors.
-- `unsafe` is confined to the SIMD kernels, the encoder and decode loops that call them, and the dispatch glue.
-  Each `unsafe` block carries a `// SAFETY:` comment naming the bound that covers it. The frame, the trainer and the
-  validation of every input are safe Rust.
+- `unsafe` is confined to the SIMD kernels and the code that drives them: the encoder, the decode loops (including
+  RLE literal expansion), the replay build of the encoder-dictionary index, and the dispatch glue. Every `unsafe`
+  block carries a `// SAFETY:` comment. The frame, the dictionary trainer (`train_dictionary`) and the validation of
+  every input are safe Rust.
 - Decoders are tested against a reference model, against each other across ISAs, and with mutated input
   (truncation, bit flips) with canaries around every buffer.
 - **A decoder is not an integrity check.** A damaged block can decode without error to wrong bytes: the 8-byte block
@@ -176,12 +178,12 @@ other work, so differences of a few percent are noise; expect the ratios, not ab
 
 | Time, simdlz / reference | Apple M-series laptop (NEON) | Intel Ivy Bridge laptop (SSE4.2) |
 |---|---|---|
-| Decode with a dictionary into a slice, vs ZXC (C) | 0.91 – 0.99 | 0.97 – 1.09 |
+| Decode with a dictionary into a slice, vs ZXC (C) | 0.91 – 1.00 | 0.97 – 1.09 |
 | Decode without a dictionary into a padded `dst`, vs ZXC (C) | 0.77 – 0.92 | 0.98 – 1.05 |
 | Encode with a dictionary, vs LZ4 (C) with a dictionary | 0.48 – 0.92 | 0.70 – 1.01 |
 | Encode without a dictionary, vs LZ4 (C) | 0.24 – 1.22 | 0.52 – 1.52 |
 
-- Decode is at parity with the C ZXC decoder, through a safe, bounds-checked API. `decompress_block_ref` also
+- Decode is within about 10% of the C ZXC decoder on Intel and faster on Apple, through a safe, bounds-checked API. `decompress_block_ref` also
   skips the copy-out.
 - The LZ4 encode ranges are wide because LZ4's speed varies more across corpora than simdlz's does.
 - The Apple figures come from an earlier revision of the codec than the Intel figures.

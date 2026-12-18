@@ -1017,3 +1017,193 @@ fn rustdoc_scan_self_check() {
     assert!(word_at("use option a here", 4, 8));
     assert!(!word_at("option and", 0, 8));
 }
+
+/// The text of every comment (`//`, `///`, `//!`, `/* */`) and every string literal's contents
+/// in `s`, one entry per comment or literal: (1-based line, text). Char literals are skipped.
+fn comments_and_strings(s: &str) -> Vec<(usize, String)> {
+    let b: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut line = 1;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let n = b.get(i + 1).copied();
+        let start_line = line;
+        if c == '\n' {
+            line += 1;
+            i += 1;
+        } else if c == '/' && n == Some('/') {
+            let from = i;
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+            out.push((start_line, b[from..i].iter().collect()));
+        } else if c == '/' && n == Some('*') {
+            let from = i;
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == '\n' {
+                    line += 1;
+                }
+                if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push((start_line, b[from..i.min(b.len())].iter().collect()));
+        } else if c == 'r'
+            && (n == Some('"')
+                || (n == Some('#') && b.get(i + 2).is_some_and(|&x| x == '"' || x == '#')))
+            && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+        {
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while b[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            j += 1;
+            let from = j;
+            let mut end = b.len();
+            while j < b.len() {
+                if b[j] == '\n' {
+                    line += 1;
+                }
+                if b[j] == '"' && (0..hashes).all(|k| b.get(j + 1 + k) == Some(&'#')) {
+                    end = j;
+                    j += 1 + hashes;
+                    break;
+                }
+                j += 1;
+            }
+            out.push((start_line, b[from..end].iter().collect()));
+            i = j;
+        } else if c == '"' {
+            i += 1;
+            let from = i;
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' {
+                    i += 1;
+                }
+                if b.get(i) == Some(&'\n') {
+                    line += 1;
+                }
+                i += 1;
+            }
+            out.push((start_line, b[from..i.min(b.len())].iter().collect()));
+            i += 1;
+        } else if c == '\'' && (n == Some('\\') || b.get(i + 2) == Some(&'\'')) {
+            i += 1;
+            while i < b.len() && b[i] != '\'' {
+                if b[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Leak words found in `text` (comment or string content): project and machine names, paths,
+/// host names and design-history labels. Whole-word where the word is short ("poc" must not
+/// match "epochs"); case-insensitive.
+fn leak_words(text: &str) -> Vec<String> {
+    // FORMAT.md itself may be named (lib.rs does, across a line break); DESIGN.md may not.
+    let t = text.to_lowercase();
+    // Substrings that are never part of an innocent word.
+    const SUBSTR: &[&str] = &[
+        "gluon",
+        "pocx86",
+        "pocfinal",
+        "zport",
+        "/users/",
+        "sibte",
+        "examplehost",
+        "192.168.",
+        "design.md",
+        "§",
+    ];
+    // Whole words only.
+    const WORDS: &[&str] = &["poc", "option a", "s3e", "v14", "v15"];
+    let mut hits = Vec::new();
+    for n in SUBSTR {
+        if t.contains(n) {
+            hits.push(n.to_string());
+        }
+    }
+    for n in WORDS {
+        let mut from = 0;
+        while let Some(k) = t[from..].find(n) {
+            let at = from + k;
+            if word_at(&t, at, n.len()) {
+                hits.push(n.to_string());
+                break;
+            }
+            from = at + n.len();
+        }
+    }
+    hits
+}
+
+/// Review round 3: the R10 scan reads doc comments only, so plain `//` comments and string
+/// literals in the shipped sources escaped it. Every comment and string in `src/**/*.rs` is
+/// scanned for the same words (project and machine names, `/Users/`, host names, `POC` as a
+/// whole word, design-history labels).
+#[test]
+fn shipped_sources_have_no_leak_words_in_comments_or_strings() {
+    let mut bad = Vec::new();
+    let mut scanned = 0;
+    for (p, src) in src_files() {
+        let file = p
+            .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+            .display()
+            .to_string();
+        for (line, text) in comments_and_strings(&src) {
+            scanned += 1;
+            let hits = leak_words(&text);
+            if !hits.is_empty() {
+                let snippet: String = text.chars().take(100).collect();
+                bad.push(format!("{file}:{line}: {hits:?} in `{snippet}`"));
+            }
+        }
+    }
+    assert!(scanned > 200, "scanned {scanned} comments: scan broken?");
+    assert!(
+        bad.is_empty(),
+        "leak words in comments or strings ({}):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// The leak scan's extractor and word matching work.
+#[test]
+fn leak_scan_self_check() {
+    let src = "let a = 1; // POC here\n/* gluon\n x */ let s = \"/Users/x\"; let r = r#\"carbon\"#;\n'a';";
+    let got = comments_and_strings(src);
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(got[0].0, 1);
+    assert_eq!(got[1].0, 2);
+    assert_eq!(got[2].0, 3);
+    assert_eq!(leak_words("// crate / POC cycles"), ["poc"]);
+    assert_eq!(leak_words("// Poc."), ["poc"]);
+    assert!(leak_words("// epochs and pocket").is_empty());
+    assert!(leak_words("// the block format is specified in FORMAT.md").is_empty());
+    assert_eq!(leak_words("// DESIGN.md"), ["design.md"]);
+    assert!(!leak_words("// see GLUON").is_empty());
+    assert!(!leak_words("// on host examplehost").is_empty());
+    assert!(!leak_words("// §4").is_empty());
+}

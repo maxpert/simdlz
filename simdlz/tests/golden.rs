@@ -5,7 +5,7 @@
 //! - D3 reference encoder blocks of synthetic inputs (`blocks.bin`): every decode entry, every ISA.
 //! - E1 encoder digests: every encode entry, every ISA, no dictionary / freq3 index
 //!   (`EncoderDict::new`) / replay index (`train_encoder_dictionary`), fresh and reloaded
-//!   (`to_bytes`/`from_bytes`). Pins G4 (DESIGN.md §3) and the §7 Decision's two index paths.
+//!   (`to_bytes`/`from_bytes`). Pins G4 (DESIGN.md §3) and the two index build paths of DESIGN.md §7.
 //! - T1 trainer digests (`train_dictionary`, `train_dictionary_with`).
 //! - Review round 2: R5 (a `max_size` below the segment size trains: the segment is clamped to
 //!   `max_size`), R6 (`train_encoder_dictionary_with`, `Compressor::with_level`).
