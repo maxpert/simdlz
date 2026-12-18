@@ -135,7 +135,11 @@ pub fn train_dictionary_with(samples: &[&[u8]], params: &TrainParams) -> Result<
 
 /// Trains a dictionary and builds its encoder index by replaying `samples` (DESIGN.md §7,
 /// option A, replay path).
-pub fn train_encoder_dictionary(samples: &[&[u8]], max_size: usize, level: Level) -> Result<EncoderDict, Error> {
+pub fn train_encoder_dictionary(
+    samples: &[&[u8]],
+    max_size: usize,
+    level: Level,
+) -> Result<EncoderDict, Error> {
     unimplemented!()
 }
 
@@ -237,11 +241,21 @@ impl Compressor {
         unimplemented!()
     }
     /// Writes one block to `dst[..n]` and returns `n`. Bytes of `dst` past `n` are unspecified.
-    pub fn compress_block_into(&mut self, src: &[u8], dict: Option<&EncoderDict>, dst: &mut [u8]) -> Result<usize, Error> {
+    pub fn compress_block_into(
+        &mut self,
+        src: &[u8],
+        dict: Option<&EncoderDict>,
+        dst: &mut [u8],
+    ) -> Result<usize, Error> {
         unimplemented!()
     }
     /// Appends one block to `out` (never clears it) and returns its length.
-    pub fn compress_block_append(&mut self, src: &[u8], dict: Option<&EncoderDict>, out: &mut Vec<u8>) -> Result<usize, Error> {
+    pub fn compress_block_append(
+        &mut self,
+        src: &[u8],
+        dict: Option<&EncoderDict>,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, Error> {
         unimplemented!()
     }
     /// The context's instruction set.
@@ -278,7 +292,12 @@ impl Decompressor {
         unimplemented!()
     }
     /// Appends exactly `raw_len` decoded bytes to `out`.
-    pub fn decompress_block_append(&mut self, src: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn decompress_block_append(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         unimplemented!()
     }
     /// Binds this context to a dictionary.
@@ -394,7 +413,11 @@ pub mod frame {
     }
 
     /// Compresses `src` into one frame.
-    pub fn compress(src: &[u8], dict: Option<&EncoderDict>, opts: &FrameOptions) -> Result<Vec<u8>, Error> {
+    pub fn compress(
+        src: &[u8],
+        dict: Option<&EncoderDict>,
+        opts: &FrameOptions,
+    ) -> Result<Vec<u8>, Error> {
         unimplemented!()
     }
 
@@ -444,7 +467,12 @@ pub mod __internal {
         unimplemented!()
     }
     /// [`crate::train_encoder_dictionary`] with the replay index built on `k`.
-    pub fn train_encoder_dictionary(samples: &[&[u8]], max_size: usize, level: Level, k: KernelSet) -> Result<EncoderDict, Error> {
+    pub fn train_encoder_dictionary(
+        samples: &[&[u8]],
+        max_size: usize,
+        level: Level,
+        k: KernelSet,
+    ) -> Result<EncoderDict, Error> {
         unimplemented!()
     }
     /// Primitive self-test of `k` against scalar; the number of cases checked.

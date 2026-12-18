@@ -1,0 +1,506 @@
+//! G1 (DESIGN.md §3): no public call panics, for any arguments and any input bytes.
+//!
+//! - Arguments: empty and oversize inputs, oversize dictionaries, small destinations, bad
+//!   `TrainParams`, unavailable ISAs, huge lengths (no allocation from an untrusted length).
+//! - Bytes: random and hostile blocks into every decode entry on every ISA, compared with the
+//!   FORMAT.md §1 model (`Ok` exactly when the model accepts, with its bytes), and mutants of
+//!   valid blocks (hand-built, POC encoder blocks, random programs).
+//!
+//! Seeds: `SIMDLZ_SEEDS` (default 1,500 per test), `SIMDLZ_SEED` replays one; every failure
+//! prints its seed.
+
+mod common;
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use common::api::{assert_matches_model, isas, mutate, seeds, Decoders, ALL_ISAS};
+use common::format::{model_decode, plan, raw_block, reseal_len, seal};
+use common::golden::{self, spec_dict_bytes};
+use common::inputs::{gen, Rng};
+use common::vectors::{self, dict_bytes, random_program};
+use simdlz::{
+    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, Level, TrainParams,
+    MAX_BLOCK_SIZE, MAX_DICT_SIZE,
+};
+
+fn no_panic<T>(ctx: &str, f: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            panic!("{ctx}: PANIC (G1): {msg}")
+        }
+    }
+}
+
+// ------------------------------------------------------------------ arguments
+
+#[test]
+fn compress_arguments() {
+    let big = vec![7u8; MAX_BLOCK_SIZE + 1];
+    let ed = EncoderDict::new(b"some dictionary bytes", Level::Default).unwrap();
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        for dict in [None, Some(&ed)] {
+            let mut dst = vec![0u8; simdlz::max_compressed_len(MAX_BLOCK_SIZE + 1)];
+            assert_eq!(
+                c.compress_block_into(&[], dict, &mut dst),
+                Err(Error::EmptyInput)
+            );
+            assert_eq!(
+                c.compress_block_into(&big, dict, &mut dst),
+                Err(Error::InputTooLarge)
+            );
+            let mut out = vec![1u8, 2, 3];
+            assert_eq!(
+                c.compress_block_append(&[], dict, &mut out),
+                Err(Error::EmptyInput)
+            );
+            assert_eq!(
+                c.compress_block_append(&big, dict, &mut out),
+                Err(Error::InputTooLarge)
+            );
+            assert_eq!(out, vec![1u8, 2, 3], "append changed out on error");
+            assert_eq!(
+                c.compress_block_into(b"hello", dict, &mut []),
+                Err(Error::OutputTooSmall)
+            );
+            assert_eq!(
+                c.compress_block_into(&gen("random", 1, 100), dict, &mut [0u8; 50]),
+                Err(Error::OutputTooSmall)
+            );
+        }
+        assert_eq!(c.reserve(MAX_BLOCK_SIZE + 1), Err(Error::InputTooLarge));
+        assert!(c.reserve(usize::MAX).is_err());
+        assert_eq!(c.reserve(MAX_BLOCK_SIZE), Ok(()));
+    }
+    assert_eq!(simdlz::block::compress(&[]), Err(Error::EmptyInput));
+    assert_eq!(simdlz::block::compress(&big), Err(Error::InputTooLarge));
+    assert_eq!(
+        simdlz::block::compress_into(&[], &mut [0u8; 64]),
+        Err(Error::EmptyInput)
+    );
+    assert_eq!(
+        simdlz::block::compress_into(&big, &mut vec![0u8; 70_000]),
+        Err(Error::InputTooLarge)
+    );
+    assert_eq!(
+        simdlz::block::compress_into(b"x", &mut []),
+        Err(Error::OutputTooSmall)
+    );
+    // max_compressed_len never panics (const fn on any usize).
+    for n in [
+        0usize,
+        1,
+        MAX_BLOCK_SIZE,
+        MAX_BLOCK_SIZE + 1,
+        usize::MAX / 2,
+        usize::MAX,
+    ] {
+        no_panic(&format!("max_compressed_len({n})"), || {
+            simdlz::max_compressed_len(n)
+        });
+    }
+}
+
+#[test]
+fn decompress_arguments() {
+    let block = simdlz::block::compress(b"hello hello hello hello").unwrap();
+    let empty = Dict::new(&[]).unwrap();
+    for isa in isas() {
+        let mut d = Decompressor::with_isa(isa).unwrap();
+        assert_eq!(
+            d.decompress_block_into(&block, &mut []),
+            Err(Error::EmptyInput)
+        );
+        assert_eq!(
+            d.decompress_block_into(&block, &mut vec![0u8; MAX_BLOCK_SIZE + 1]),
+            Err(Error::InputTooLarge)
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            d.decompress_block_append(&block, 0, &mut out),
+            Err(Error::EmptyInput)
+        );
+        assert_eq!(
+            d.decompress_block_append(&block, MAX_BLOCK_SIZE + 1, &mut out),
+            Err(Error::InputTooLarge)
+        );
+        // A huge raw_len must be rejected before any allocation is sized from it.
+        assert_eq!(
+            d.decompress_block_append(&block, usize::MAX, &mut out),
+            Err(Error::InputTooLarge)
+        );
+        assert!(out.is_empty());
+        assert_eq!(d.reserve(MAX_BLOCK_SIZE + 1), Err(Error::InputTooLarge));
+        assert!(d.reserve(usize::MAX).is_err());
+        assert_eq!(
+            d.decompress_block_into(&[], &mut [0u8; 23]),
+            Err(Error::BadHeader)
+        );
+        let mut dd = DictDecompressor::with_isa(&empty, isa).unwrap();
+        assert_eq!(
+            dd.decompress_block_ref(&block, 0).err(),
+            Some(Error::EmptyInput)
+        );
+        assert_eq!(
+            dd.decompress_block_ref(&block, MAX_BLOCK_SIZE + 1).err(),
+            Some(Error::InputTooLarge)
+        );
+        assert_eq!(
+            dd.decompress_block_ref(&block, usize::MAX).err(),
+            Some(Error::InputTooLarge)
+        );
+        assert_eq!(
+            dd.decompress_block_into(&block, &mut []),
+            Err(Error::EmptyInput)
+        );
+        assert!(dd.reserve(usize::MAX).is_err());
+    }
+    assert_eq!(simdlz::block::decompress(&block, 0), Err(Error::EmptyInput));
+    assert_eq!(
+        simdlz::block::decompress(&block, usize::MAX),
+        Err(Error::InputTooLarge)
+    );
+    assert_eq!(
+        simdlz::block::decompress_into(&block, &mut []),
+        Err(Error::EmptyInput)
+    );
+}
+
+#[test]
+fn dictionary_arguments() {
+    let big = vec![1u8; MAX_DICT_SIZE + 1];
+    assert_eq!(Dict::new(&big).err(), Some(Error::DictTooLarge));
+    assert_eq!(
+        EncoderDict::new(&big, Level::Default).err(),
+        Some(Error::DictTooLarge)
+    );
+    assert!(Dict::new(&big[..MAX_DICT_SIZE]).is_ok());
+    assert!(EncoderDict::new(&big[..MAX_DICT_SIZE], Level::Default).is_ok());
+    assert!(Dict::new(&[]).is_ok());
+    assert!(EncoderDict::new(&[], Level::Default).is_ok());
+    let s = [&b"sample one, sample two"[..], b"another sample"];
+    // max_size in 1..=MAX_DICT_SIZE (DESIGN.md §7). Which variant 0 and 65,536 give is not
+    // named: InvalidParams or DictTooLarge.
+    for m in [0usize, MAX_DICT_SIZE + 1, usize::MAX] {
+        let e = simdlz::train_dictionary(&s, m).err();
+        assert!(
+            matches!(e, Some(Error::InvalidParams) | Some(Error::DictTooLarge)),
+            "train_dictionary max_size {m}: {e:?}"
+        );
+        let e = simdlz::train_encoder_dictionary(&s, m, Level::Default).err();
+        assert!(
+            matches!(e, Some(Error::InvalidParams) | Some(Error::DictTooLarge)),
+            "train_encoder_dictionary max_size {m}: {e:?}"
+        );
+        let e = TrainParams::new(m).err();
+        assert!(
+            matches!(e, Some(Error::InvalidParams) | Some(Error::DictTooLarge)),
+            "TrainParams::new({m}): {e:?}"
+        );
+    }
+}
+
+#[test]
+fn train_params_validate() {
+    let p = || TrainParams::new(4096).unwrap();
+    // step >= 1; a k-mer of 0 is meaningless; segment >= k-mer (defaults: segment 1024, k-mer 7).
+    assert_eq!(p().step(0).err(), Some(Error::InvalidParams));
+    assert_eq!(p().kmer(0).err(), Some(Error::InvalidParams));
+    assert_eq!(
+        p().segment(6).err(),
+        Some(Error::InvalidParams),
+        "segment below the default k-mer 7"
+    );
+    assert_eq!(
+        p().kmer(1025).err(),
+        Some(Error::InvalidParams),
+        "k-mer above the default segment 1024"
+    );
+    assert_eq!(p().segment(0).err(), Some(Error::InvalidParams));
+    assert!(p().segment(7).is_ok());
+    // Huge values: Err, or Ok and then training neither panics nor allocates without bound.
+    let samples: Vec<Vec<u8>> = (0..20).map(|i| gen("json", i, 3000)).collect();
+    let refs: Vec<&[u8]> = samples.iter().map(|v| &v[..]).collect();
+    for (name, r) in [
+        ("segment(MAX)", p().segment(usize::MAX)),
+        ("step(MAX)", p().step(usize::MAX)),
+        ("kmer(MAX)", p().kmer(usize::MAX)),
+        ("segment(1<<40)", p().segment(1 << 40)),
+        ("step(1<<40)", p().step(1 << 40)),
+        ("kmer(8)", p().kmer(8)),
+        ("kmer(9)", p().kmer(9)),
+        ("kmer(64)", p().kmer(64)),
+    ] {
+        if let Ok(params) = r {
+            let out = no_panic(name, || simdlz::train_dictionary_with(&refs, &params));
+            if let Ok(d) = out {
+                assert!(
+                    d.len() <= 4096,
+                    "{name}: dictionary of {} bytes > max_size",
+                    d.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn trainer_hostile_samples() {
+    let ff = vec![0xFFu8; 70_000];
+    let one = [0u8];
+    let cases: Vec<(&str, Vec<&[u8]>)> = vec![
+        ("no samples", vec![]),
+        ("empty samples", vec![&[][..]; 10]),
+        ("one byte", vec![&one[..]]),
+        ("all ff", vec![&ff[..]]),
+        ("many one-byte samples", vec![&one[..]; 5000]),
+    ];
+    for (name, s) in &cases {
+        for m in [1usize, 7, 1024, MAX_DICT_SIZE] {
+            let r = no_panic(&format!("train_dictionary {name} {m}"), || {
+                simdlz::train_dictionary(s, m)
+            });
+            if let Ok(d) = r {
+                assert!(d.len() <= m, "{name}: {} bytes > max_size {m}", d.len());
+            }
+            let r = no_panic(&format!("train_encoder_dictionary {name} {m}"), || {
+                simdlz::train_encoder_dictionary(s, m, Level::Default)
+            });
+            if let Ok(ed) = r {
+                assert!(ed.as_bytes().len() <= m);
+            }
+        }
+    }
+}
+
+#[test]
+fn unavailable_isa_is_an_error() {
+    let d = Dict::new(b"dict").unwrap();
+    for isa in ALL_ISAS {
+        if isa.is_available() {
+            assert_eq!(Compressor::with_isa(isa).unwrap().isa(), isa);
+            assert_eq!(Decompressor::with_isa(isa).unwrap().isa(), isa);
+            assert_eq!(DictDecompressor::with_isa(&d, isa).unwrap().isa(), isa);
+        } else {
+            assert_eq!(
+                Compressor::with_isa(isa).err(),
+                Some(Error::IsaUnavailable(isa))
+            );
+            assert_eq!(
+                Decompressor::with_isa(isa).err(),
+                Some(Error::IsaUnavailable(isa))
+            );
+            assert_eq!(
+                DictDecompressor::with_isa(&d, isa).err(),
+                Some(Error::IsaUnavailable(isa))
+            );
+        }
+    }
+    assert!(Isa::Scalar.is_available());
+}
+
+// ------------------------------------------------------------------ hostile bytes
+
+/// Random byte strings, three in four with a sealed header of a random type and a consistent
+/// `comp_len`, against random `raw_len` (edges included) and dictionaries.
+#[test]
+fn random_bytes_into_every_decode_entry() {
+    let dicts: Vec<Vec<u8>> = ["none", "one", "small", "synth64k"]
+        .iter()
+        .map(|d| dict_bytes(d))
+        .collect();
+    let mut ds: Vec<Decoders> = isas().into_iter().map(Decoders::new).collect();
+    for seed in seeds(1500) {
+        let mut r = Rng::new(seed ^ 0xB10C);
+        let len = match r.below(4) {
+            0 => r.range(0, 16),
+            1 => r.range(8, 80),
+            2 => r.range(8, 600),
+            _ => r.range(8, 5000),
+        };
+        let mut b = vec![0u8; len];
+        r.fill(&mut b);
+        if r.below(4) != 0 && b.len() >= 20 {
+            b[0] = [0, 1, 1, 1, r.byte()][r.below(5) as usize];
+            b[1] = 0;
+            b[2] = 0;
+            if b[0] == 1 && r.below(2) == 0 {
+                // Plausible fixed part: small counts, valid encodings.
+                b[8..12].copy_from_slice(&(r.below(40) as u32).to_le_bytes());
+                b[12..16].copy_from_slice(&(r.below(200) as u32).to_le_bytes());
+                b[16] = r.below(2) as u8;
+                b[17] = 0;
+                b[18] = 0;
+                b[19] = r.below(2) as u8;
+            }
+            reseal_len(&mut b);
+        }
+        let raw_len = match r.below(6) {
+            0 => 1,
+            1 => r.range(1, 64),
+            2 => r.range(1, 4096),
+            3 => MAX_BLOCK_SIZE,
+            4 => len.saturating_sub(8).max(1),
+            _ => r.range(1, MAX_BLOCK_SIZE),
+        };
+        let dict = &dicts[r.below(dicts.len() as u64) as usize];
+        let model = model_decode(&b, dict, raw_len);
+        for d in ds.iter_mut() {
+            let ctx = format!("seed {seed} ({:?}, {len} B, raw_len {raw_len}, dict {} B); replay with SIMDLZ_SEED={seed}", d.isa, dict.len());
+            let res = no_panic(&ctx, || d.run(&b, dict, raw_len, false, &ctx));
+            assert_matches_model(&res, &model, &ctx);
+        }
+    }
+}
+
+/// The valid blocks the mutants start from: D1, POC encoder blocks, random programs.
+fn bases() -> Vec<(Vec<u8>, Vec<u8>, usize)> {
+    let mut v: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new(); // block, dict, raw_len
+    for x in vectors::d1() {
+        if x.raw_len <= 4096 {
+            v.push((x.block, dict_bytes(x.dict), x.raw_len));
+        }
+    }
+    let bin = golden::read("blocks.bin");
+    for l in golden::set("E1") {
+        if let Some((at, len)) = l.place {
+            if l.raw_len >= 32 && bin[at] == 1 {
+                v.push((
+                    bin[at..at + len].to_vec(),
+                    spec_dict_bytes(&l.dict),
+                    l.raw_len,
+                ));
+            }
+        }
+    }
+    let mut r = Rng::new(0xBA5E);
+    for i in 0..40u64 {
+        let dict = dict_bytes(["none", "one", "small", "synth64k"][(i % 4) as usize]);
+        let n = [20usize, 300, 4096][(i % 3) as usize];
+        let (ops, tail) = random_program(&mut r, dict.len(), n);
+        let (p, _) = plan(&dict, &ops, &tail, None, i % 2 == 0);
+        v.push((p.assemble(), dict, n));
+    }
+    v
+}
+
+#[test]
+fn mutants_into_every_decode_entry() {
+    let bases = bases();
+    assert!(bases.len() > 150);
+    let mut ds: Vec<Decoders> = isas().into_iter().map(Decoders::new).collect();
+    for seed in seeds(1500) {
+        let mut r = Rng::new(seed ^ 0x3017);
+        let k = r.below(bases.len() as u64) as usize;
+        let (base, dict, n) = &bases[k];
+        let mut m = mutate(&mut r, base);
+        if r.below(8) == 0 {
+            m = mutate(&mut r, &m);
+        }
+        let raw_len = match r.below(10) {
+            0 => n + 1,
+            1 => n.saturating_sub(1).max(1),
+            _ => *n,
+        };
+        let model = model_decode(&m, dict, raw_len);
+        for d in ds.iter_mut() {
+            let ctx = format!(
+                "seed {seed} (base {k}, {:?}, raw_len {raw_len}); replay with SIMDLZ_SEED={seed}",
+                d.isa
+            );
+            let res = no_panic(&ctx, || d.run(&m, dict, raw_len, false, &ctx));
+            assert_matches_model(&res, &model, &ctx);
+        }
+    }
+}
+
+/// Every single-byte change of a few small blocks (exhaustive over positions, 4 values each).
+#[test]
+fn every_byte_of_small_blocks() {
+    let mut cases: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new();
+    for x in vectors::d1().into_iter().filter(|x| {
+        [
+            "small-off8-true-rle-true",
+            "small-off8-false-rle-false",
+            "ml-escape-128",
+            "dict-small-first-byte",
+            "lits-only-rle-ff-100",
+        ]
+        .contains(&x.name.as_str())
+    }) {
+        cases.push((x.block, dict_bytes(x.dict), x.raw_len));
+    }
+    cases.push((raw_block(b"0123456789"), vec![], 10));
+    assert_eq!(cases.len(), 6);
+    let mut ds: Vec<Decoders> = isas().into_iter().map(Decoders::new).collect();
+    for (ci, (b, dict, n)) in cases.iter().enumerate() {
+        for i in 0..b.len() {
+            for v in [0u8, 1, 0x80, 0xFF, b[i] ^ 0x10] {
+                for resealed in [false, true] {
+                    let mut m = b.clone();
+                    m[i] = v;
+                    if resealed && i != 7 {
+                        seal(&mut m);
+                    }
+                    let model = model_decode(&m, dict, *n);
+                    for d in ds.iter_mut() {
+                        let ctx = format!(
+                            "case {ci} byte {i} = {v:#04x} resealed {resealed} ({:?})",
+                            d.isa
+                        );
+                        let res = no_panic(&ctx, || d.run(&m, dict, *n, false, &ctx));
+                        assert_matches_model(&res, &model, &ctx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encoded-block round trip through hostile-but-valid inputs: never a panic in the encoder.
+#[test]
+fn encoder_never_panics_on_any_input() {
+    let ed = EncoderDict::new(&dict_bytes("synth64k"), Level::Default).unwrap();
+    let mut cs: Vec<Compressor> = isas()
+        .into_iter()
+        .map(|i| Compressor::with_isa(i).unwrap())
+        .collect();
+    for seed in seeds(300) {
+        let mut r = Rng::new(seed ^ 0xE4C0);
+        let n = r.range(1, MAX_BLOCK_SIZE);
+        let mut src = vec![0u8; n];
+        // Periodic data with random periods 1..=70 and noise: overlap-heavy matches.
+        let period = r.range(1, 70);
+        let pat: Vec<u8> = (0..period).map(|_| r.byte()).collect();
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = if r.below(64) == 0 {
+                r.byte()
+            } else {
+                pat[i % period]
+            };
+        }
+        for c in cs.iter_mut() {
+            for dict in [None, Some(&ed)] {
+                let ctx = format!(
+                    "seed {seed} ({:?}, {n} B, period {period}); replay with SIMDLZ_SEED={seed}",
+                    c.isa()
+                );
+                let mut out = Vec::new();
+                no_panic(&ctx, || c.compress_block_append(&src, dict, &mut out))
+                    .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+                let back = model_decode(&out, if dict.is_some() { ed.as_bytes() } else { &[] }, n);
+                assert_eq!(
+                    back.as_deref(),
+                    Ok(&src[..]),
+                    "{ctx}: the block is not a valid FORMAT.md block of the input"
+                );
+            }
+        }
+    }
+}

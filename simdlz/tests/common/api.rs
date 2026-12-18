@@ -1,0 +1,414 @@
+//! Helpers over the public simdlz API: every decode entry with the G3 checks (canaries,
+//! untouched `append` prefix, exact `ref` length), every encode entry, seeds, mutants.
+
+use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa};
+
+use super::format::{reseal_len, MErr};
+use super::inputs::Rng;
+
+pub const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
+
+/// Every ISA this CPU runs, scalar first.
+pub fn isas() -> Vec<Isa> {
+    ALL_ISAS.into_iter().filter(|i| i.is_available()).collect()
+}
+
+/// `SIMDLZ_SEED=<n>` replays one seed; otherwise seeds `0..SIMDLZ_SEEDS` (default `default`).
+/// Counts above 20 are runs bigger than "Small" in the host's test policy: ask first.
+pub fn seeds(default: u64) -> Vec<u64> {
+    if let Some(s) = std::env::var("SIMDLZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return vec![s];
+    }
+    let n = std::env::var("SIMDLZ_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default);
+    (0..n).collect()
+}
+
+/// `Debug` name of an error, for class lists.
+pub fn class(e: &Error) -> String {
+    format!("{e:?}")
+}
+
+pub fn class_matches(e: &Error, classes: &[String]) -> bool {
+    let c = class(e);
+    classes.iter().any(|x| x == "*" || *x == c)
+}
+
+pub fn merr(e: MErr) -> Error {
+    match e {
+        MErr::EmptyInput => Error::EmptyInput,
+        MErr::InputTooLarge => Error::InputTooLarge,
+        MErr::BadHeader => Error::BadHeader,
+        MErr::UnsupportedBlockType(t) => Error::UnsupportedBlockType(t),
+        MErr::Corrupt => Error::Corrupt,
+        MErr::BadOffset => Error::BadOffset,
+        MErr::LengthMismatch => Error::LengthMismatch,
+    }
+}
+
+// ------------------------------------------------------------------ decode
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    DecompressorInto,
+    DecompressorAppend,
+    BlockDecompress,
+    BlockDecompressInto,
+    DictInto,
+    DictRef,
+    WithDictInto,
+}
+
+pub type Results = Vec<(Entry, Result<Vec<u8>, Error>)>;
+
+const CANARY: usize = 64;
+const CANARY_BYTE: u8 = 0xA5;
+const PREFIX: &[u8] = b"untouched-prefix\xFF\x00";
+
+/// `dst` of `raw_len` bytes between two canaries; panics if a canary changed.
+pub fn into_checked(
+    raw_len: usize,
+    ctx: &str,
+    f: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+) -> Result<Vec<u8>, Error> {
+    assert!(
+        raw_len <= 1 << 17,
+        "test helper: raw_len {raw_len} too large for a canary buffer"
+    );
+    let mut buf = vec![CANARY_BYTE; raw_len + 2 * CANARY];
+    buf[CANARY..CANARY + raw_len].fill(0x5A);
+    let r = f(&mut buf[CANARY..CANARY + raw_len]);
+    let lo = buf[..CANARY].iter().position(|&b| b != CANARY_BYTE);
+    let hi = buf[CANARY + raw_len..]
+        .iter()
+        .position(|&b| b != CANARY_BYTE);
+    assert!(
+        lo.is_none() && hi.is_none(),
+        "{ctx}: write outside dst (G3): below at {lo:?}, above at {hi:?}; result {r:?}"
+    );
+    r.map(|()| buf[CANARY..CANARY + raw_len].to_vec())
+}
+
+/// `append` onto a non-empty `Vec`; panics if the prefix changed, if `len` grew by anything but
+/// `raw_len` on success, or if anything was appended on error.
+pub fn append_checked(
+    raw_len: usize,
+    ctx: &str,
+    f: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+) -> Result<Vec<u8>, Error> {
+    let mut out = PREFIX.to_vec();
+    let r = f(&mut out);
+    assert_eq!(
+        &out[..PREFIX.len().min(out.len())],
+        &PREFIX[..PREFIX.len().min(out.len())],
+        "{ctx}: append changed bytes below out.len() (G3)"
+    );
+    match r {
+        Ok(()) => {
+            assert_eq!(
+                out.len(),
+                PREFIX.len() + raw_len,
+                "{ctx}: append grew out.len() by {} instead of raw_len {raw_len} (G3)",
+                out.len() as i64 - PREFIX.len() as i64
+            );
+            Ok(out[PREFIX.len()..].to_vec())
+        }
+        Err(e) => {
+            assert_eq!(
+                out.len(),
+                PREFIX.len(),
+                "{ctx}: append changed out.len() on error {e:?} (G3)"
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Long-lived decode contexts on one ISA (context history must not change results, G4).
+pub struct Decoders {
+    pub isa: Isa,
+    dec: Decompressor,
+    dd: DictDecompressor,
+    bound: Vec<u8>,
+}
+
+impl Decoders {
+    pub fn new(isa: Isa) -> Decoders {
+        let empty = Dict::new(&[]).expect("empty dictionary");
+        Decoders {
+            isa,
+            dec: Decompressor::with_isa(isa).expect("available ISA"),
+            dd: DictDecompressor::with_isa(&empty, isa).expect("available ISA"),
+            bound: Vec::new(),
+        }
+    }
+
+    fn bind(&mut self, dict: &[u8]) {
+        if self.bound != dict {
+            self.dd.rebind(&Dict::new(dict).expect("valid dictionary"));
+            self.bound = dict.to_vec();
+        }
+    }
+
+    /// Runs every decode entry that applies (the no-dictionary entries only when `dict` is
+    /// empty) and checks the G3 invariants. `fresh_with_dict` adds a freshly built
+    /// `Decompressor::with_dict` context (a dictionary copy per call).
+    pub fn run(
+        &mut self,
+        block: &[u8],
+        dict: &[u8],
+        raw_len: usize,
+        fresh_with_dict: bool,
+        ctx: &str,
+    ) -> Results {
+        let isa = self.isa;
+        let mut v: Results = Vec::new();
+        if dict.is_empty() {
+            let dec = &mut self.dec;
+            v.push((
+                Entry::DecompressorInto,
+                into_checked(raw_len, &format!("{ctx} {isa:?} Decompressor::into"), |d| {
+                    dec.decompress_block_into(block, d)
+                }),
+            ));
+            v.push((
+                Entry::DecompressorAppend,
+                append_checked(
+                    raw_len,
+                    &format!("{ctx} {isa:?} Decompressor::append"),
+                    |o| dec.decompress_block_append(block, raw_len, o),
+                ),
+            ));
+            if isa == Isa::Scalar {
+                // The one-call entries use Isa::detect(); run them once per ISA loop.
+                let r = simdlz::block::decompress(block, raw_len);
+                if let Ok(b) = &r {
+                    assert_eq!(b.len(), raw_len, "{ctx} block::decompress length (G3)");
+                }
+                v.push((Entry::BlockDecompress, r));
+                v.push((
+                    Entry::BlockDecompressInto,
+                    into_checked(raw_len, &format!("{ctx} block::decompress_into"), |d| {
+                        simdlz::block::decompress_into(block, d)
+                    }),
+                ));
+            }
+        }
+        self.bind(dict);
+        let dd = &mut self.dd;
+        v.push((
+            Entry::DictInto,
+            into_checked(
+                raw_len,
+                &format!("{ctx} {isa:?} DictDecompressor::into"),
+                |d| dd.decompress_block_into(block, d),
+            ),
+        ));
+        let r = dd.decompress_block_ref(block, raw_len).map(|s| {
+            assert_eq!(
+                s.len(),
+                raw_len,
+                "{ctx} {isa:?} DictDecompressor::ref lends {} bytes, not raw_len (G3)",
+                s.len()
+            );
+            s.to_vec()
+        });
+        v.push((Entry::DictRef, r));
+        if fresh_with_dict {
+            let d = Dict::new(dict).expect("valid dictionary");
+            let mut wd = Decompressor::with_isa(isa)
+                .expect("available ISA")
+                .with_dict(&d);
+            v.push((
+                Entry::WithDictInto,
+                into_checked(raw_len, &format!("{ctx} {isa:?} with_dict::into"), |o| {
+                    wd.decompress_block_into(block, o)
+                }),
+            ));
+        }
+        v
+    }
+}
+
+/// Every result `Ok(expected)`.
+pub fn assert_all_ok(r: &Results, expected: &[u8], ctx: &str) {
+    for (e, x) in r {
+        match x {
+            Ok(b) => assert!(
+                b == expected,
+                "{ctx} {e:?}: decoded bytes differ from the expected ones (len {} vs {})",
+                b.len(),
+                expected.len()
+            ),
+            Err(err) => panic!("{ctx} {e:?}: expected Ok, got {err:?}"),
+        }
+    }
+}
+
+/// Every result agrees with the model: `Ok` with its bytes exactly when the model accepts.
+pub fn assert_matches_model(r: &Results, model: &Result<Vec<u8>, MErr>, ctx: &str) {
+    for (e, x) in r {
+        match (x, model) {
+            (Ok(a), Ok(b)) => assert!(
+                a == b,
+                "{ctx} {e:?}: Ok but bytes differ from the FORMAT model"
+            ),
+            (Err(_), Err(_)) => {}
+            (Ok(_), Err(m)) => panic!("{ctx} {e:?}: accepted a block FORMAT.md rejects ({m:?})"),
+            (Err(err), Ok(_)) => {
+                panic!("{ctx} {e:?}: rejected a valid FORMAT.md block with {err:?}")
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ encode
+
+/// Runs every encode entry on `c` (and the one-call entries when `dict` is `None`), checks that
+/// they agree byte for byte, that the block fits `raw_len + 8` stored bytes, and that a `dst` of
+/// exactly the block length works while one byte less is `OutputTooSmall`. Returns the block.
+pub fn encode_all(
+    c: &mut Compressor,
+    src: &[u8],
+    dict: Option<&EncoderDict>,
+    ctx: &str,
+) -> Vec<u8> {
+    let isa = c.isa();
+    let cap = simdlz::max_compressed_len(src.len());
+    let mut n = 0;
+    let into = into_checked(cap, &format!("{ctx} {isa:?} compress_block_into"), |d| {
+        n = c.compress_block_into(src, dict, d)?;
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{ctx} {isa:?} compress_block_into: {e:?}"));
+    assert!(
+        n >= 9 && n <= src.len() + 8,
+        "{ctx}: block of {n} bytes for {} input bytes (FORMAT §1.3: at most raw_len + 8)",
+        src.len()
+    );
+    let block = into[..n].to_vec();
+    let mut n2 = 0;
+    let app = append_checked(n, &format!("{ctx} {isa:?} compress_block_append"), |o| {
+        n2 = c.compress_block_append(src, dict, o)?;
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{ctx} {isa:?} compress_block_append: {e:?}"));
+    assert_eq!(n2, n, "{ctx} {isa:?}: append returned another length");
+    assert!(
+        app == block,
+        "{ctx} {isa:?}: append bytes differ from into bytes"
+    );
+    // Exact-size destination (encode into scratch, copy if it fits), and one byte short.
+    let exact = into_checked(
+        n,
+        &format!("{ctx} {isa:?} compress_block_into exact dst"),
+        |d| {
+            let k = c.compress_block_into(src, dict, d)?;
+            assert_eq!(k, n);
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| {
+        panic!("{ctx} {isa:?} compress_block_into with dst of exactly the block length: {e:?}")
+    });
+    assert!(exact == block, "{ctx} {isa:?}: exact-dst bytes differ");
+    let short = into_checked(
+        n - 1,
+        &format!("{ctx} {isa:?} compress_block_into short dst"),
+        |d| c.compress_block_into(src, dict, d).map(|_| ()),
+    );
+    assert_eq!(
+        short.err(),
+        Some(Error::OutputTooSmall),
+        "{ctx} {isa:?}: dst one byte short of the block"
+    );
+    if dict.is_none() {
+        let b =
+            simdlz::block::compress(src).unwrap_or_else(|e| panic!("{ctx} block::compress: {e:?}"));
+        assert!(
+            b == block,
+            "{ctx}: block::compress bytes differ from Compressor ({isa:?})"
+        );
+        let mut m = 0;
+        let bi = into_checked(cap, &format!("{ctx} block::compress_into"), |d| {
+            m = simdlz::block::compress_into(src, d)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{ctx} block::compress_into: {e:?}"));
+        assert!(
+            bi[..m] == block[..],
+            "{ctx}: block::compress_into bytes differ"
+        );
+    }
+    block
+}
+
+// ------------------------------------------------------------------ mutants
+
+/// A mutant of `b`: bit flips, byte sets, truncation, extension, insertion, deletion; three in
+/// four get `comp_len` and the header check recomputed so they reach the payload checks.
+pub fn mutate(r: &mut Rng, b: &[u8]) -> Vec<u8> {
+    let mut m = b.to_vec();
+    let len = m.len().max(1);
+    match r.below(8) {
+        0 => {
+            for _ in 0..r.range(1, 4) {
+                if !m.is_empty() {
+                    let i = r.below(m.len() as u64) as usize;
+                    m[i] ^= 1 << r.below(8);
+                }
+            }
+        }
+        1 => {
+            if !m.is_empty() {
+                let i = r.below(m.len() as u64) as usize;
+                m[i] = r.byte();
+            }
+        }
+        2 => m.truncate(r.below(len as u64) as usize),
+        3 => {
+            for _ in 0..r.range(1, 40) {
+                m.push(if r.below(2) == 0 { 0 } else { r.byte() });
+            }
+        }
+        4 => {
+            // The payload's fixed part: counts, encodings, lit_comp.
+            if m.len() > 8 {
+                let i = 8 + r.below((m.len() - 8).min(16) as u64) as usize;
+                m[i] = match r.below(3) {
+                    0 => r.byte(),
+                    1 => m[i].wrapping_add(1),
+                    _ => m[i].wrapping_sub(1),
+                };
+            }
+        }
+        5 => {
+            let i = r.below(len as u64) as usize;
+            m.insert(i.min(m.len()), r.byte());
+        }
+        6 => {
+            if m.len() > 9 {
+                let i = 8 + r.below((m.len() - 8) as u64) as usize;
+                let k = r.range(1, 16).min(m.len() - i);
+                m.drain(i..i + k);
+            }
+        }
+        _ => {
+            if !m.is_empty() {
+                let i = r.below(m.len() as u64) as usize;
+                let k = r.range(1, 32).min(m.len() - i);
+                let v = r.byte();
+                m[i..i + k].fill(v);
+            }
+        }
+    }
+    if r.below(4) != 0 {
+        reseal_len(&mut m);
+    }
+    m
+}

@@ -23,3 +23,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"], optional = true }
 [dev-dependencies]
 # Golden-vector digests (FORMAT.md §3) and frame vectors in the tests only.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[[test]]
+name = "frame"
+required-features = ["frame"]
