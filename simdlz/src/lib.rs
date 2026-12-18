@@ -2,14 +2,34 @@
 //! shared dictionary of up to 65,535 bytes, SIMD kernels chosen at run time (scalar, NEON,
 //! SSE4.2, AVX2) and identical bytes on every level.
 //!
-//! SKELETON (slice S1, red commit): every body is `unimplemented!()`. The signatures are those
-//! of DESIGN.md §2 and §7; the bodies are the implementer's.
+//! - [`Compressor`] writes one block (format: `FORMAT.md` §1); [`Decompressor`] and
+//!   [`DictDecompressor`] read one. Contexts are reusable and `Send`; use one per thread.
+//! - [`EncoderDict`] (encode side) and [`Dict`] (decode side) are immutable and `Send + Sync`.
+//! - [`block`] has one-call helpers; `frame` (feature `frame`) a self-describing container.
+//!
+//! No call panics on any input: corrupt blocks are an [`Error`].
 #![deny(missing_docs)]
 #![deny(unreachable_pub)]
-// Skeleton only: the parameters are unused until the bodies exist.
-#![allow(unused_variables)]
 
 use core::fmt;
+
+mod dec;
+mod dict;
+mod enc;
+mod format;
+mod simd;
+mod train;
+
+#[cfg(feature = "frame")]
+pub mod frame;
+
+pub use dict::{Dict, EncoderDict};
+pub use train::TrainParams;
+
+use dec::{BTAIL, ZPAD};
+use enc::{EncScratch, IndexRef, ENC_ROOM};
+use format::{check_raw_len, RLE_ROOM};
+use simd::Kernels;
 
 // ------------------------------------------------------------------ limits
 
@@ -20,9 +40,10 @@ pub const MAX_BLOCK_SIZE: usize = 65_536;
 pub const MAX_DICT_SIZE: usize = 65_535;
 
 /// Size of a destination that [`Compressor::compress_block_into`] can always fill directly
-/// (stored bytes are at most `raw_len + 8`; the rest is encoder working room).
+/// (stored bytes are at most `raw_len + 8`; the rest is encoder working room). Monotonic;
+/// saturates at `usize::MAX`.
 pub const fn max_compressed_len(raw_len: usize) -> usize {
-    unimplemented!()
+    raw_len.saturating_add(ENC_ROOM + 8)
 }
 
 // ------------------------------------------------------------------ errors
@@ -75,7 +96,33 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!()
+        match self {
+            Error::EmptyInput => f.write_str("empty input or raw_len 0"),
+            Error::InputTooLarge => f.write_str("input or block larger than the format allows"),
+            Error::DictTooLarge => f.write_str("dictionary longer than 65,535 bytes"),
+            Error::OutputTooSmall => f.write_str("destination too small for the block"),
+            Error::InvalidParams => f.write_str("invalid parameters"),
+            Error::IsaUnavailable(i) => {
+                write!(f, "instruction set {} not available on this CPU", i.name())
+            }
+            Error::BadHeader => f.write_str("bad block header"),
+            Error::UnsupportedBlockType(t) => write!(f, "unsupported block type or encoding {t}"),
+            Error::Corrupt => f.write_str("corrupt block"),
+            Error::BadOffset => f.write_str("match offset before the start of the dictionary"),
+            Error::LengthMismatch => f.write_str("block does not decode to raw_len bytes"),
+            #[cfg(feature = "frame")]
+            Error::BadMagic => f.write_str("not a simdlz frame (bad magic)"),
+            #[cfg(feature = "frame")]
+            Error::UnsupportedVersion(v) => write!(f, "unsupported frame version {v}"),
+            #[cfg(feature = "frame")]
+            Error::DictRequired => f.write_str("frame needs a dictionary"),
+            #[cfg(feature = "frame")]
+            Error::DictMismatch => f.write_str("frame was written with another dictionary"),
+            #[cfg(feature = "frame")]
+            Error::ChecksumMismatch => f.write_str("frame content checksum mismatch"),
+            #[cfg(feature = "frame")]
+            Error::LimitExceeded => f.write_str("frame content larger than the limit or the input"),
+        }
     }
 }
 
@@ -98,17 +145,25 @@ pub enum Isa {
 }
 
 impl Isa {
-    /// The best level available on this CPU.
+    /// The best level available on this CPU (AVX2, SSE4.2, NEON, scalar).
     pub fn detect() -> Isa {
-        unimplemented!()
+        [Isa::Avx2, Isa::Sse42, Isa::Neon]
+            .into_iter()
+            .find(|i| i.is_available())
+            .unwrap_or(Isa::Scalar)
     }
     /// Whether this CPU can run the level.
     pub fn is_available(self) -> bool {
-        unimplemented!()
+        simd::is_available(self)
     }
     /// `"scalar"`, `"neon"`, `"sse4.2"` or `"avx2"`.
     pub fn name(self) -> &'static str {
-        unimplemented!()
+        match self {
+            Isa::Scalar => "scalar",
+            Isa::Neon => "neon",
+            Isa::Sse42 => "sse4.2",
+            Isa::Avx2 => "avx2",
+        }
     }
 }
 
@@ -123,307 +178,356 @@ pub enum Level {
 
 // ------------------------------------------------------------------ dictionaries
 
-/// Trains a dictionary of at most `max_size` bytes from `samples`.
+/// Trains a dictionary of at most `max_size` (1..=[`MAX_DICT_SIZE`]) bytes from `samples`,
+/// with the default [`TrainParams`]. The samples are used concatenated in order.
 pub fn train_dictionary(samples: &[&[u8]], max_size: usize) -> Result<Vec<u8>, Error> {
-    unimplemented!()
+    train_dictionary_with(samples, &TrainParams::new(max_size)?)
 }
 
 /// Trains a dictionary with explicit parameters.
 pub fn train_dictionary_with(samples: &[&[u8]], params: &TrainParams) -> Result<Vec<u8>, Error> {
-    unimplemented!()
+    Ok(train::train(&train::concat(samples), params))
 }
 
-/// Trains a dictionary and builds its encoder index by replaying `samples` (DESIGN.md §7,
-/// option A, replay path).
+/// Trains a dictionary and builds its encoder index by replaying `samples` over it
+/// (DESIGN.md §7, option A, replay path). Encodes data like the samples better than
+/// [`EncoderDict::new`] of the same bytes.
 pub fn train_encoder_dictionary(
     samples: &[&[u8]],
     max_size: usize,
     level: Level,
 ) -> Result<EncoderDict, Error> {
-    unimplemented!()
+    train_encoder_dictionary_on(Kernels::detect(), samples, max_size, level)
 }
 
-/// Dictionary-training parameters. Every setter validates.
-pub struct TrainParams {
-    _private: (),
-}
-
-impl TrainParams {
-    /// Parameters for a dictionary of at most `max_size` bytes, with the defaults.
-    pub fn new(max_size: usize) -> Result<TrainParams, Error> {
-        unimplemented!()
-    }
-    /// Segment size in bytes (default 1024).
-    pub fn segment(self, bytes: usize) -> Result<TrainParams, Error> {
-        unimplemented!()
-    }
-    /// k-mer length (default 7).
-    pub fn kmer(self, d: usize) -> Result<TrainParams, Error> {
-        unimplemented!()
-    }
-    /// Counting step (default 2).
-    pub fn step(self, c: usize) -> Result<TrainParams, Error> {
-        unimplemented!()
-    }
-}
-
-/// Decode-side dictionary: validated dictionary bytes.
-pub struct Dict {
-    _private: (),
-}
-
-impl Dict {
-    /// Copies and validates `bytes`.
-    pub fn new(bytes: &[u8]) -> Result<Dict, Error> {
-        unimplemented!()
-    }
-    /// The dictionary bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        unimplemented!()
-    }
-    /// Heap bytes held.
-    pub fn memory_bytes(&self) -> usize {
-        unimplemented!()
-    }
-}
-
-/// Encode-side dictionary: dictionary bytes and the match index. Read-only, shareable.
-pub struct EncoderDict {
-    _private: (),
-}
-
-impl EncoderDict {
-    /// Builds the index from the dictionary bytes alone (freq3, DESIGN.md §7).
-    pub fn new(bytes: &[u8], level: Level) -> Result<EncoderDict, Error> {
-        unimplemented!()
-    }
-    /// The dictionary a decoder needs.
-    pub fn as_bytes(&self) -> &[u8] {
-        unimplemented!()
-    }
-    /// The level the index was built for.
-    pub fn level(&self) -> Level {
-        unimplemented!()
-    }
-    /// Heap bytes held.
-    pub fn memory_bytes(&self) -> usize {
-        unimplemented!()
-    }
-    /// The versioned, checksummed encoder-dictionary blob (dictionary bytes and index).
-    pub fn to_bytes(&self) -> Vec<u8> {
-        unimplemented!()
-    }
-    /// Loads a blob written by [`EncoderDict::to_bytes`]; any damage is an error.
-    pub fn from_bytes(blob: &[u8]) -> Result<EncoderDict, Error> {
-        unimplemented!()
-    }
+fn train_encoder_dictionary_on(
+    k: &'static Kernels,
+    samples: &[&[u8]],
+    max_size: usize,
+    level: Level,
+) -> Result<EncoderDict, Error> {
+    let params = TrainParams::new(max_size)?;
+    let prefix = train::concat(samples);
+    let bytes = train::train(&prefix, &params);
+    EncoderDict::with_replay(&bytes, &prefix, level, k.build_replay)
 }
 
 // ------------------------------------------------------------------ contexts
 
-/// Compression context: one per thread, reusable.
+/// Compression context: one per thread, reusable. Holds scratch for the largest block seen or
+/// reserved.
 pub struct Compressor {
-    _private: (),
+    k: &'static Kernels,
+    s: EncScratch,
 }
 
 impl Compressor {
     /// A context on [`Isa::detect`].
     #[allow(clippy::new_without_default)]
     pub fn new() -> Compressor {
-        unimplemented!()
+        Compressor::on(Kernels::detect())
     }
-    /// A context on `isa`.
+    /// A context on `isa`; `Err(IsaUnavailable)` if this CPU cannot run it.
     pub fn with_isa(isa: Isa) -> Result<Compressor, Error> {
-        unimplemented!()
+        Ok(Compressor::on(Kernels::for_isa(isa)?))
     }
-    /// Preallocates scratch for blocks of up to `max_raw_len` bytes.
+    fn on(k: &'static Kernels) -> Compressor {
+        Compressor {
+            k,
+            s: EncScratch::new(),
+        }
+    }
+    /// Preallocates scratch for blocks of up to `max_raw_len` bytes: later calls within it do
+    /// not allocate.
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
-        unimplemented!()
+        if max_raw_len > MAX_BLOCK_SIZE {
+            return Err(Error::InputTooLarge);
+        }
+        self.s.reserve(max_raw_len);
+        Ok(())
     }
     /// Writes one block to `dst[..n]` and returns `n`. Bytes of `dst` past `n` are unspecified.
+    /// A `dst` of [`max_compressed_len`]`(src.len())` bytes always suffices and is the fast
+    /// path; a smaller one works if the block fits (`Err(OutputTooSmall)` if not).
     pub fn compress_block_into(
         &mut self,
         src: &[u8],
         dict: Option<&EncoderDict>,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        unimplemented!()
+        check_raw_len(src.len())?;
+        self.s.reserve(src.len());
+        let ix = match dict {
+            Some(d) => d.index(),
+            None => IndexRef::empty(),
+        };
+        // SAFETY: the table's level is available (Kernels::for_isa); the scratch holds blocks of
+        // src.len(); dst has dst.len() writable bytes.
+        unsafe { (self.k.encode)(&mut self.s, src, &ix, dst.as_mut_ptr(), dst.len()) }
     }
-    /// Appends one block to `out` (never clears it) and returns its length.
+    /// Appends one block to `out` (never clears it) and returns its length. On error `out` is
+    /// unchanged.
     pub fn compress_block_append(
         &mut self,
         src: &[u8],
         dict: Option<&EncoderDict>,
         out: &mut Vec<u8>,
     ) -> Result<usize, Error> {
-        unimplemented!()
+        check_raw_len(src.len())?;
+        self.s.reserve(src.len());
+        let ix = match dict {
+            Some(d) => d.index(),
+            None => IndexRef::empty(),
+        };
+        out.reserve(max_compressed_len(src.len()));
+        let len = out.len();
+        let spare = out.capacity() - len;
+        // SAFETY: as compress_block_into, into the spare capacity (>= max_compressed_len, so
+        // the direct path, which only writes); on Ok the first k bytes are initialised.
+        let k =
+            unsafe { (self.k.encode)(&mut self.s, src, &ix, out.as_mut_ptr().add(len), spare) }?;
+        // SAFETY: the encoder wrote k <= spare bytes at len.
+        unsafe { out.set_len(len + k) };
+        Ok(k)
     }
     /// The context's instruction set.
     pub fn isa(&self) -> Isa {
-        unimplemented!()
+        self.k.isa
     }
     /// Heap bytes held.
     pub fn memory_bytes(&self) -> usize {
-        unimplemented!()
+        self.s.bytes()
+    }
+}
+
+/// Makes `rle` hold `n` bytes of RLE literals plus the decoder's slack without allocating later.
+fn reserve_rle(rle: &mut Vec<u8>, n: usize) {
+    if rle.capacity() < n + RLE_ROOM {
+        rle.clear();
+        rle.reserve_exact(n + RLE_ROOM);
     }
 }
 
 /// Decompression context for blocks without a dictionary.
 pub struct Decompressor {
-    _private: (),
+    k: &'static Kernels,
+    rle: Vec<u8>,
 }
 
 impl Decompressor {
     /// A context on [`Isa::detect`].
     #[allow(clippy::new_without_default)]
     pub fn new() -> Decompressor {
-        unimplemented!()
+        Decompressor {
+            k: Kernels::detect(),
+            rle: Vec::new(),
+        }
     }
-    /// A context on `isa`.
+    /// A context on `isa`; `Err(IsaUnavailable)` if this CPU cannot run it.
     pub fn with_isa(isa: Isa) -> Result<Decompressor, Error> {
-        unimplemented!()
+        Ok(Decompressor {
+            k: Kernels::for_isa(isa)?,
+            rle: Vec::new(),
+        })
     }
-    /// Preallocates scratch for blocks of up to `max_raw_len` bytes.
+    /// Preallocates scratch for blocks of up to `max_raw_len` bytes:
+    /// [`Decompressor::decompress_block_into`] within it does not allocate.
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
-        unimplemented!()
+        if max_raw_len > MAX_BLOCK_SIZE {
+            return Err(Error::InputTooLarge);
+        }
+        reserve_rle(&mut self.rle, max_raw_len);
+        Ok(())
     }
-    /// Decodes exactly `dst.len()` bytes into `dst`, or fails. Never writes outside `dst`.
+    /// Decodes exactly `dst.len()` bytes into `dst`, or fails. Never writes outside `dst`; on
+    /// error the contents of `dst` are unspecified.
     pub fn decompress_block_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        unimplemented!()
+        check_raw_len(dst.len())?;
+        // SAFETY: the table's level is available; dec_exact checks every input bound.
+        unsafe { (self.k.dec_exact)(&mut self.rle, src, dst) }
     }
-    /// Appends exactly `raw_len` decoded bytes to `out`.
+    /// Appends exactly `raw_len` decoded bytes to `out`. On error `out.len()` and its contents
+    /// are unchanged (its capacity may grow).
     pub fn decompress_block_append(
         &mut self,
         src: &[u8],
         raw_len: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        unimplemented!()
+        check_raw_len(raw_len)?;
+        out.reserve(raw_len + ZPAD);
+        let len = out.len();
+        // SAFETY: the table's level is available; raw_len + ZPAD writable bytes at len (spare
+        // capacity); dec_append reads only bytes it wrote and checks every input bound.
+        unsafe { (self.k.dec_append)(&mut self.rle, src, raw_len, out.as_mut_ptr().add(len)) }?;
+        // SAFETY: on Ok the first raw_len spare bytes hold the block.
+        unsafe { out.set_len(len + raw_len) };
+        Ok(())
     }
-    /// Binds this context to a dictionary.
+    /// Binds this context to a dictionary (one copy of it).
     pub fn with_dict(self, dict: &Dict) -> DictDecompressor {
-        unimplemented!()
+        DictDecompressor::on(self.k, self.rle, dict.as_bytes())
     }
     /// The context's instruction set.
     pub fn isa(&self) -> Isa {
-        unimplemented!()
+        self.k.isa
     }
     /// Heap bytes held.
     pub fn memory_bytes(&self) -> usize {
-        unimplemented!()
+        self.rle.capacity()
     }
 }
 
+/// Cache line of the buffer placement rule.
+const LINE: usize = 64;
+/// The block start in a [`DictDecompressor`] buffer sits at `PAGE_PHASE` modulo `LINE`
+/// (DESIGN.md §6): a 32-byte match read that starts in the last 32 bytes of the dictionary then
+/// never straddles a cache line between dictionary and block.
+const PAGE_PHASE: usize = 32;
+
 /// Decompression context bound to one dictionary; owns `[dictionary | block | working room]`.
 pub struct DictDecompressor {
-    _private: (),
+    k: &'static Kernels,
+    rle: Vec<u8>,
+    /// `[lead | dictionary (dn) | block | BTAIL | unused]`, zero-initialised.
+    buf: Vec<u8>,
+    lead: usize,
+    dn: usize,
+    /// Largest block reserved or seen.
+    n_max: usize,
 }
 
 impl DictDecompressor {
     /// A context on [`Isa::detect`] bound to `dict` (one copy of the dictionary).
     pub fn new(dict: &Dict) -> DictDecompressor {
-        unimplemented!()
+        DictDecompressor::on(Kernels::detect(), Vec::new(), dict.as_bytes())
     }
     /// A context on `isa` bound to `dict`.
     pub fn with_isa(dict: &Dict, isa: Isa) -> Result<DictDecompressor, Error> {
-        unimplemented!()
+        Ok(DictDecompressor::on(
+            Kernels::for_isa(isa)?,
+            Vec::new(),
+            dict.as_bytes(),
+        ))
+    }
+    fn on(k: &'static Kernels, rle: Vec<u8>, dict: &[u8]) -> DictDecompressor {
+        let mut d = DictDecompressor {
+            k,
+            rle,
+            buf: Vec::new(),
+            lead: 0,
+            dn: 0,
+            n_max: 0,
+        };
+        d.place(dict);
+        d
+    }
+    /// Copies `dict` into the buffer so the block starts at `PAGE_PHASE` mod `LINE`, first
+    /// replacing the buffer (zeroed) if it cannot hold `dict` and `n_max` bytes.
+    fn place(&mut self, dict: &[u8]) {
+        let dn = dict.len();
+        let need = LINE + dn + self.n_max + BTAIL;
+        if self.buf.len() < need {
+            self.buf = Vec::new();
+            self.buf = vec![0; need];
+        }
+        let at = (self.buf.as_ptr() as usize).wrapping_add(dn) % LINE;
+        let lead = (PAGE_PHASE + LINE - at) % LINE;
+        self.buf[lead..lead + dn].copy_from_slice(dict);
+        self.lead = lead;
+        self.dn = dn;
+    }
+    /// Makes the buffer hold blocks of `n` bytes (grow-only).
+    #[inline(always)]
+    fn ensure(&mut self, n: usize) {
+        if n > self.n_max {
+            self.grow(n);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, n: usize) {
+        self.n_max = n;
+        if self.buf.len() < LINE + self.dn + n + BTAIL {
+            let dict = self.buf[self.lead..self.lead + self.dn].to_vec();
+            self.place(&dict);
+        }
     }
     /// Preallocates the buffer for blocks of up to `max_raw_len` bytes (DESIGN.md §6, "seen or
-    /// reserved").
+    /// reserved"): later calls within it do not allocate.
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
-        unimplemented!()
+        if max_raw_len > MAX_BLOCK_SIZE {
+            return Err(Error::InputTooLarge);
+        }
+        self.ensure(max_raw_len);
+        reserve_rle(&mut self.rle, max_raw_len);
+        Ok(())
     }
-    /// Switches to another dictionary: one copy of it.
+    /// Switches to another dictionary: one copy of it. Does not allocate when the buffer holds
+    /// the new dictionary and the largest block reserved or seen.
     pub fn rebind(&mut self, dict: &Dict) {
-        unimplemented!()
+        self.place(dict.as_bytes());
     }
     /// Decodes exactly `dst.len()` bytes into `dst`, or fails. Never writes outside `dst`.
     pub fn decompress_block_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        unimplemented!()
+        let n = dst.len();
+        check_raw_len(n)?;
+        if self.dn == 0 {
+            // SAFETY: the table's level is available; dec_exact checks every input bound.
+            return unsafe { (self.k.dec_exact)(&mut self.rle, src, dst) };
+        }
+        self.ensure(n);
+        let (lead, dn) = (self.lead, self.dn);
+        // SAFETY: the table's level is available; buf[lead..] holds the dictionary then at least
+        // n + BTAIL initialised bytes (ensure); dec_own_into checks every input bound.
+        unsafe { (self.k.dec_own_into)(&mut self.rle, &mut self.buf[lead..], dn, src, dst) }
     }
-    /// Decodes into the context's own buffer and lends exactly `raw_len` bytes until the next call.
+    /// Decodes into the context's own buffer and lends exactly `raw_len` bytes until the next
+    /// call.
     pub fn decompress_block_ref(&mut self, src: &[u8], raw_len: usize) -> Result<&[u8], Error> {
-        unimplemented!()
+        check_raw_len(raw_len)?;
+        self.ensure(raw_len);
+        let (lead, dn) = (self.lead, self.dn);
+        // SAFETY: as decompress_block_into.
+        unsafe { (self.k.dec_own_ref)(&mut self.rle, &mut self.buf[lead..], dn, src, raw_len) }?;
+        Ok(&self.buf[lead + dn..lead + dn + raw_len])
     }
     /// The context's instruction set.
     pub fn isa(&self) -> Isa {
-        unimplemented!()
+        self.k.isa
     }
     /// Heap bytes held.
     pub fn memory_bytes(&self) -> usize {
-        unimplemented!()
+        self.buf.capacity() + self.rle.capacity()
     }
 }
 
 // ------------------------------------------------------------------ one-call convenience
 
-/// One-call compression and decompression without a dictionary.
+/// One-call compression and decompression without a dictionary. Each call builds a context
+/// (and its scratch); reuse a [`Compressor`] / [`Decompressor`] for many blocks.
 pub mod block {
-    use crate::Error;
+    use crate::{Compressor, Decompressor, Error};
 
     /// Compresses one block.
     pub fn compress(src: &[u8]) -> Result<Vec<u8>, Error> {
-        unimplemented!()
+        let mut out = Vec::new();
+        Compressor::new().compress_block_append(src, None, &mut out)?;
+        Ok(out)
     }
     /// Compresses one block into `dst` and returns its length.
     pub fn compress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        unimplemented!()
+        Compressor::new().compress_block_into(src, None, dst)
     }
     /// Decompresses one block of exactly `raw_len` bytes.
     pub fn decompress(src: &[u8], raw_len: usize) -> Result<Vec<u8>, Error> {
-        unimplemented!()
+        let mut out = Vec::new();
+        Decompressor::new().decompress_block_append(src, raw_len, &mut out)?;
+        Ok(out)
     }
     /// Decompresses one block of exactly `dst.len()` bytes into `dst`.
     pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        unimplemented!()
-    }
-}
-
-// ------------------------------------------------------------------ frame
-
-/// Frame v1 (FORMAT.md §2): magic, version, content size, optional dictionary id and checksum.
-#[cfg(feature = "frame")]
-pub mod frame {
-    use crate::{Dict, EncoderDict, Error};
-
-    /// Frame options (builder).
-    pub struct FrameOptions {
-        _private: (),
-    }
-
-    impl FrameOptions {
-        /// The default options.
-        pub fn new() -> FrameOptions {
-            unimplemented!()
-        }
-        /// Whether the frame carries a content checksum.
-        pub fn checksum(self, on: bool) -> FrameOptions {
-            unimplemented!()
-        }
-        /// Block size: a power of two in 256..=65,536.
-        pub fn block_size(self, bytes: usize) -> Result<FrameOptions, Error> {
-            unimplemented!()
-        }
-    }
-
-    impl Default for FrameOptions {
-        fn default() -> FrameOptions {
-            FrameOptions::new()
-        }
-    }
-
-    /// Compresses `src` into one frame.
-    pub fn compress(
-        src: &[u8],
-        dict: Option<&EncoderDict>,
-        opts: &FrameOptions,
-    ) -> Result<Vec<u8>, Error> {
-        unimplemented!()
-    }
-
-    /// Decompresses one frame of at most `max_size` content bytes.
-    pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Vec<u8>, Error> {
-        unimplemented!()
+        Decompressor::new().decompress_block_into(src, dst)
     }
 }
 
@@ -434,6 +538,7 @@ pub mod frame {
 #[cfg(feature = "internal-test")]
 #[doc(hidden)]
 pub mod __internal {
+    use crate::simd::Kernels;
     use crate::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, Level};
 
     /// A kernel set: one ISA's primitives, or the scalar primitives driven through the AVX2
@@ -446,25 +551,42 @@ pub mod __internal {
         ScalarW32,
     }
 
+    fn table(k: KernelSet) -> Result<&'static Kernels, Error> {
+        match k {
+            KernelSet::Isa(i) => Kernels::for_isa(i),
+            KernelSet::ScalarW32 => Ok(Kernels::scalar_w32()),
+        }
+    }
+
     /// Every kernel set this CPU can run, scalar first.
     pub fn kernel_sets() -> Vec<KernelSet> {
-        unimplemented!()
+        let mut v: Vec<KernelSet> = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2]
+            .into_iter()
+            .filter(|i| i.is_available())
+            .map(KernelSet::Isa)
+            .collect();
+        v.push(KernelSet::ScalarW32);
+        v
     }
     /// A compressor on `k`.
     pub fn compressor(k: KernelSet) -> Result<Compressor, Error> {
-        unimplemented!()
+        Ok(Compressor::on(table(k)?))
     }
     /// A decompressor on `k`.
     pub fn decompressor(k: KernelSet) -> Result<Decompressor, Error> {
-        unimplemented!()
+        Ok(Decompressor {
+            k: table(k)?,
+            rle: Vec::new(),
+        })
     }
     /// A dictionary decompressor on `k`.
     pub fn dict_decompressor(dict: &Dict, k: KernelSet) -> Result<DictDecompressor, Error> {
-        unimplemented!()
+        Ok(DictDecompressor::on(table(k)?, Vec::new(), dict.as_bytes()))
     }
-    /// [`EncoderDict::new`] with the index built on `k`.
+    /// [`EncoderDict::new`] with the index built on `k` (freq3 is plain Rust on every set).
     pub fn encoder_dict(bytes: &[u8], level: Level, k: KernelSet) -> Result<EncoderDict, Error> {
-        unimplemented!()
+        table(k)?;
+        EncoderDict::new(bytes, level)
     }
     /// [`crate::train_encoder_dictionary`] with the replay index built on `k`.
     pub fn train_encoder_dictionary(
@@ -473,10 +595,12 @@ pub mod __internal {
         level: Level,
         k: KernelSet,
     ) -> Result<EncoderDict, Error> {
-        unimplemented!()
+        crate::train_encoder_dictionary_on(table(k)?, samples, max_size, level)
     }
     /// Primitive self-test of `k` against scalar; the number of cases checked.
     pub fn selftest(k: KernelSet) -> Result<u64, String> {
-        unimplemented!()
+        let t = table(k).map_err(|e| e.to_string())?;
+        // SAFETY: the table's level is available (table() checks).
+        unsafe { (t.selftest)() }
     }
 }
