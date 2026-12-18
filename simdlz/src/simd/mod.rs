@@ -63,6 +63,14 @@ pub(crate) type AppendFn = unsafe fn(&mut Vec<u8>, &[u8], usize, *mut u8) -> Res
 /// aarch64 parse loop: one streak of four probes unrolled (same bytes as the rolled loop; the
 /// rolled one is faster on x86, where the unrolled loop spilled).
 pub(crate) const UNROLL_PROBES: bool = cfg!(target_arch = "aarch64");
+/// x86 parse: each exit of the search loop (page candidate; dictionary tag only) enters its
+/// own copy of the candidate code, with the page-candidate flag a constant, and the dictionary
+/// range check (`probe_rest`) moves into that code's dictionary branch (a failed check is a
+/// miss either way: same decisions, same bytes). Measured on Ivy Bridge (P6, nci d16384,
+/// LBR): with one copy, its page-candidate test after the two exits merged mispredicted on
+/// ~15% of candidates (the POC's on 0.2%: history aliasing of the two exit branches, which sit
+/// 4 bytes apart), +15% branch mispredictions per block in all. aarch64 keeps one copy.
+pub(crate) const SPLIT_EXITS: bool = cfg!(target_arch = "x86_64");
 /// aarch64 copy-out after a dictionary decode: the level's 32-byte copies; x86 keeps libc
 /// `memcpy` (`rep movsb`, measured faster on Ivy Bridge).
 pub(crate) const SIMD_COPY_OUT: bool = cfg!(target_arch = "aarch64");

@@ -1,6 +1,7 @@
 //! Dictionary training (FastCover-like): segment 1024, k-mer 7, step 2, 2^16 counters, segments
 //! ordered by score. Plain Rust on every level: training is not a hot loop.
 
+use core::hint::cold_path;
 use std::borrow::Cow;
 
 use crate::enc::hmul;
@@ -8,6 +9,14 @@ use crate::{Error, MAX_BLOCK_SIZE, MAX_DICT_SIZE};
 
 /// Counter table bits.
 const F: u32 = 16;
+/// x86: the frequency count as an index loop, and the segment scan split into a fill phase
+/// and a full-window phase that reads through a slice ending at `end + 8` and takes a new best
+/// as a (cold) branch. Same counts and choices, so the same dictionary. Measured on Ivy Bridge
+/// (P8): the original loops ran 1.05x the POC's instructions (the `step_by` trip counter, the
+/// window-size compares and a runtime `kd` took registers: the hash multiplier was
+/// rematerialised twice per step); these run 0.83x, at 0.95x its cycles. aarch64 keeps the
+/// original loops (its code is unchanged).
+const SPLIT_LOOPS: bool = cfg!(target_arch = "x86_64");
 
 /// Dictionary-training parameters. Every setter validates.
 #[derive(Debug, Clone)]
@@ -154,8 +163,16 @@ pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
     let mut freq = vec![0u32; 1 << F];
     if nd / cstep < u32::MAX as usize {
         // At most nd / cstep + 1 <= u32::MAX counts in all: no counter can overflow.
-        for i in (0..nd).step_by(cstep) {
-            freq[key(i)] += 1;
+        if SPLIT_LOOPS {
+            let mut i = 0;
+            while i < nd {
+                freq[key(i)] += 1;
+                i += cstep;
+            }
+        } else {
+            for i in (0..nd).step_by(cstep) {
+                freq[key(i)] += 1;
+            }
         }
     } else {
         for i in (0..nd).step_by(cstep) {
@@ -172,7 +189,19 @@ pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
 }
 
 /// The segment selection and output of [`train`], with window counters of type `W`.
+#[inline(always)]
 fn select<W: WinCtr>(
+    s: &[u8],
+    key: &impl Fn(usize) -> usize,
+    freq: Vec<u32>,
+    c: &TrainParams,
+    k: usize,
+) -> Vec<u8> {
+    select_with::<W, SPLIT_LOOPS>(s, key, freq, c, k)
+}
+
+/// [`select`] with the segment scan split (`SPLIT`, [`SPLIT_LOOPS`]) or not.
+fn select_with<W: WinCtr, const SPLIT: bool>(
     s: &[u8],
     key: &impl Fn(usize) -> usize,
     mut freq: Vec<u32>,
@@ -203,22 +232,61 @@ fn select<W: WinCtr>(
         let mut score = 0u64;
         let mut best = (0u64, start);
         let mut ws = start;
-        for we in start..end {
-            let h = key(we);
-            if segf[h].is_zero() {
-                score += freq[h] as u64;
+        if SPLIT {
+            // The scan reads below end + 8 <= s.len(): one slice for it lets the compiler drop
+            // the per-read bounds checks (ws < we < end).
+            let sw = &s[..end + 8];
+            let sh = 64 - 8 * d as u32;
+            let key = |i: usize| -> usize { (hmul(rd64(sw, i), sh) >> (64 - F)) as usize };
+            // Fill: the first kd k-mers (end >= start + kd); the window is full at the last.
+            for we in start..start + kd {
+                let h = key(we);
+                if segf[h].is_zero() {
+                    score += freq[h] as u64;
+                }
+                segf[h].inc();
             }
-            segf[h].inc();
-            if we + 1 - ws > kd {
+            if score > best.0 {
+                best = (score, ws);
+            }
+            // Full window: add k-mer we, drop k-mer ws, then compare.
+            for we in start + kd..end {
+                let h = key(we);
+                if segf[h].is_zero() {
+                    score += freq[h] as u64;
+                }
+                segf[h].inc();
                 let h0 = key(ws);
                 segf[h0].dec();
                 if segf[h0].is_zero() {
                     score -= freq[h0] as u64;
                 }
                 ws += 1;
+                if score > best.0 {
+                    // A new best is rare once the scan is under way: a branch, not a select
+                    // (a select chains every step on the previous best).
+                    cold_path();
+                    best = (score, ws);
+                }
             }
-            if we + 1 - ws == kd && score > best.0 {
-                best = (score, ws);
+        } else {
+            for we in start..end {
+                let h = key(we);
+                if segf[h].is_zero() {
+                    score += freq[h] as u64;
+                }
+                segf[h].inc();
+                if we + 1 - ws > kd {
+                    let h0 = key(ws);
+                    segf[h0].dec();
+                    if segf[h0].is_zero() {
+                        score -= freq[h0] as u64;
+                    }
+                    ws += 1;
+                }
+                if we + 1 - ws == kd && score > best.0 {
+                    best = (score, ws);
+                }
             }
         }
         for t in ws..end {
@@ -295,6 +363,78 @@ mod tests {
                     assert_eq!(select::<u16>(s, &key, freq, &c, k), wide, "d {d}");
                 }
                 assert!(!got.is_empty() && got.len() <= MAX_DICT_SIZE);
+            }
+        }
+    }
+
+    /// The split segment scan (x86's form) and the original one choose the same segments, for
+    /// every k-mer length, short and long segments, dictionaries smaller than, equal to and
+    /// larger than a segment, and run-rich, small-alphabet and random samples (both counter
+    /// widths).
+    #[test]
+    fn split_scan_matches_original() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let n = 300_000;
+        let random: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+        let small: Vec<u8> = (0..n).map(|_| b"abcd"[(next() % 4) as usize]).collect();
+        let mut runs = Vec::with_capacity(n);
+        while runs.len() < n {
+            let b = next() as u8;
+            let l = 1 + (next() % 40) as usize;
+            runs.extend(core::iter::repeat_n(b, l));
+        }
+        runs.truncate(n);
+        let text: Vec<u8> = (0..n)
+            .map(|i| {
+                b"the quick brown fox jumps over the lazy dog "
+                    [(i * 7 + (next() % 3) as usize) % 44]
+            })
+            .collect();
+        for s in [&random, &small, &runs, &text] {
+            for (size, seg, d, step) in [
+                (16384, 1024, 7, 2),
+                (65535, 1024, 7, 2),
+                (4096, 1024, 8, 1),
+                (1000, 1024, 3, 1),
+                (1024, 1024, 1, 3),
+                (65535, 64, 5, 2),
+                (2000, 300, 2, 7),
+                (65535, 65536, 7, 2),
+            ] {
+                let c = TrainParams::new(size)
+                    .unwrap()
+                    .segment(seg)
+                    .unwrap()
+                    .kmer(d)
+                    .unwrap()
+                    .step(step)
+                    .unwrap();
+                let k = c.k.min(c.size.max(c.d));
+                let nd = s.len() - 8;
+                let key = |i: usize| -> usize {
+                    (hmul(rd64(s, i), 64 - 8 * d as u32) >> (64 - F)) as usize
+                };
+                let mut freq = vec![0u32; 1 << F];
+                for i in (0..nd).step_by(step) {
+                    freq[key(i)] += 1;
+                }
+                let want = select_with::<u32, false>(s, &key, freq.clone(), &c, k);
+                assert_eq!(
+                    select_with::<u32, true>(s, &key, freq.clone(), &c, k),
+                    want,
+                    "u32 size {size} seg {seg} d {d} step {step}"
+                );
+                if k - d + 1 < u16::MAX as usize {
+                    assert_eq!(select_with::<u16, true>(s, &key, freq.clone(), &c, k), want);
+                    assert_eq!(select_with::<u16, false>(s, &key, freq, &c, k), want);
+                }
+                assert_eq!(train(s, &c), want, "train size {size} seg {seg} d {d}");
             }
         }
     }

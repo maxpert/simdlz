@@ -16,7 +16,7 @@ use core::hint::cold_path;
 use core::ptr;
 
 use crate::format::{hdr_check, header, SLACK};
-use crate::simd::{Simd, UNROLL_PROBES};
+use crate::simd::{Simd, SPLIT_EXITS, UNROLL_PROBES};
 use crate::{Error, MAX_BLOCK_SIZE};
 
 /// Minimum match length.
@@ -323,11 +323,19 @@ unsafe fn ext_dict<S: Simd>(
     }
 }
 
+/// `extend_emit`'s page-candidate flag: read from the probe.
+const OKP_RUN: u8 = 0;
+/// `extend_emit`'s page-candidate flag: known set by the caller.
+const OKP_SET: u8 = 1;
+/// `extend_emit`'s page-candidate flag: known clear by the caller.
+const OKP_CLEAR: u8 = 2;
+
 /// Extends the candidates of a probe at `ip`, emits the best match of at least MM bytes (with
 /// backward extension), and moves the parse past it. Returns false if no candidate is long
-/// enough.
+/// enough. `OKP` says whether the page-candidate flag is `pr.okp` (`OKP_RUN`) or known to the
+/// caller (`OKP_SET`, `OKP_CLEAR`, equal to `pr.okp`).
 #[inline(always)]
-unsafe fn extend_emit<S: Simd>(
+unsafe fn extend_emit<S: Simd, const OKP: u8>(
     s: &mut St,
     ix: &IndexRef<'_>,
     em: &mut Em,
@@ -346,14 +354,19 @@ unsafe fn extend_emit<S: Simd>(
         let room = len - p;
         let mut bl = MM - 1;
         let mut bv = usize::MAX;
-        if pr.okp {
+        let okp = match OKP {
+            OKP_RUN => pr.okp,
+            OKP_SET => true,
+            _ => false,
+        };
+        if okp {
             let l = 4 + common::<S>(sp.add(pr.rpos + 4), sp.add(p + 4), lim - 4, room - 4);
             if l > bl {
                 bl = l;
                 bv = n + pr.rpos;
             }
         }
-        if pr.okd {
+        if pr.okd && (!SPLIT_EXITS || ix.probe_rest(pr.pos, p)) {
             let l = ext_dict::<S>(dp, sp, n, pr.pos, p, lim, room);
             if l > bl {
                 bl = l;
@@ -453,6 +466,9 @@ unsafe fn parse<S: Simd>(sc: &mut EncScratch, src: &[u8], ix: &IndexRef<'_>, em:
         }};
     }
     'outer: loop {
+        // The exit's page-candidate flag: a constant per exit with `SPLIT_EXITS`, else
+        // `OKP_RUN` (read from the probe).
+        let mut okp_at = OKP_RUN;
         // SAFETY: every probe is at q < limit = len - 8: 8 bytes readable at q;
         // rel + MIN_OFF <= q => rpos < q; hash indexes are below the table sizes.
         let pr = unsafe {
@@ -486,7 +502,17 @@ unsafe fn parse<S: Simd>(sc: &mut EncScratch, src: &[u8], ix: &IndexRef<'_>, em:
                         ip += (ip - anchor) >> SKIP_SH;
                     } else {
                         let (c, pr) = probe!(ip);
-                        if c {
+                        if SPLIT_EXITS {
+                            // The range check waits for the candidate code (`SPLIT_EXITS`).
+                            if pr.okp {
+                                okp_at = OKP_SET;
+                                break 'srch pr;
+                            }
+                            if pr.okd {
+                                okp_at = OKP_CLEAR;
+                                break 'srch pr;
+                            }
+                        } else if c {
                             break 'srch pr;
                         }
                         ip += 1;
@@ -504,10 +530,19 @@ unsafe fn parse<S: Simd>(sc: &mut EncScratch, src: &[u8], ix: &IndexRef<'_>, em:
             }
         };
         let mut pr = pr;
-        pr.okd &= ix.probe_rest(pr.pos, ip);
+        if !SPLIT_EXITS {
+            pr.okd &= ix.probe_rest(pr.pos, ip);
+        }
         s.ip = ip;
         // SAFETY: ip < limit.
-        if (pr.okp | pr.okd) && unsafe { extend_emit::<S>(&mut s, ix, em, ip, &pr) } {
+        let hit = unsafe {
+            match okp_at {
+                OKP_SET => extend_emit::<S, OKP_SET>(&mut s, ix, em, ip, &pr),
+                OKP_CLEAR => extend_emit::<S, OKP_CLEAR>(&mut s, ix, em, ip, &pr),
+                _ => (pr.okp | pr.okd) && extend_emit::<S, OKP_RUN>(&mut s, ix, em, ip, &pr),
+            }
+        };
+        if hit {
             if s.done {
                 break;
             }
