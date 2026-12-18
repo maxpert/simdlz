@@ -16,7 +16,9 @@
 //! Environment: `SIMDLZ_DATA` (directory with `silesia/{dickens,xml,nci,osdb,samba}` and
 //! `gh.jsonl`), `CORPORA` (default `dickens,xml,nci,osdb,samba,gh`), `DICTS` (default
 //! `0,16384,65535`), `PASSES` (31), `GATES` (comma list of gate id prefixes, default all), `OUT`
-//! (also write the result lines to this file).
+//! (also write the result lines to this file), `ISA` (scalar, neon, sse4.2, avx2; default the
+//! detected one: both sides run on it; the one-call `block::*` gates P5 and P7-block run only on
+//! the detected ISA).
 //!
 //! Cells as the POC matrix: per corpus the first 8 MiB, the first 4 MiB the training prefix, the
 //! rest (a multiple of 16 KiB) cut into 4 KiB blocks. Dictionaries: the crate's trainer and replay
@@ -34,7 +36,8 @@ use std::hint::black_box;
 use std::os::raw::{c_char, c_int, c_void};
 use std::time::Instant;
 
-use simdlz::{block, Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Level};
+use simdlz::__internal::{self, KernelSet};
+use simdlz::{block, Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Isa, Level};
 use zstd::zstd_safe::zstd_sys as zs;
 use zxc_sys as z;
 
@@ -295,7 +298,57 @@ fn orig_train(prefix: &[u8], ds: usize) -> Vec<u8> {
 }
 
 fn okern() -> &'static orig::Kernels {
-    orig::Kernels::for_level(orig::SimdLevel::detect()).unwrap()
+    orig::Kernels::for_level(olevel()).unwrap()
+}
+
+/// The ISA under test: `ISA` (scalar, neon, sse4.2, avx2: the crate's names) or the detected one. Both sides run on
+/// it: the crate through `__internal`, the POC through `with_level`.
+fn isa() -> Isa {
+    match std::env::var("ISA").ok().as_deref() {
+        None | Some("") => Isa::detect(),
+        Some(n) => [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2]
+            .into_iter()
+            .find(|i| i.name() == n)
+            .filter(|i| i.is_available())
+            .unwrap_or_else(|| panic!("ISA={n}: unknown or not available")),
+    }
+}
+
+fn olevel() -> orig::SimdLevel {
+    match isa() {
+        Isa::Scalar => orig::SimdLevel::Scalar,
+        Isa::Neon => orig::SimdLevel::Neon,
+        Isa::Sse42 => orig::SimdLevel::Sse42,
+        Isa::Avx2 => orig::SimdLevel::Avx2,
+        i => panic!("ISA {}: no POC level", i.name()),
+    }
+}
+
+/// Whether `ISA` is the detected one (the one-call `block::*` entries use the detected ISA only).
+fn native() -> bool {
+    isa() == Isa::detect()
+}
+
+fn ks() -> KernelSet {
+    KernelSet::Isa(isa())
+}
+fn compressor() -> Compressor {
+    __internal::compressor(ks()).unwrap()
+}
+fn decompressor() -> Decompressor {
+    __internal::decompressor(ks()).unwrap()
+}
+fn dict_decompressor(d: &Dict) -> DictDecompressor {
+    __internal::dict_decompressor(d, ks()).unwrap()
+}
+fn train(prefix: &[u8], ds: usize) -> EncoderDict {
+    __internal::train_encoder_dictionary(&[prefix], ds, Level::Default, ks()).unwrap()
+}
+fn odecoder() -> orig::Decoder {
+    orig::Decoder::with_level(olevel()).unwrap()
+}
+fn oencoder() -> orig::Encoder {
+    orig::Encoder::with_level(olevel(), PAGE).unwrap()
 }
 
 fn cells(dir: &str, fail: &mut Vec<String>) -> Vec<Cell> {
@@ -309,8 +362,7 @@ fn cells(dir: &str, fail: &mut Vec<String>) -> Vec<Cell> {
         for &ds in &dss {
             let own = orig_train(&prefix, ds);
             let oix = orig::DictIndex::build(okern(), &own, &prefix);
-            let ed = (ds > 0)
-                .then(|| simdlz::train_encoder_dictionary(&[&prefix], ds, Level::Default).unwrap());
+            let ed = (ds > 0).then(|| train(&prefix, ds));
             // P8: the replay path gives the POC's dictionary bytes and index.
             if let Some(e) = &ed {
                 if e.as_bytes() != &own[..] {
@@ -352,9 +404,9 @@ fn cells(dir: &str, fail: &mut Vec<String>) -> Vec<Cell> {
                 zxc,
             };
             // Blocks: the POC encoder's; and P6/P7 byte identity of every encode entry.
-            let mut oe = orig::Encoder::new(PAGE).unwrap();
+            let mut oe = oencoder();
             let mut ob = Vec::new();
-            let mut cc = Compressor::new();
+            let mut cc = compressor();
             let mut dst = vec![0u8; simdlz::max_compressed_len(PAGE)];
             let mut app = Vec::new();
             let (mut arena, mut offs) = (Vec::new(), Vec::new());
@@ -403,7 +455,7 @@ fn freq3_ratio(c: &Cell) -> f64 {
         return 0.0;
     }
     let f = EncoderDict::new(&c.own, Level::Default).unwrap();
-    let mut cc = Compressor::new();
+    let mut cc = compressor();
     let mut v = Vec::new();
     for p in c.pages() {
         cc.compress_block_append(p, Some(&f), &mut v).unwrap();
@@ -414,9 +466,9 @@ fn freq3_ratio(c: &Cell) -> f64 {
 /// Every decode entry decodes every block of the cell (and zxc-C does).
 fn check_decode(c: &mut Cell, fail: &mut Vec<String>) {
     let d = Dict::new(&c.own).unwrap();
-    let mut dd = DictDecompressor::new(&d);
-    let mut dec = Decompressor::new();
-    let mut od = orig::Decoder::new().unwrap();
+    let mut dd = dict_decompressor(&d);
+    let mut dec = decompressor();
+    let mut od = odecoder();
     let mut out = vec![0u8; PAGE + ZPAD];
     let mut bad = [0usize; 8];
     let blocks: Vec<Vec<u8>> = c.blocks().map(|b| b.to_vec()).collect();
@@ -530,6 +582,8 @@ impl G {
     fn applies(self, ds: usize) -> bool {
         match self {
             G::P1Hot | G::P1Fresh | G::P2 | G::P6Into | G::P6Append | G::P8 => ds > 0,
+            // The one-call entries run on the detected ISA only.
+            G::P5Vec | G::P5Into | G::P7Block | G::P7BlockInto => ds == 0 && native(),
             _ => ds == 0,
         }
     }
@@ -551,15 +605,15 @@ struct Ctx {
 
 impl Ctx {
     fn new(c: &Cell) -> Ctx {
-        let mut dd = DictDecompressor::new(&Dict::new(&c.own).unwrap());
+        let mut dd = dict_decompressor(&Dict::new(&c.own).unwrap());
         dd.reserve(PAGE).unwrap();
-        let mut dec = Decompressor::new();
+        let mut dec = decompressor();
         dec.reserve(PAGE).unwrap();
-        let mut cc = Compressor::new();
+        let mut cc = compressor();
         cc.reserve(PAGE).unwrap();
         Ctx {
-            od: orig::Decoder::new().unwrap(),
-            oe: orig::Encoder::new(PAGE).unwrap(),
+            od: odecoder(),
+            oe: oencoder(),
             ob: Vec::with_capacity(PAGE + 128),
             dd,
             dec,
@@ -700,7 +754,7 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
             black_box(ix.table().as_ptr());
         }
         (G::P8, true) => {
-            let e = simdlz::train_encoder_dictionary(&[&c.prefix], c.ds, Level::Default).unwrap();
+            let e = train(&c.prefix, c.ds);
             black_box(e.as_bytes().as_ptr());
         }
     }
@@ -756,8 +810,8 @@ fn main() {
     let dir = env("SIMDLZ_DATA", "data");
     println!(
         "simdlz-gate {cmd}: crate isa {}, POC level {}",
-        simdlz::Isa::detect().name(),
-        orig::SimdLevel::detect()
+        isa().name(),
+        olevel()
     );
     let mut fail = Vec::new();
     let t0 = Instant::now();
@@ -819,7 +873,7 @@ fn main() {
                         ins[s as usize] = b.saturating_sub(a) as f64 / per;
                     }
                 }
-                let r = if timed { reference(g, c, x) } else { None };
+                let r = reference(g, c, x);
                 if pass > 0 || passes == 1 {
                     let a = &mut acc[ci][gi];
                     a.ratio.push(ns[1] / ns[0]);
@@ -838,12 +892,13 @@ fn main() {
         "gate loops {:.1} s ({passes} passes)",
         t1.elapsed().as_secs_f64()
     );
+    // The report is built in both modes (check exercises it); only gates prints it.
     let mut lines = Vec::new();
-    if timed {
+    {
         lines.push(format!(
             "# simdlz-gate gates: {passes} passes (first dropped), crate {} vs POC {}; ratio = crate time / POC time (<= 1.00 passes); ref = crate time / C reference (zxc-C decode for P1/P4 hot, LZ4+ZDICT encode for P6/P7 into)",
-            simdlz::Isa::detect().name(),
-            orig::SimdLevel::detect()
+            isa().name(),
+            olevel()
         ));
         lines.push("gate cell median q1 q3 ns_crate ns_poc instr_crate instr_poc ref".into());
         for (gi, &g) in gates.iter().enumerate() {
@@ -877,10 +932,17 @@ fn main() {
             lines.push(format!("{} worst-cell-median {worst:.3}", g.id()));
         }
     }
-    for l in &lines {
-        println!("{l}");
+    if timed {
+        for l in &lines {
+            println!("{l}");
+        }
+    } else {
+        println!(
+            "report built: {} lines (printed by gates only)",
+            lines.len()
+        );
     }
-    if let Ok(p) = std::env::var("OUT") {
+    if let (true, Ok(p)) = (timed, std::env::var("OUT")) {
         std::fs::write(&p, lines.join("\n") + "\n").unwrap();
     }
     if fail.is_empty() {
