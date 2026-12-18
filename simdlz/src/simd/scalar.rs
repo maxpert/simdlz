@@ -167,6 +167,8 @@ pub(crate) static KERNELS_W32: Kernels = kernels_of!(Isa::Scalar, w32);
 #[cfg(simdlz_internal)]
 impl Simd for ScalarW32 {
     const CMP_W: usize = 32;
+    // As Avx2: per-sequence offset loads (DEC_TOKEN_END_* stay 0, also as Avx2).
+    const DEC_OFF_LOADS: bool = true;
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
         // SAFETY: the caller guarantees 32 readable bytes at a and b.
