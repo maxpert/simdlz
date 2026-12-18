@@ -94,7 +94,7 @@ pub fn set(name: &str) -> Vec<Line> {
     manifest().into_iter().filter(|l| l.set == name).collect()
 }
 
-/// The trained 64 KiB dictionary of the golden set (POC trainer output).
+/// The trained 64 KiB dictionary of the golden set (reference trainer output).
 pub fn train64k() -> Vec<u8> {
     read("dicts/train64k.bin")
 }

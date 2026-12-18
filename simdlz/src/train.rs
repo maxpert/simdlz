@@ -12,7 +12,7 @@ const F: u32 = 16;
 /// x86: the frequency count as an index loop, and the segment scan split into a fill phase
 /// and a full-window phase that reads through a slice ending at `end + 8` and takes a new best
 /// as a (cold) branch. Same counts and choices, so the same dictionary. Measured on Ivy Bridge
-/// (P8): the original loops ran 1.05x the POC's instructions (the `step_by` trip counter, the
+/// (P8): the original loops ran 1.05x the baseline's instructions (the `step_by` trip counter, the
 /// window-size compares and a runtime `kd` took registers: the hash multiplier was
 /// rematerialised twice per step); these run 0.83x, at 0.95x its cycles. aarch64 keeps the
 /// original loops (its code is unchanged).

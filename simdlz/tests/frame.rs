@@ -1,7 +1,7 @@
 //! Frame v1 (FORMAT.md §2, feature `frame`), golden set F1 and one reject per rule.
 //!
-//! The POC has no frame: the F1 frames were assembled by `tools/golden-gen` from FORMAT.md §2
-//! around POC encoder blocks (XXH3-64 seed 0 for the header check, `dict_id` and checksum).
+//! The reference has no frame: the F1 frames were assembled by `tools/golden-gen` from FORMAT.md §2
+//! around reference encoder blocks (XXH3-64 seed 0 for the header check, `dict_id` and checksum).
 //! `FrameOptions` defaults are not specified, so every test sets both options explicitly.
 //!
 //! Seeds: `SIMDLZ_SEEDS` (default 400), `SIMDLZ_SEED` replays one.

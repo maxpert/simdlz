@@ -63,12 +63,12 @@ pub(crate) type AppendFn = unsafe fn(&mut Vec<u8>, &[u8], usize, *mut u8) -> Res
 /// aarch64 parse loop: one streak of four probes unrolled (same bytes as the rolled loop; the
 /// rolled one is faster on x86, where the unrolled loop spilled).
 pub(crate) const UNROLL_PROBES: bool = cfg!(target_arch = "aarch64");
-/// x86 parse: each exit of the search loop (page candidate; dictionary tag only) enters its
-/// own copy of the candidate code, with the page-candidate flag a constant, and the dictionary
+/// x86 parse: each exit of the search loop (in-block candidate; dictionary tag only) enters its
+/// own copy of the candidate code, with the in-block-candidate flag a constant, and the dictionary
 /// range check (`probe_rest`) moves into that code's dictionary branch (a failed check is a
 /// miss either way: same decisions, same bytes). Measured on Ivy Bridge (P6, nci d16384,
-/// LBR): with one copy, its page-candidate test after the two exits merged mispredicted on
-/// ~15% of candidates (the POC's on 0.2%: history aliasing of the two exit branches, which sit
+/// LBR): with one copy, its in-block-candidate test after the two exits merged mispredicted on
+/// ~15% of candidates (the baseline's on 0.2%: history aliasing of the two exit branches, which sit
 /// 4 bytes apart), +15% branch mispredictions per block in all. aarch64 keeps one copy.
 pub(crate) const SPLIT_EXITS: bool = cfg!(target_arch = "x86_64");
 /// aarch64 copy-out after a dictionary decode: the level's 32-byte copies; x86 keeps libc
@@ -87,13 +87,13 @@ pub(crate) const EXACT_SEQ_IN_LOOP: bool = cfg!(target_arch = "x86_64");
 /// instead of called. On x86-64 a value live across a call needs one of the six callee-saved
 /// registers, and the batch keeps more than six live: with the 17 call sites in the loop the
 /// batch spilled the offsets word, the offset cursor and the sequence count. Measured on Ivy
-/// Bridge (`simdlz-gate counters`, P3-append-hot geomean crate / POC instructions): SSE4.2
+/// Bridge (`simdlz-gate counters`, P3-append-hot geomean crate / baseline instructions): SSE4.2
 /// 1.057 -> 1.040, scalar 1.061 -> 1.017. aarch64 (ten callee-saved registers) keeps the call.
 pub(crate) const INLINE_OVERLAP_BYTES: bool = cfg!(target_arch = "x86_64");
 /// x86 `MODE_UNINIT`: the 4x batch room test compares against the precomputed bound, as the
 /// other modes do, instead of recomputing the distance (aarch64 keeps the distance form, one
 /// value fewer live). On top of `INLINE_OVERLAP_BYTES`, on Ivy Bridge (P3-append-hot geomean
-/// crate / POC): SSE4.2 instructions 1.040 -> 1.011, cycles 1.046 -> 1.024.
+/// crate / baseline): SSE4.2 instructions 1.040 -> 1.011, cycles 1.046 -> 1.024.
 pub(crate) const UNINIT_ROOM_BOUND: bool = cfg!(target_arch = "x86_64");
 
 impl Kernels {

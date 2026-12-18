@@ -1,7 +1,7 @@
-//! Verbatim excerpt of `research/compression-2026-12-17/pocdictidx/simdlz/src/ixr.rs` (POC dictidx):
+//! Verbatim excerpt of an earlier implementation's index module:
 //! the helpers and rule 3 (`freq3`), the index the DESIGN.md §7 Decision builds from dictionary
 //! bytes alone. Only the `use` of `T2` (unused here) is dropped. Added to a copy of the
-//! `pocx86tune` crate by `tools/golden-gen/run.sh`. Not rustfmt-ed, to stay verbatim.
+//! reference crate by `tools/golden-gen/run.sh`. Not rustfmt-ed, to stay verbatim.
 #![allow(dead_code)]
 
 use crate::enc::hmul;

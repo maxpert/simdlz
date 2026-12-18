@@ -1,8 +1,8 @@
-//! Golden vectors (FORMAT.md §3), generated from the frozen POC crate by
+//! Golden vectors (FORMAT.md §3), generated from the frozen reference crate by
 //! `tools/golden-gen/run.sh` (see `tests/golden/README.md`).
 //!
 //! - D1 valid hand-built blocks and D2 rejects: every decode entry, every ISA.
-//! - D3 POC encoder blocks of synthetic inputs (`blocks.bin`): every decode entry, every ISA.
+//! - D3 reference encoder blocks of synthetic inputs (`blocks.bin`): every decode entry, every ISA.
 //! - E1 encoder digests: every encode entry, every ISA, no dictionary / freq3 index
 //!   (`EncoderDict::new`) / replay index (`train_encoder_dictionary`), fresh and reloaded
 //!   (`to_bytes`/`from_bytes`). Pins G4 (DESIGN.md §3) and the §7 Decision's two index paths.

@@ -4,7 +4,7 @@
 //!   `TrainParams`, unavailable ISAs, huge lengths (no allocation from an untrusted length).
 //! - Bytes: random and hostile blocks into every decode entry on every ISA, compared with the
 //!   FORMAT.md §1 model (`Ok` exactly when the model accepts, with its bytes), and mutants of
-//!   valid blocks (hand-built, POC encoder blocks, random programs).
+//!   valid blocks (hand-built, reference encoder blocks, random programs).
 //! - Read bounds (review round 2, R1): every block is decoded from the start of a buffer
 //!   followed by sentinel bytes, twice with two different sentinels; no result and no `dst`
 //!   (on `Ok` or `Err`) may differ between the two (`common::api::SentinelDecoders`).
@@ -402,7 +402,7 @@ fn random_bytes_into_every_decode_entry() {
     }
 }
 
-/// The valid blocks the mutants start from: D1, POC encoder blocks, random programs.
+/// The valid blocks the mutants start from: D1, reference encoder blocks, random programs.
 fn bases() -> Vec<(Vec<u8>, Vec<u8>, usize)> {
     let mut v: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new(); // block, dict, raw_len
     for x in vectors::d1() {

@@ -1,5 +1,5 @@
 # Golden-vector generator (FORMAT.md §3). Not a workspace member: run it with run.sh, which
-# copies the frozen POC sources into ./poc first.
+# copies the frozen reference sources into ./poc first.
 [package]
 name = "simdlz-golden-gen"
 version = "0.0.0"

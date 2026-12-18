@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["simdlz", "simdlz-bench"]
-# The golden-vector generator builds the frozen POC sources; it is run by hand, never by the
+# The golden-vector generator builds the frozen reference sources; it is run by hand, never by the
 # workspace (tools/golden-gen/README.md).
 exclude = ["tools/golden-gen"]
 
@@ -10,7 +10,7 @@ edition = "2021"
 license = "MIT"
 authors = ["Zohaib Sibte Hassan"]
 
-# The speed-gate build of simdlz-bench (`--profile gate`): the POC's release settings, so the
+# The speed-gate build of simdlz-bench (`--profile gate`): the reference's release settings, so the
 # frozen baseline (orig/) and the crate are compiled alike in one binary.
 [profile.gate]
 inherits = "release"

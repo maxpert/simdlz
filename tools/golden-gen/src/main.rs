@@ -1,16 +1,16 @@
-//! Golden-vector generator (FORMAT.md §3). The oracle is the frozen POC crate
-//! (`pocx86tune/simdlz`, copied to ./poc by run.sh, plus POC dictidx's `freq3` and
+//! Golden-vector generator (FORMAT.md §3). The oracle is the frozen reference crate
+//! (the reference crate, copied to ./poc by run.sh, plus its `freq3` and
 //! `DictIndex::from_table`). Inputs, hand-built blocks and the reference model come from the
 //! test tree (`simdlz/tests/common`), so the tests rebuild exactly what is recorded here.
 //!
 //! Writes into the directory given as the only argument:
 //! - `manifest.txt`: one line per vector (format in the header it writes);
-//! - `dicts/train64k.bin`: the POC trainer's dictionary of the golden training samples;
-//! - `blocks.bin`: POC encoder blocks of every E1 input of <= 4,096 bytes (set D3);
-//! - `frames.bin`: the F1 frames (FORMAT.md §2, built here from POC blocks).
+//! - `dicts/train64k.bin`: the reference trainer's dictionary of the golden training samples;
+//! - `blocks.bin`: reference encoder blocks of every E1 input of <= 4,096 bytes (set D3);
+//! - `frames.bin`: the F1 frames (FORMAT.md §2, built here from reference blocks).
 //!
-//! Every recorded block is checked before it is written: the POC decoder (scalar and the
-//! host's SIMD level) and the reference model must both return the input; the POC encoder on
+//! Every recorded block is checked before it is written: the reference decoder (scalar and the
+//! host's SIMD level) and the reference model must both return the input; the reference encoder on
 //! the SIMD level must give the scalar bytes.
 
 #[path = "../../../simdlz/tests/common/format.rs"]
@@ -76,7 +76,7 @@ fn encode(level: SimdLevel, ix: &DictIndex, src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// FORMAT.md §2 frame v1 around POC blocks.
+/// FORMAT.md §2 frame v1 around reference blocks.
 fn frame(content: &[u8], ix: &DictIndex, dict: Option<&[u8]>, checksum: bool, log2: u8) -> Vec<u8> {
     let mut f = b"SDLZ".to_vec();
     f.push(1);

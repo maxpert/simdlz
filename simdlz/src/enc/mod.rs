@@ -323,16 +323,16 @@ unsafe fn ext_dict<S: Simd>(
     }
 }
 
-/// `extend_emit`'s page-candidate flag: read from the probe.
+/// `extend_emit`'s in-block-candidate flag: read from the probe.
 const OKP_RUN: u8 = 0;
-/// `extend_emit`'s page-candidate flag: known set by the caller.
+/// `extend_emit`'s in-block-candidate flag: known set by the caller.
 const OKP_SET: u8 = 1;
-/// `extend_emit`'s page-candidate flag: known clear by the caller.
+/// `extend_emit`'s in-block-candidate flag: known clear by the caller.
 const OKP_CLEAR: u8 = 2;
 
 /// Extends the candidates of a probe at `ip`, emits the best match of at least MM bytes (with
 /// backward extension), and moves the parse past it. Returns false if no candidate is long
-/// enough. `OKP` says whether the page-candidate flag is `pr.okp` (`OKP_RUN`) or known to the
+/// enough. `OKP` says whether the in-block-candidate flag is `pr.okp` (`OKP_RUN`) or known to the
 /// caller (`OKP_SET`, `OKP_CLEAR`, equal to `pr.okp`).
 #[inline(always)]
 unsafe fn extend_emit<S: Simd, const OKP: u8>(

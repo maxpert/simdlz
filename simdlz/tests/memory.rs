@@ -1,7 +1,7 @@
 //! G6 (DESIGN.md §3, §6): memory is reported and bounded. Each object reports
 //! `memory_bytes()`, which covers the heap it holds; after `reserve(n)`, calls with
 //! `raw_len <= n` do not allocate (`append` excepted). The bounds come from DESIGN.md §6's table
-//! (measured POC sizes) with slack.
+//! (measured reference sizes) with slack.
 //!
 //! This binary counts allocations with a `GlobalAlloc` that forwards to `System`; counters are
 //! per thread, so parallel tests do not disturb each other.

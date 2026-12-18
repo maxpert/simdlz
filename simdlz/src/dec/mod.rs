@@ -85,8 +85,8 @@ unsafe fn wild_copy32<S: Simd>(mut d: *mut u8, mut s: *const u8, len: usize) {
 ///
 /// Measured (`simdlz-gate counters`, crate instructions per block against `wild_copy32`): on
 /// NEON `wild_copy32` compiles to a base+index loop of 8 instructions per 32 bytes in
-/// `MODE_UNINIT` (the POC gets 5 from the same source), costing literal-heavy blocks up to
-/// 1.04x the POC; this form cuts osdb 12% and no cell rises (NEON, scalar; x86 SSE4.2 and
+/// `MODE_UNINIT` (the baseline gets 5 from the same source), costing literal-heavy blocks up to
+/// 1.04x the baseline; this form cuts osdb 12% and no cell rises (NEON, scalar; x86 SSE4.2 and
 /// scalar under callgrind). `MODE_PAD` keeps `wild_copy32`: there this form moves the
 /// dictionary gates' register allocation (scalar P1/P2 up to +3.5%). `MODE_EXACT` takes it
 /// together with the held 4x bound (see `spl_impl`); on its own it cost x86 scalar 3.4%.

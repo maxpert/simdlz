@@ -1,6 +1,6 @@
 //! FORMAT.md §3 sets D1 (valid hand-built blocks) and D2 (one vector per MUST-reject rule),
 //! built by [`super::format`], not by any encoder. Shared, through `#[path]`, with the golden
-//! generator (which decodes D1 with the POC decoder and records the digests); **frozen once
+//! generator (which decodes D1 with the reference decoder and records the digests); **frozen once
 //! the goldens exist**.
 
 use super::format::{execute, op, plan, raw_block, reseal_len, seal, Op, Parts};
