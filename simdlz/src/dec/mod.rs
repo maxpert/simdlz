@@ -274,10 +274,20 @@ unsafe fn seq_exact(
     }
 }
 
-/// The sequence loop for a block of `n` bytes. Returns the number of extras bytes consumed.
+/// The sequence loop for a block of `n` bytes, trailing literals included. Returns the extras
+/// cursor after the last sequence (in `[ext start, ext end]`); the caller checks the extras and
+/// the tail ([`finish`]).
+///
+/// `n` is not passed: it is `cap - ZPAD` in the pad modes and `cap` in `MODE_EXACT`, so the
+/// block end is `d_end` less the pad. Values needed only at the block end are not kept across
+/// the loops (the block start, `n`, the extras start), and the result fits in two registers.
+/// Each value kept live across the 4x batch costs a register the batch needs (measured on NEON:
+/// keeping the three to the end cost up to 12% more instructions per block on the dictionary
+/// gates, from spills and rematerialised table addresses in the escape paths).
 ///
 /// # Safety
-/// `cap` bytes writable at dst (`n + ZPAD` in the pad modes, `n` in `MODE_EXACT`), initialised
+/// `cap` bytes writable at dst (`n + ZPAD` in the pad modes, `n` in `MODE_EXACT`; `n` is
+/// derived from `cap` this way, so `cap` must be exactly that), initialised
 /// except in `MODE_UNINIT`; in `MODE_PAD` 32 more readable past `cap` (the pattern reads);
 /// with DICT, `dn` initialised bytes before dst in the same allocation; `s` as `parse_spl`
 /// returns it (lits.len() >= n_lit + 32; tok n_seq bytes; off n_seq * width bytes). Called only
@@ -288,8 +298,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
     dst: *mut u8,
     cap: usize,
     dn: usize,
-    n: usize,
-) -> Result<usize, Error> {
+) -> Result<*const u8, Error> {
     let cap = if PLAIN_CAP {
         cap
     } else {
@@ -314,8 +323,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         };
         let mut t_ptr = s.tok.as_ptr();
         let mut o_ptr = s.off.as_ptr();
-        let e0 = s.ext.as_ptr();
-        let mut e_ptr = e0;
+        let mut e_ptr = s.ext.as_ptr();
         let e_end = e_ptr.add(s.ext.len());
         let mut d_ptr = dst;
         let d_end = dst.add(cap);
@@ -325,11 +333,27 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         } else {
             dst
         };
+        // Room for a 4x batch at d (d <= d_end always holds). MODE_PAD compares against the
+        // precomputed bound; MODE_UNINIT and MODE_EXACT recompute the distance each batch, which
+        // keeps one value fewer live across the loop (measured: in MODE_EXACT on NEON the extras
+        // cursor otherwise lives on the stack, a store and reload per varint; on x86 the same
+        // form cuts MODE_UNINIT instructions and costs MODE_PAD 2%, so MODE_PAD keeps the bound).
+        let room4 = |d: *mut u8| {
+            if MODE == MODE_PAD {
+                d < d_end_safe
+            } else {
+                d_end as usize - d as usize > MARGIN_4X
+            }
+        };
         let off_span: usize = if OFF8 { 1 << 8 } else { 1 << 16 };
         let span = off_span.saturating_sub(dict_size);
         let d_bounds = if span >= cap { d_end } else { dst.add(span) };
         let ow: usize = if OFF8 { 1 } else { 2 };
         let mut n_seq = s.n_seq;
+        // MODE_EXACT: the sequence whose reserve failed (literals still to copy, match length,
+        // offset), decoded by seq_exact after the loop. Keeping that call out of the loop body
+        // keeps the batch's values in registers (a call inside clobbers the caller-saved ones).
+        let mut pend = (0usize, 0usize, 0usize);
 
         // One sequence of a 4x batch: `$k` its index (0..4), `$nrem` the sequences after it.
         macro_rules! seq {
@@ -348,7 +372,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                         if ml == 15 {
                             ml += rvarint(&mut e_ptr, e_end);
                         }
-                        (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, ll, ml + MIN_ML, off)?;
+                        pend = (ll, ml + MIN_ML, off);
                         t_ptr = t_ptr.sub($nrem);
                         o_ptr = o_ptr.sub($nrem * ow);
                         n_seq -= $k + 1;
@@ -367,7 +391,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                         if !exact {
                             return Err(Error::Corrupt);
                         }
-                        (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, 0, ml + MIN_ML, off)?;
+                        pend = (0, ml + MIN_ML, off);
                         t_ptr = t_ptr.sub($nrem);
                         o_ptr = o_ptr.sub($nrem * ow);
                         n_seq -= $k + 1;
@@ -446,10 +470,11 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
             }};
         }
 
-        // SAFE loop: offsets checked until d_bounds. In MODE_EXACT a failed reserve has decoded
-        // its sequence exactly and leaves the rest of the block to the 1x and exact loops.
+        // SAFE loop: offsets checked until d_bounds. In MODE_EXACT a failed reserve leaves its
+        // sequence in `pend` (decoded exactly after the loops, offset checked there) and the
+        // rest of the block to the 1x and exact loops.
         let mut tail = false;
-        while n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_stop && d_ptr < d_bounds {
+        while n_seq >= 4 && room4(d_ptr) && l_ptr < l_stop && d_ptr < d_bounds {
             let ok = 'b: {
                 batch!(true, 'b);
                 true
@@ -460,14 +485,19 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
             }
         }
         // FAST loop: no encodable offset reaches below d_floor.
-        while !tail && n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_stop {
+        while !tail && n_seq >= 4 && room4(d_ptr) && l_ptr < l_stop {
             let ok = 'f: {
                 batch!(false, 'f);
                 true
             };
             if !ok {
+                tail = true;
                 break;
             }
+        }
+        if exact && tail {
+            let (ll, ml, off) = pend;
+            (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, ll, ml, off)?;
         }
         if l_ptr > l_end {
             return Err(Error::Corrupt);
@@ -555,18 +585,29 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
             d_ptr = d_ptr.add(ml);
             n_seq -= 1;
         }
-        // The sequences produced d bytes; the remaining literals must produce exactly the rest.
-        let d = d_ptr.offset_from(dst) as usize;
-        if d > n {
+        // The sequences ended at d_ptr <= d_end (the 4x entry margin and escape reserves, the 1x
+        // reserve and the exact checks bound every advance by d_end); the remaining literals
+        // must produce exactly the rest of the block, whose end is d_end less the pad (cap is
+        // n + ZPAD in the pad modes, n in MODE_EXACT). room < pad is d_ptr past the block end.
+        let room = d_end.offset_from(d_ptr) as usize;
+        let pad = if exact { 0 } else { ZPAD };
+        if room < pad {
             return Err(Error::Corrupt);
         }
         let rem = l_end.offset_from(l_ptr) as usize;
-        if rem != n - d {
+        if rem != room - pad {
             return Err(Error::LengthMismatch);
         }
         ptr::copy_nonoverlapping(l_ptr, d_ptr, rem);
-        Ok(e_ptr.offset_from(e0) as usize)
+        Ok(e_ptr)
     }
+}
+
+/// The extras and tail checks after `spl_impl` returned its extras cursor `e`.
+#[inline(always)]
+fn finish(s: &Spl<'_>, e: *const u8) -> Result<(), Error> {
+    // e is in [ext start, ext end] (rvarint never moves past the end): plain address arithmetic.
+    check_tail(s, e as usize - s.ext.as_ptr() as usize)
 }
 
 /// Copies exactly `n` bytes from s to d (non-overlapping): 64 bytes per step with the level's
@@ -598,16 +639,17 @@ unsafe fn copy_out<S: Simd>(d: *mut u8, s: *const u8, n: usize) {
 #[inline(always)]
 unsafe fn spl_own<S: Simd>(s: &Spl<'_>, base: *mut u8, dn: usize, n: usize) -> Result<(), Error> {
     let cap = n + ZPAD;
-    // SAFETY: the buffer holds dn dictionary bytes then n + BTAIL >= cap + 32 bytes.
-    let used = unsafe {
+    // SAFETY: the buffer holds dn dictionary bytes then n + BTAIL >= cap + 32 bytes; cap is
+    // n + ZPAD (spl_impl takes the block end as cap - ZPAD in MODE_PAD).
+    let e = unsafe {
         match (dn == 0, s.off8) {
-            (true, true) => S::spl::<false, true, MODE_PAD>(s, base, cap, 0, n),
-            (true, false) => S::spl::<false, false, MODE_PAD>(s, base, cap, 0, n),
-            (false, true) => S::spl::<true, true, MODE_PAD>(s, base, cap, dn, n),
-            (false, false) => S::spl::<true, false, MODE_PAD>(s, base, cap, dn, n),
+            (true, true) => S::spl::<false, true, MODE_PAD>(s, base, cap, 0),
+            (true, false) => S::spl::<false, false, MODE_PAD>(s, base, cap, 0),
+            (false, true) => S::spl::<true, true, MODE_PAD>(s, base, cap, dn),
+            (false, false) => S::spl::<true, false, MODE_PAD>(s, base, cap, dn),
         }
     }?;
-    check_tail(s, used)
+    finish(s, e)
 }
 
 /// Decodes into `buf` = `[dictionary (dn) | block | tail]` (`buf.len() >= dn + out.len() +
@@ -698,15 +740,15 @@ pub(crate) unsafe fn exact_impl<S: Simd>(
             let s = parse_spl::<S>(p, rle, n)?;
             let d = out.as_mut_ptr();
             // SAFETY: out holds exactly n initialised bytes; MODE_EXACT writes and reads only
-            // inside them.
-            let used = unsafe {
+            // inside them; cap is n (spl_impl takes the block end as cap in MODE_EXACT).
+            let e = unsafe {
                 if s.off8 {
-                    S::spl::<false, true, MODE_EXACT>(&s, d, n, 0, n)
+                    S::spl::<false, true, MODE_EXACT>(&s, d, n, 0)
                 } else {
-                    S::spl::<false, false, MODE_EXACT>(&s, d, n, 0, n)
+                    S::spl::<false, false, MODE_EXACT>(&s, d, n, 0)
                 }
             }?;
-            check_tail(&s, used)
+            finish(&s, e)
         }
     }
 }
@@ -732,15 +774,16 @@ pub(crate) unsafe fn append_impl<S: Simd>(
         }
         Block::Seq(p) => {
             let s = parse_spl::<S>(p, rle, n)?;
-            // SAFETY: n + ZPAD writable bytes at dst; MODE_UNINIT reads only bytes it wrote.
-            let used = unsafe {
+            // SAFETY: n + ZPAD writable bytes at dst; MODE_UNINIT reads only bytes it wrote; cap
+            // is n + ZPAD (spl_impl takes the block end as cap - ZPAD in MODE_UNINIT).
+            let e = unsafe {
                 if s.off8 {
-                    S::spl::<false, true, MODE_UNINIT>(&s, dst, n + ZPAD, 0, n)
+                    S::spl::<false, true, MODE_UNINIT>(&s, dst, n + ZPAD, 0)
                 } else {
-                    S::spl::<false, false, MODE_UNINIT>(&s, dst, n + ZPAD, 0, n)
+                    S::spl::<false, false, MODE_UNINIT>(&s, dst, n + ZPAD, 0)
                 }
             }?;
-            check_tail(&s, used)
+            finish(&s, e)
         }
     }
 }

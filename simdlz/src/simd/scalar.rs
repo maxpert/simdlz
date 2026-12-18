@@ -109,10 +109,9 @@ impl Simd for Scalar {
         dst: *mut u8,
         cap: usize,
         dn: usize,
-        n: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<*const u8, Error> {
         // SAFETY: forwarded caller contract.
-        unsafe { e::spl::<DICT, OFF8, MODE>(s, dst, cap, dn, n) }
+        unsafe { e::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
     }
 }
 
@@ -206,10 +205,9 @@ impl Simd for ScalarW32 {
         dst: *mut u8,
         cap: usize,
         dn: usize,
-        n: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<*const u8, Error> {
         // SAFETY: forwarded caller contract.
-        unsafe { w32::spl::<DICT, OFF8, MODE>(s, dst, cap, dn, n) }
+        unsafe { w32::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
     }
 }
 

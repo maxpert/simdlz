@@ -140,9 +140,8 @@ impl Simd for Neon {
         dst: *mut u8,
         cap: usize,
         dn: usize,
-        n: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<*const u8, Error> {
         // SAFETY: forwarded caller contract.
-        unsafe { e::spl::<DICT, OFF8, MODE>(s, dst, cap, dn, n) }
+        unsafe { e::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
     }
 }

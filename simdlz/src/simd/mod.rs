@@ -154,8 +154,7 @@ pub(crate) trait Simd: Copy + 'static {
         dst: *mut u8,
         cap: usize,
         dn: usize,
-        n: usize,
-    ) -> Result<usize, Error>;
+    ) -> Result<*const u8, Error>;
 }
 
 /// `MASKS32[off][i] = i % off` for offsets 1..31 (the overlap shuffles).
@@ -216,9 +215,9 @@ macro_rules! level_entries {
         }
         #[inline(never)]
         $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(s: &$crate::dec::Spl<'_>, dst: *mut u8, cap: usize, dn: usize, n: usize) -> Result<usize, $crate::Error> {
+        pub(crate) unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(s: &$crate::dec::Spl<'_>, dst: *mut u8, cap: usize, dn: usize) -> Result<*const u8, $crate::Error> {
             // SAFETY: forwarded caller contract (dec.rs).
-            unsafe { $crate::dec::spl_impl::<$S, DICT, OFF8, MODE>(s, dst, cap, dn, n) }
+            unsafe { $crate::dec::spl_impl::<$S, DICT, OFF8, MODE>(s, dst, cap, dn) }
         }
         $(#[target_feature(enable = $feat)])?
         pub(crate) unsafe fn build_replay(dict: &[u8], prefix: &[u8]) -> Vec<u32> {

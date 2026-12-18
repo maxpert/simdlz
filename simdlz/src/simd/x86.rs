@@ -165,11 +165,10 @@ impl Simd for Sse42 {
         dst: *mut u8,
         cap: usize,
         dn: usize,
-        n: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<*const u8, Error> {
         // SAFETY: forwarded; only reached from Sse42 entry points, which run only when
         // has_sse42() (Kernels::for_isa).
-        unsafe { sse42::spl::<DICT, OFF8, MODE>(s, dst, cap, dn, n) }
+        unsafe { sse42::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
     }
 }
 
@@ -289,10 +288,9 @@ impl Simd for Avx2 {
         dst: *mut u8,
         cap: usize,
         dn: usize,
-        n: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<*const u8, Error> {
         // SAFETY: forwarded; only reached from AVX2 entry points (has_avx2()).
-        unsafe { avx2::spl::<DICT, OFF8, MODE>(s, dst, cap, dn, n) }
+        unsafe { avx2::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
     }
 }
 
