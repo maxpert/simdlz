@@ -380,8 +380,10 @@ unsafe fn extend_emit<S: Simd>(
         let off = n + p - bv;
         em.seq::<S>(sp, len, anchor, p, bl, off);
         let mend = p + bl;
-        if mend >= 2 && mend - 2 + 8 <= len && mend - 2 < s.limit {
-            let q = mend - 2;
+        // mend >= MM, and q < limit = len - 8 (the parse runs only for len >= 16) leaves 8
+        // readable bytes at q: one compare instead of three.
+        let q = mend - 2;
+        if q < s.limit {
             let hq = (hmul(rd64(sp.add(q)), 24) >> (64 - PT_BITS)) as usize;
             *s.pt.add(hq) = s.base + q as u32;
         }
@@ -535,15 +537,31 @@ fn rle_may_win<S: Simd>(l: &[u8]) -> bool {
         return false;
     }
     let bar = (n * 16) >> 8;
+    2 * run4_total::<S>(l) > bar
+}
+
+/// Positions `j < n - 3` with `l[j] == l[j+1] == l[j+2] == l[j+3]` (`n = l.len() >= 4`): the
+/// level's `run4_count`, then the rest byte by byte.
+#[inline(always)]
+fn run4_total<S: Simd>(l: &[u8]) -> usize {
+    let n = l.len();
     // SAFETY: run4_count reads below its returned end + 3 <= n.
-    let (mut q, mut i) = unsafe { S::run4_count(l.as_ptr(), n) };
-    while i + 4 <= n {
-        if l[i] == l[i + 1] && l[i + 1] == l[i + 2] && l[i + 2] == l[i + 3] {
-            q += 1;
+    let (mut q, i) = unsafe { S::run4_count(l.as_ptr(), n) };
+    // The rest: positions i .. n - 3, as a pointer walk with a count-down (one loop counter;
+    // an index loop kept `i` and the pointer apart, one more instruction per byte).
+    let mut k = n - 3 - i;
+    // SAFETY: i + 3 <= n (run4_count), so each read p[0..4] stays below l.as_ptr() + n.
+    unsafe {
+        let mut p = l.as_ptr().add(i);
+        while k != 0 {
+            if *p == *p.add(1) && *p.add(1) == *p.add(2) && *p.add(2) == *p.add(3) {
+                q += 1;
+            }
+            p = p.add(1);
+            k -= 1;
         }
-        i += 1;
     }
-    2 * q > bar
+    q
 }
 
 /// RLE literal section: writes the encoding into `out` while it fits and returns
@@ -716,5 +734,38 @@ pub(crate) unsafe fn encode_impl<S: Simd>(
         ptr::copy_nonoverlapping(h.as_ptr(), dst, 8);
         ptr::copy_nonoverlapping(src.as_ptr(), dst.add(8), len);
         Ok(len + 8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The run-of-4 count of the scalar level (word-at-a-time `run4_count`, then the byte
+    /// tail) equals a byte-by-byte count, for every length up to 120 on run-rich and run-poor
+    /// data (every lane of the word step, the step boundary and the byte tail are hit).
+    #[test]
+    fn scalar_run4_total_matches_bytewise() {
+        use crate::simd::scalar::Scalar;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for n in 4..120 {
+            for dens in [1u64, 2, 3, 256] {
+                for _ in 0..8 {
+                    let l: Vec<u8> = (0..n).map(|_| (next() % dens) as u8).collect();
+                    let want = (0..n - 3)
+                        .filter(|&j| {
+                            l[j] == l[j + 1] && l[j + 1] == l[j + 2] && l[j + 2] == l[j + 3]
+                        })
+                        .count();
+                    assert_eq!(run4_total::<Scalar>(&l), want, "n {n} dens {dens}");
+                }
+            }
+        }
     }
 }

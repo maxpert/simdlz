@@ -138,7 +138,7 @@ pub(crate) trait Simd: Copy + 'static {
     unsafe fn narrow_u16(dst: *mut u8, src: *const u16, n: usize);
     /// Counts positions `i` with `p[i] == p[i+1] == p[i+2] == p[i+3]` for i in 0..end, where
     /// `end` is any value the impl picks with `end + 3 <= n`; returns `(count, end)`.
-    /// The caller counts the rest. (Scalar returns `(0, 0)`.)
+    /// The caller counts the rest. (Scalar steps eight positions at a time in integer code.)
     unsafe fn run4_count(p: *const u8, n: usize) -> (usize, usize);
     /// `off` in 2..=31, `ml` <= 32: builds `p[i] = *(dst - off + i % off)` for i < 32 (reads 32
     /// bytes at dst - off; uses only the first `off`), then stores `p[..16]` at dst if

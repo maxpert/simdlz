@@ -67,8 +67,28 @@ impl Simd for Scalar {
         }
     }
     #[inline(always)]
-    unsafe fn run4_count(_p: *const u8, _n: usize) -> (usize, usize) {
-        (0, 0)
+    unsafe fn run4_count(p: *const u8, n: usize) -> (usize, usize) {
+        // Eight positions per step in plain integer code. With a..d the little-endian words at
+        // i .. i + 3, byte k of e = (a ^ b) | (b ^ c) | (c ^ d) is zero iff position i + k is a
+        // run; ((e & 0x7F..) + 0x7F..) | e sets the high bit of exactly the non-zero bytes (no
+        // carry crosses a byte), and one multiply sums the zero bytes.
+        const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let rd = |i: usize| -> u64 {
+            // SAFETY: the caller guarantees n readable bytes at p; every call has i + 8 <= n.
+            u64::from_le(unsafe { core::ptr::read_unaligned(p.add(i) as *const u64) })
+        };
+        let (mut q, mut i) = (0usize, 0usize);
+        // Each step reads p[i .. i + 11], i + 11 <= n; it ends with i + 3 <= n (or i = 0).
+        while i + 11 <= n {
+            let (a, b, c, d) = (rd(i), rd(i + 1), rd(i + 2), rd(i + 3));
+            let e = (a ^ b) | (b ^ c) | (c ^ d);
+            let z = !(((e & LO7) + LO7) | e) & HI;
+            q += ((z >> 7).wrapping_mul(ONES) >> 56) as usize;
+            i += 8;
+        }
+        (q, i)
     }
     #[inline(always)]
     unsafe fn overlap_short(dst: *mut u8, off: usize, ml: usize) {
