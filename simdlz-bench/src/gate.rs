@@ -6,6 +6,9 @@
 //!                     replay dictionary and index identical to the POC's (P8), every decode entry
 //!                     decodes every block of every cell, zxc-C decodes our blocks; then every gate
 //!                     loop runs once (no timing printed)
+//! simdlz-gate counters  untimed diagnosis: as `gates`, but PASSES defaults to 5 and only the
+//!                     medians of instructions and cycles per block of both sides are printed
+//!                     (Mac: rusage of the process; Linux: perf_event_open of the thread)
 //! simdlz-gate gates   timed (needs approval): PASSES passes (default 31), the first dropped; per
 //!                     pass and cell, each gate entry runs its two sides (POC, crate) over every
 //!                     block, the order alternating per pass; reports the median of the per-pass
@@ -59,12 +62,13 @@ mod ctr {
         pub fn new() -> Ctr {
             Ctr
         }
-        /// Retired instructions of this process (rusage_info_v4 ri_instructions).
-        pub fn instr(&self) -> Option<u64> {
+        /// Retired (instructions, cycles) of this process (rusage_info_v4 ri_instructions,
+        /// ri_cycles).
+        pub fn both(&self) -> Option<(u64, u64)> {
             let mut b = [0u64; 64];
             // SAFETY: RUSAGE_INFO_V4 (4) writes a struct rusage_info_v4 (< 64 u64 fields) into b.
             let r = unsafe { proc_pid_rusage(getpid(), 4, b.as_mut_ptr()) };
-            (r == 0).then_some(b[31])
+            (r == 0).then_some((b[31], b[32]))
         }
     }
 }
@@ -82,35 +86,46 @@ mod ctr {
     const NR_PERF_EVENT_OPEN: c_long = 241;
     pub struct Ctr {
         fd: c_int,
+        fc: c_int,
+    }
+    fn open(config: u64) -> c_int {
+        let mut a = [0u64; 8]; // perf_event_attr, PERF_ATTR_SIZE_VER0 = 64 bytes
+        a[0] = 64u64 << 32; // type HARDWARE (0), size 64
+        a[1] = config;
+        a[5] = (1 << 5) | (1 << 6); // exclude_kernel, exclude_hv
+                                    // SAFETY: a is a valid 64-byte perf_event_attr; pid 0 = this thread, cpu -1 = any.
+        (unsafe {
+            syscall(
+                NR_PERF_EVENT_OPEN,
+                a.as_ptr(),
+                0 as c_int,
+                -1 as c_int,
+                -1 as c_int,
+                0 as c_long,
+            )
+        }) as c_int
+    }
+    fn rd(fd: c_int) -> Option<u64> {
+        if fd < 0 {
+            return None;
+        }
+        let mut v = 0u64;
+        // SAFETY: reads one u64 counter value from a perf fd into v.
+        let r = unsafe { read(fd, &mut v as *mut u64 as *mut c_void, 8) };
+        (r == 8).then_some(v)
     }
     impl Ctr {
-        /// User-space retired instructions of this thread (perf_event_open), if allowed.
+        /// User-space retired instructions and cycles of this thread (perf_event_open), if
+        /// allowed.
         pub fn new() -> Ctr {
-            let mut a = [0u64; 8]; // perf_event_attr, PERF_ATTR_SIZE_VER0 = 64 bytes
-            a[0] = 64u64 << 32; // type HARDWARE (0), size 64
-            a[1] = 1; // PERF_COUNT_HW_INSTRUCTIONS
-            a[5] = (1 << 5) | (1 << 6); // exclude_kernel, exclude_hv
-                                        // SAFETY: a is a valid 64-byte perf_event_attr; pid 0 = this thread, cpu -1 = any.
-            let fd = unsafe {
-                syscall(
-                    NR_PERF_EVENT_OPEN,
-                    a.as_ptr(),
-                    0 as c_int,
-                    -1 as c_int,
-                    -1 as c_int,
-                    0 as c_long,
-                )
-            } as c_int;
-            Ctr { fd }
-        }
-        pub fn instr(&self) -> Option<u64> {
-            if self.fd < 0 {
-                return None;
+            Ctr {
+                fd: open(1), // PERF_COUNT_HW_INSTRUCTIONS
+                fc: open(0), // PERF_COUNT_HW_CPU_CYCLES
             }
-            let mut v = 0u64;
-            // SAFETY: reads one u64 counter value from a perf fd into v.
-            let r = unsafe { read(self.fd, &mut v as *mut u64 as *mut c_void, 8) };
-            (r == 8).then_some(v)
+        }
+        /// (instructions, cycles).
+        pub fn both(&self) -> Option<(u64, u64)> {
+            Some((rd(self.fd)?, rd(self.fc)?))
         }
     }
 }
@@ -626,7 +641,38 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
     let mut bad = 0usize;
     let ozd = &c.ozd;
     match (g, crate_side) {
-        (G::P1Hot | G::P3Hot | G::P4Hot | G::P5Vec | G::P5Into, false) => {
+        // The one-call entries build a context per call; so does their POC side (ruling S1
+        // round 2): a fresh decoder, and for block::decompress a fresh output buffer.
+        (G::P5Vec, false) => {
+            for (b, p) in c.blocks().zip(c.pages()) {
+                let mut od = odecoder();
+                let mut v = vec![0u8; p.len() + ZPAD];
+                bad += (od.decode_into(b, ozd, &mut v, p.len()) != Ok(p.len())) as usize;
+                black_box(v.as_ptr());
+            }
+        }
+        (G::P5Into, false) => {
+            for (b, p) in c.blocks().zip(c.pages()) {
+                let mut od = odecoder();
+                bad += (od.decode_into(b, ozd, &mut x.hot, p.len()) != Ok(p.len())) as usize;
+            }
+        }
+        (G::P7Block, false) => {
+            for p in c.pages() {
+                let mut oe = oencoder();
+                let mut ob = Vec::new();
+                oe.encode(p, &c.oix, &mut ob);
+                black_box(ob.as_ptr());
+            }
+        }
+        (G::P7BlockInto, false) => {
+            for p in c.pages() {
+                let mut oe = oencoder();
+                oe.encode(p, &c.oix, &mut x.ob);
+                black_box(x.ob.as_ptr());
+            }
+        }
+        (G::P1Hot | G::P3Hot | G::P4Hot, false) => {
             for (b, p) in c.blocks().zip(c.pages()) {
                 bad += (x.od.decode_into(b, ozd, &mut x.hot, p.len()) != Ok(p.len())) as usize;
             }
@@ -713,10 +759,7 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
                 bad += block::decompress_into(b, &mut x.hot[..p.len()]).is_err() as usize;
             }
         }
-        (
-            G::P6Into | G::P6Append | G::P7Into | G::P7Append | G::P7Block | G::P7BlockInto,
-            false,
-        ) => {
+        (G::P6Into | G::P6Append | G::P7Into | G::P7Append, false) => {
             for p in c.pages() {
                 x.oe.encode(p, &c.oix, &mut x.ob);
                 black_box(x.ob.as_ptr());
@@ -789,16 +832,18 @@ struct Acc {
     ratio: Vec<f64>,
     ns: [Vec<f64>; 2],
     ins: [Vec<f64>; 2],
+    cyc: [Vec<f64>; 2],
     refr: Vec<f64>,
 }
 
 pub(crate) fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
-    let timed = match cmd.as_str() {
-        "check" => false,
-        "gates" => true,
+    let (timed, counters) = match cmd.as_str() {
+        "check" => (false, false),
+        "counters" => (false, true),
+        "gates" => (true, false),
         _ => {
-            eprintln!("usage: simdlz-gate check|gates (env SIMDLZ_DATA, CORPORA, DICTS, PASSES, GATES, OUT)");
+            eprintln!("usage: simdlz-gate check|counters|gates (env SIMDLZ_DATA, CORPORA, DICTS, PASSES, GATES, OUT)");
             std::process::exit(2);
         }
     };
@@ -820,6 +865,8 @@ pub(crate) fn main() {
     let mut ctxs: Vec<Ctx> = cs.iter().map(Ctx::new).collect();
     let passes: usize = if timed {
         env("PASSES", "31").parse().unwrap()
+    } else if counters {
+        env("PASSES", "5").parse().unwrap()
     } else {
         1
     };
@@ -843,17 +890,18 @@ pub(crate) fn main() {
                 };
                 let mut ns = [0f64; 2];
                 let mut ins = [f64::NAN; 2];
+                let mut cyc = [f64::NAN; 2];
                 let order = if (pass + gi + ci) % 2 == 0 {
                     [false, true]
                 } else {
                     [true, false]
                 };
                 for s in order {
-                    let i0 = ctr.instr();
+                    let i0 = ctr.both();
                     let t = Instant::now();
                     let bad = side(g, s, c, x);
                     let e = t.elapsed().as_nanos() as f64;
-                    let i1 = ctr.instr();
+                    let i1 = ctr.both();
                     if bad > 0 {
                         fail.push(format!(
                             "{} {}/d{} {} side: {bad} failures",
@@ -865,7 +913,8 @@ pub(crate) fn main() {
                     }
                     ns[s as usize] = e / per;
                     if let (Some(a), Some(b)) = (i0, i1) {
-                        ins[s as usize] = b.saturating_sub(a) as f64 / per;
+                        ins[s as usize] = b.0.saturating_sub(a.0) as f64 / per;
+                        cyc[s as usize] = b.1.saturating_sub(a.1) as f64 / per;
                     }
                 }
                 let r = reference(g, c, x);
@@ -875,6 +924,7 @@ pub(crate) fn main() {
                     for k in 0..2 {
                         a.ns[k].push(ns[k]);
                         a.ins[k].push(ins[k]);
+                        a.cyc[k].push(cyc[k]);
                     }
                     if let Some(r) = r {
                         a.refr.push(ns[1] / r);
@@ -925,6 +975,72 @@ pub(crate) fn main() {
                 lines.push(format!("{} {}/d{} {med:.3} {q1:.3} {q3:.3} {nsc:.0} {nsp:.0} {ic:.0} {ip:.0} {rf}{flag}", g.id(), c.name, c.ds));
             }
             lines.push(format!("{} worst-cell-median {worst:.3}", g.id()));
+        }
+    }
+    if counters && std::env::var_os("BLOCK_STATS").is_some() {
+        // Block mix per cell: raw, sequence, RLE-literal and 1-byte-offset blocks, mean n_seq.
+        for c in &cs {
+            let (mut raw, mut seq, mut rle, mut o8, mut ns) =
+                (0usize, 0usize, 0usize, 0usize, 0usize);
+            for b in c.blocks() {
+                if b[0] == 0 {
+                    raw += 1;
+                    continue;
+                }
+                seq += 1;
+                let p = &b[8..];
+                ns += u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize;
+                rle += (p[8] == 1) as usize;
+                o8 += (p[11] == 1) as usize;
+            }
+            println!(
+                "# stats {}/d{} raw {raw} seq {seq} rle {rle} off8 {o8} mean_nseq {:.1}",
+                c.name,
+                c.ds,
+                ns as f64 / seq.max(1) as f64
+            );
+        }
+    }
+    if counters {
+        println!(
+            "# simdlz-gate counters: {passes} passes (first dropped), crate {} vs POC {}; medians per block (P8: per call); ratio = crate / POC",
+            isa().name(),
+            olevel()
+        );
+        println!("gate cell instr_crate instr_poc instr_ratio cyc_crate cyc_poc cyc_ratio");
+        for (gi, &g) in gates.iter().enumerate() {
+            let (mut wi, mut wc) = (0f64, 0f64);
+            let (mut gi_ln, mut gc_ln, mut k) = (0f64, 0f64, 0usize);
+            for (ci, c) in cs.iter().enumerate() {
+                let a = &mut acc[ci][gi];
+                if a.ratio.is_empty() {
+                    continue;
+                }
+                let ic = quantile(&mut a.ins[1], 0.5);
+                let ip = quantile(&mut a.ins[0], 0.5);
+                let cc = quantile(&mut a.cyc[1], 0.5);
+                let cp = quantile(&mut a.cyc[0], 0.5);
+                wi = wi.max(ic / ip);
+                wc = wc.max(cc / cp);
+                gi_ln += (ic / ip).ln();
+                gc_ln += (cc / cp).ln();
+                k += 1;
+                println!(
+                    "{} {}/d{} {ic:.0} {ip:.0} {:.3} {cc:.0} {cp:.0} {:.3}",
+                    g.id(),
+                    c.name,
+                    c.ds,
+                    ic / ip,
+                    cc / cp
+                );
+            }
+            let kf = k.max(1) as f64;
+            println!(
+                "{} worst instr_ratio {wi:.3} cyc_ratio {wc:.3} geomean instr_ratio {:.3} cyc_ratio {:.3}",
+                g.id(),
+                (gi_ln / kf).exp(),
+                (gc_ln / kf).exp()
+            );
         }
     }
     if timed {
