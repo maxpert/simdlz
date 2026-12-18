@@ -159,6 +159,11 @@ pub(crate) trait Simd: Copy + 'static {
     const DEC_TOKEN_END_SAFE: u8 = 0;
     /// As `DEC_TOKEN_END_SAFE`, for the FAST 4x loop (offsets past the floor check).
     const DEC_TOKEN_END_FAST: u8 = 0;
+    /// Decode loop shape (x86 tuning; the aarch64 levels and x86 scalar keep the default): each
+    /// sequence of a 4x batch loads its own offset (one 1- or 2-byte load) instead of
+    /// extracting it from the batch's offsets word, which then is not kept live across the
+    /// batch. Same bytes read, same checks.
+    const DEC_OFF_LOADS: bool = false;
     /// Index of the first `i < CMP_W` with `a[i] != b[i]`, or `CMP_W` if all equal.
     /// Reads `CMP_W` bytes from each.
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize;

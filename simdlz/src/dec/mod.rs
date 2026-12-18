@@ -517,11 +517,30 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                 d_ptr = d_ptr.add(ml);
             }};
         }
+        // Sequence `$k`'s offset (0..4) in a batch, after o_ptr moved past the batch's 4 offsets:
+        // from the batch's offsets word `$offs`, or (S::DEC_OFF_LOADS) loaded on its own at
+        // o_ptr - (4 - k) * ow, inside the 4 * ow bytes the batch consumes (the bytes the word
+        // holds; a batch runs only while 4 sequences remain).
+        macro_rules! off_at {
+            ($offs:expr, $k:expr, $shift:expr) => {{
+                let k: usize = $k;
+                1 + if !S::DEC_OFF_LOADS {
+                    (($offs >> $shift) & 0xFFFF) as usize
+                } else if OFF8 {
+                    *o_ptr.sub(4 - k) as usize
+                } else {
+                    u16::from_le(ptr::read_unaligned(o_ptr.sub(2 * (4 - k)) as *const u16)) as usize
+                }
+            }};
+        }
         macro_rules! batch {
             ($safe:expr, $lb:lifetime) => {{
                 let tokens = le32(t_ptr) as usize;
                 t_ptr = t_ptr.add(4);
-                let offs: u64 = if OFF8 {
+                let offs: u64 = if S::DEC_OFF_LOADS {
+                    o_ptr = o_ptr.add(4 * ow);
+                    0
+                } else if OFF8 {
                     let x = le32(o_ptr) as u64;
                     o_ptr = o_ptr.add(4);
                     let x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
@@ -535,7 +554,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                     0usize,
                     (tokens & 0xF0) >> 4,
                     tokens & 0x0F,
-                    1 + (offs & 0xFFFF) as usize,
+                    off_at!(offs, 0usize, 0),
                     ((tokens >> 12) & 0xF) + ((tokens >> 20) & 0xF) + ((tokens >> 28) & 0xF),
                     3usize,
                     $safe,
@@ -545,7 +564,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                     1usize,
                     (tokens & 0xF000) >> 12,
                     (tokens & 0xF00) >> 8,
-                    1 + ((offs >> 16) & 0xFFFF) as usize,
+                    off_at!(offs, 1usize, 16),
                     ((tokens >> 20) & 0xF) + ((tokens >> 28) & 0xF),
                     2usize,
                     $safe,
@@ -555,7 +574,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                     2usize,
                     (tokens & 0xF0_0000) >> 20,
                     (tokens & 0x0F_0000) >> 16,
-                    1 + ((offs >> 32) & 0xFFFF) as usize,
+                    off_at!(offs, 2usize, 32),
                     (tokens >> 28) & 0xF,
                     1usize,
                     $safe,
@@ -565,7 +584,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                     3usize,
                     (tokens >> 28) & 0xF,
                     (tokens >> 24) & 0x0F,
-                    1 + (offs >> 48) as usize,
+                    off_at!(offs, 3usize, 48),
                     0usize,
                     0usize,
                     $safe,

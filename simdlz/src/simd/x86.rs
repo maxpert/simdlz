@@ -41,6 +41,15 @@ pub(crate) static AVX2: Kernels = kernels_of!(Isa::Avx2, avx2);
 
 impl Simd for Sse42 {
     const CMP_W: usize = 16;
+    // DEC_OFF_LOADS: one load per sequence instead of the batch's offsets word. The word cost
+    // a register across the batch: in MODE_UNINIT it was spilled (stored and reloaded every
+    // batch, reloaded in the escape paths), and extracting offsets 1..3 took 2-3 instructions
+    // each against one load. Measured on Ivy Bridge (`simdlz-gate counters`, crate / POC,
+    // worst-cell cycles, median of 3 runs): P1-into-hot 1.019 -> 0.993, P2-ref 1.031 -> 0.995,
+    // P3-append-hot 1.028 -> 0.993, P4-into-hot 1.029 -> 0.992; instructions per block
+    // -3.5% (MODE_PAD) and -3.7% (MODE_UNINIT, callgrind). Also loading each token byte on its
+    // own cut instructions 5% more but not cycles (worst cells 1.00-1.01): not taken.
+    const DEC_OFF_LOADS: bool = true;
     // DEC_TOKEN_END_SAFE / _FAST: none. Measured on Ivy Bridge (crate / POC cycles): in
     // MODE_UNINIT the token end cost 3% (P3-append-hot geomean 1.02 -> 1.05); in MODE_PAD's FAST
     // loop 1-3% on the 64 KiB dictionary cells; in MODE_PAD's SAFE loop alone it moved single
@@ -179,6 +188,8 @@ impl Simd for Sse42 {
 
 impl Simd for Avx2 {
     const CMP_W: usize = 32;
+    // The SSE4.2 choice (no AVX2 machine measured).
+    const DEC_OFF_LOADS: bool = true;
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
         // SAFETY: the caller guarantees 32 readable bytes at a and b; only compiled into the
