@@ -115,6 +115,64 @@ pub(crate) unsafe fn run<S: Simd>() -> Result<u64, String> {
             cases += 1;
         }
     }
+    // run4_count on high-bit alphabets: a lone 0x80 difference byte is not a run, and a
+    // difference byte >= 0x81 (a carry in a SWAR add) does not hide a run in the lane above.
+    // Random draws for n 4..=200 at every offset 0..8, then every string over {00, 80, 01} of
+    // length 11 and 12, alone (the scalar word step) and inside a 20-byte window at offset 4
+    // (one 16-lane vector step).
+    let alphabets: [&[u8]; 7] = [
+        &[0x00, 0x80],
+        &[0x7F, 0xFF],
+        &[0x00, 0x01, 0x80, 0x81],
+        &[0x00, 0xFF],
+        &[0x7F, 0x80, 0xFF, 0x00],
+        &[0x00, 0x80, 0x01],
+        &[0x01, 0x82, 0xFE],
+    ];
+    let mut buf = vec![0u8; 200 + 8];
+    for a in alphabets {
+        for n in 4..=200 {
+            for off in 0..8 {
+                for _ in 0..2 {
+                    for b in buf.iter_mut() {
+                        *b = a[(rng.next() % a.len() as u64) as usize];
+                    }
+                    let l = &buf[off..off + n];
+                    // SAFETY: l has n readable bytes.
+                    let (q, r) = unsafe { run4_check::<S>(l) }?;
+                    if q != r {
+                        return Err(format!(
+                            "run4_count alphabet {a:02X?} n {n} off {off}: {q} != {r}, input {l:02X?}"
+                        ));
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    let sym = [0x00u8, 0x80, 0x01];
+    for n in [11usize, 12] {
+        let mut win = [0x80u8; 20];
+        let mut l = vec![0u8; n];
+        for code in 0..3usize.pow(n as u32) {
+            let mut c = code;
+            for b in l.iter_mut() {
+                *b = sym[c % 3];
+                c /= 3;
+            }
+            win[4..4 + n].copy_from_slice(&l);
+            for t in [&l[..], &win[..]] {
+                // SAFETY: t has t.len() readable bytes.
+                let (q, r) = unsafe { run4_check::<S>(t) }?;
+                if q != r {
+                    return Err(format!(
+                        "run4_count exhaustive n {n}: {q} != {r}, input {t:02X?}"
+                    ));
+                }
+            }
+            cases += 1;
+        }
+    }
     // overlap_short (ml 1..=32) and overlap_run32 (ml 1..=100): every offset 2..31
     for off in 2..32 {
         for kind in 0..2 {
@@ -146,4 +204,25 @@ pub(crate) unsafe fn run<S: Simd>() -> Result<u64, String> {
         }
     }
     Ok(cases)
+}
+
+/// `S::run4_count` plus the byte tail, and the byte-by-byte count, over all of `p`; errors if
+/// `run4_count` returns an end past its contract (`end + 3 <= n`).
+#[inline(always)]
+unsafe fn run4_check<S: Simd>(p: &[u8]) -> Result<(usize, usize), String> {
+    let n = p.len();
+    // SAFETY: n readable bytes at p.
+    let (mut q, mut i) = unsafe { S::run4_count(p.as_ptr(), n) };
+    if n >= 3 && i + 3 > n {
+        return Err(format!("run4_count end {i} n {n}"));
+    }
+    while i + 4 <= n {
+        q += (p[i] == p[i + 1] && p[i + 1] == p[i + 2] && p[i + 2] == p[i + 3]) as usize;
+        i += 1;
+    }
+    let r = p
+        .windows(4)
+        .filter(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
+        .count();
+    Ok((q, r))
 }

@@ -743,10 +743,19 @@ mod tests {
 
     /// The run-of-4 count of the scalar level (word-at-a-time `run4_count`, then the byte
     /// tail) equals a byte-by-byte count, for every length up to 120 on run-rich and run-poor
-    /// data (every lane of the word step, the step boundary and the byte tail are hit).
+    /// data (every lane of the word step, the step boundary and the byte tail are hit), and on
+    /// high-bit alphabets: the SWAR zero-byte test must not count a lone 0x80 difference byte
+    /// as a run, and a carry out of a difference byte >= 0x81 must not hide a run in the lane
+    /// above it. Random draws for n 4..=200 at every word offset 0..8, plus every string over
+    /// {00, 80, 01} of length 11 and 12 (one full word step, then the tail).
     #[test]
     fn scalar_run4_total_matches_bytewise() {
         use crate::simd::scalar::Scalar;
+        fn bytewise(l: &[u8]) -> usize {
+            l.windows(4)
+                .filter(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
+                .count()
+        }
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
             x ^= x << 13;
@@ -758,13 +767,54 @@ mod tests {
             for dens in [1u64, 2, 3, 256] {
                 for _ in 0..8 {
                     let l: Vec<u8> = (0..n).map(|_| (next() % dens) as u8).collect();
-                    let want = (0..n - 3)
-                        .filter(|&j| {
-                            l[j] == l[j + 1] && l[j + 1] == l[j + 2] && l[j + 2] == l[j + 3]
-                        })
-                        .count();
+                    let want = bytewise(&l);
                     assert_eq!(run4_total::<Scalar>(&l), want, "n {n} dens {dens}");
                 }
+            }
+        }
+        // High-bit alphabets, random draws, every word offset.
+        let alphabets: [&[u8]; 7] = [
+            &[0x00, 0x80],
+            &[0x7F, 0xFF],
+            &[0x00, 0x01, 0x80, 0x81],
+            &[0x00, 0xFF],
+            &[0x7F, 0x80, 0xFF, 0x00],
+            &[0x00, 0x80, 0x01],
+            &[0x01, 0x82, 0xFE],
+        ];
+        let mut buf = vec![0u8; 200 + 8];
+        for a in alphabets {
+            for n in 4..=200 {
+                for off in 0..8 {
+                    for _ in 0..2 {
+                        for b in buf.iter_mut() {
+                            *b = a[(next() % a.len() as u64) as usize];
+                        }
+                        let l = &buf[off..off + n];
+                        assert_eq!(
+                            run4_total::<Scalar>(l),
+                            bytewise(l),
+                            "alphabet {a:02X?} n {n} off {off} input {l:02X?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Exhaustive over {00, 80, 01} at lengths 11 and 12.
+        let sym = [0x00u8, 0x80, 0x01];
+        for n in [11usize, 12] {
+            let mut l = vec![0u8; n];
+            for code in 0..3usize.pow(n as u32) {
+                let mut c = code;
+                for b in l.iter_mut() {
+                    *b = sym[c % 3];
+                    c /= 3;
+                }
+                assert_eq!(
+                    run4_total::<Scalar>(&l),
+                    bytewise(&l),
+                    "exhaustive n {n} input {l:02X?}"
+                );
             }
         }
     }
