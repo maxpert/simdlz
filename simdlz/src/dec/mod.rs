@@ -30,7 +30,7 @@ use core::ptr;
 
 pub(crate) use crate::format::Spl;
 use crate::format::{block, check_tail, parse_spl, Block};
-use crate::simd::{Simd, PLAIN_CAP, SIMD_COPY_OUT};
+use crate::simd::{Simd, EXACT_SEQ_IN_LOOP, PLAIN_CAP, SIMD_COPY_OUT};
 use crate::Error;
 
 /// Working room past `n` the pad modes write into (`decompressed_buffer_len` is `n + ZPAD`).
@@ -76,18 +76,18 @@ unsafe fn wild_copy32<S: Simd>(mut d: *mut u8, mut s: *const u8, len: usize) {
 }
 
 /// A literal run's wild copy: the same 32-byte chunks as `wild_copy32` (at 0, 32, .. below
-/// `len`, at least one), so the same bytes. In `MODE_UNINIT` it peels the second chunk (no
-/// pointer setup for 33..=64-byte runs, the common long run) and counts the rest down, a
-/// 4-instruction loop on aarch64 with post-incremented pointers; the other modes use
+/// `len`, at least one), so the same bytes. In `MODE_UNINIT` and `MODE_EXACT` it peels the
+/// second chunk (no pointer setup for 33..=64-byte runs, the common long run) and counts the
+/// rest down, a 4-instruction loop on aarch64 with post-incremented pointers; `MODE_PAD` uses
 /// `wild_copy32` as is.
 ///
 /// Measured (`simdlz-gate counters`, crate instructions per block against `wild_copy32`): on
 /// NEON `wild_copy32` compiles to a base+index loop of 8 instructions per 32 bytes in
 /// `MODE_UNINIT` (the POC gets 5 from the same source), costing literal-heavy blocks up to
 /// 1.04x the POC; this form cuts osdb 12% and no cell rises (NEON, scalar; x86 SSE4.2 and
-/// scalar under callgrind). The other modes keep `wild_copy32`: in `MODE_PAD` this form moves
-/// the dictionary gates' register allocation (scalar P1/P2 up to +3.5%), and in `MODE_EXACT`
-/// it gains 3.5% on NEON but costs x86 scalar 3.4%.
+/// scalar under callgrind). `MODE_PAD` keeps `wild_copy32`: there this form moves the
+/// dictionary gates' register allocation (scalar P1/P2 up to +3.5%). `MODE_EXACT` takes it
+/// together with the held 4x bound (see `spl_impl`); on its own it cost x86 scalar 3.4%.
 #[inline(always)]
 unsafe fn lit_copy32<S: Simd, const MODE: u8>(d: *mut u8, s: *const u8, len: usize) {
     // SAFETY: caller guarantees roundup32(max(len, 1)) bytes readable at s and writable at d.
@@ -95,7 +95,7 @@ unsafe fn lit_copy32<S: Simd, const MODE: u8>(d: *mut u8, s: *const u8, len: usi
     // len > 32, and the loop copies chunks 2 ..= 1 + k with k = ceil(len / 32) - 2 =
     // (len - 33) >> 5 >= 1 (len > 64), so every access is below roundup32(len).
     unsafe {
-        if MODE != MODE_UNINIT {
+        if MODE == MODE_PAD {
             wild_copy32::<S>(d, s, len);
             return;
         }
@@ -381,13 +381,16 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         } else {
             dst
         };
-        // Room for a 4x batch at d (d <= d_end always holds). MODE_PAD compares against the
-        // precomputed bound; MODE_UNINIT and MODE_EXACT recompute the distance each batch, which
-        // keeps one value fewer live across the loop (measured: in MODE_EXACT on NEON the extras
-        // cursor otherwise lives on the stack, a store and reload per varint; on x86 the same
-        // form cuts MODE_UNINIT instructions and costs MODE_PAD 2%, so MODE_PAD keeps the bound).
+        // Room for a 4x batch at d (d <= d_end always holds). MODE_PAD and MODE_EXACT compare
+        // against the precomputed bound; MODE_UNINIT recomputes the distance each batch, which
+        // keeps one value fewer live across the loop (on x86 that form cuts MODE_UNINIT
+        // instructions and costs MODE_PAD 2%). MODE_EXACT measured best with the bound plus the
+        // peeled literal copy (`lit_copy32`) on every level (P4-exact crate instructions per
+        // block against the distance form with `wild_copy32`: NEON 0.96x, aarch64 scalar 0.98x,
+        // x86 SSE4.2 0.94x and scalar 0.93x with EXACT_SEQ_IN_LOOP); the bound alone cost NEON
+        // 1.8%.
         let room4 = |d: *mut u8| {
-            if MODE == MODE_PAD {
+            if MODE != MODE_UNINIT {
                 d < d_end_safe
             } else {
                 d_end as usize - d as usize > MARGIN_4X
@@ -399,8 +402,10 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         let ow: usize = if OFF8 { 1 } else { 2 };
         let mut n_seq = s.n_seq;
         // MODE_EXACT: the sequence whose reserve failed (literals still to copy, match length,
-        // offset), decoded by seq_exact after the loop. Keeping that call out of the loop body
-        // keeps the batch's values in registers (a call inside clobbers the caller-saved ones).
+        // offset), decoded by seq_exact after the loop, unless EXACT_SEQ_IN_LOOP (x86) decodes
+        // it at the failed reserve. On aarch64 keeping that call out of the loop body keeps the
+        // batch's values in registers (a call inside clobbers the caller-saved ones); on x86 the
+        // call inside measured better (see EXACT_SEQ_IN_LOOP).
         let mut pend = (0usize, 0usize, 0usize);
 
         // One sequence of a 4x batch: `$k` its index (0..4), `$nrem` the sequences after it.
@@ -420,7 +425,11 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                         if ml == 15 {
                             ml += rvarint(&mut e_ptr, e_end);
                         }
-                        pend = (ll, ml + MIN_ML, off);
+                        if EXACT_SEQ_IN_LOOP {
+                            (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, ll, ml + MIN_ML, off)?;
+                        } else {
+                            pend = (ll, ml + MIN_ML, off);
+                        }
                         t_ptr = t_ptr.sub($nrem);
                         o_ptr = o_ptr.sub($nrem * ow);
                         n_seq -= $k + 1;
@@ -439,7 +448,11 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                         if !exact {
                             return Err(Error::Corrupt);
                         }
-                        pend = (0, ml + MIN_ML, off);
+                        if EXACT_SEQ_IN_LOOP {
+                            (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, 0, ml + MIN_ML, off)?;
+                        } else {
+                            pend = (0, ml + MIN_ML, off);
+                        }
                         t_ptr = t_ptr.sub($nrem);
                         o_ptr = o_ptr.sub($nrem * ow);
                         n_seq -= $k + 1;
@@ -518,9 +531,10 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
             }};
         }
 
-        // SAFE loop: offsets checked until d_bounds. In MODE_EXACT a failed reserve leaves its
-        // sequence in `pend` (decoded exactly after the loops, offset checked there) and the
-        // rest of the block to the 1x and exact loops.
+        // SAFE loop: offsets checked until d_bounds. In MODE_EXACT a failed reserve decodes its
+        // sequence exactly (at the reserve with EXACT_SEQ_IN_LOOP, else from `pend` after the
+        // loops; seq_exact checks the offset) and leaves the rest of the block to the 1x and
+        // exact loops.
         let mut tail = false;
         while n_seq >= 4 && room4(d_ptr) && l_ptr < l_stop && d_ptr < d_bounds {
             let ok = 'b: {
@@ -543,7 +557,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                 break;
             }
         }
-        if exact && tail {
+        if exact && tail && !EXACT_SEQ_IN_LOOP {
             let (ll, ml, off) = pend;
             (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, ll, ml, off)?;
         }

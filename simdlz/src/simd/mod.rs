@@ -69,6 +69,12 @@ pub(crate) const SIMD_COPY_OUT: bool = cfg!(target_arch = "aarch64");
 /// aarch64 decode loop: the plain capacity; x86 hides it from the optimiser (with a constant
 /// capacity LLVM rewrites the cursor as base + index, one more add per update).
 pub(crate) const PLAIN_CAP: bool = cfg!(target_arch = "aarch64");
+/// x86 exact-size decode (`MODE_EXACT`): the sequence whose 4x batch reserve failed is decoded
+/// by `seq_exact` at the failed reserve, inside the batch loop; aarch64 records it and decodes
+/// it after the loop. Measured (P4-exact crate instructions per block): on x86 (callgrind) the
+/// call inside is 0.99x (SSE4.2) and 0.93x (scalar) of the call after; on aarch64 (counters)
+/// it is 1.02x (NEON) and 1.04x (scalar).
+pub(crate) const EXACT_SEQ_IN_LOOP: bool = cfg!(target_arch = "x86_64");
 
 impl Kernels {
     /// The table of `isa`, if this CPU runs it.
