@@ -75,6 +75,52 @@ unsafe fn wild_copy32<S: Simd>(mut d: *mut u8, mut s: *const u8, len: usize) {
     }
 }
 
+/// A literal run's wild copy: the same 32-byte chunks as `wild_copy32` (at 0, 32, .. below
+/// `len`, at least one), so the same bytes. In `MODE_UNINIT` it peels the second chunk (no
+/// pointer setup for 33..=64-byte runs, the common long run) and counts the rest down, a
+/// 4-instruction loop on aarch64 with post-incremented pointers; the other modes use
+/// `wild_copy32` as is.
+///
+/// Measured (`simdlz-gate counters`, crate instructions per block against `wild_copy32`): on
+/// NEON `wild_copy32` compiles to a base+index loop of 8 instructions per 32 bytes in
+/// `MODE_UNINIT` (the POC gets 5 from the same source), costing literal-heavy blocks up to
+/// 1.04x the POC; this form cuts osdb 12% and no cell rises (NEON, scalar; x86 SSE4.2 and
+/// scalar under callgrind). The other modes keep `wild_copy32`: in `MODE_PAD` this form moves
+/// the dictionary gates' register allocation (scalar P1/P2 up to +3.5%), and in `MODE_EXACT`
+/// it gains 3.5% on NEON but costs x86 scalar 3.4%.
+#[inline(always)]
+unsafe fn lit_copy32<S: Simd, const MODE: u8>(d: *mut u8, s: *const u8, len: usize) {
+    // SAFETY: caller guarantees roundup32(max(len, 1)) bytes readable at s and writable at d.
+    // Chunk i (at 32 * i) is copied for i < max(1, ceil(len / 32)): chunk 1 only when
+    // len > 32, and the loop copies chunks 2 ..= 1 + k with k = ceil(len / 32) - 2 =
+    // (len - 33) >> 5 >= 1 (len > 64), so every access is below roundup32(len).
+    unsafe {
+        if MODE != MODE_UNINIT {
+            wild_copy32::<S>(d, s, len);
+            return;
+        }
+        S::copy32(d, s);
+        if len > 32 {
+            cold_path();
+            S::copy32(d.add(32), s.add(32));
+            if len > 64 {
+                let mut k = (len - 33) >> 5;
+                let mut d = d.add(32);
+                let mut s = s.add(32);
+                loop {
+                    d = d.add(32);
+                    s = s.add(32);
+                    S::copy32(d, s);
+                    k -= 1;
+                    if k == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 32 bytes of `b` at d.
 #[inline(always)]
 unsafe fn splat32<S: Simd>(d: *mut u8, b: u8) {
@@ -380,7 +426,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                         n_seq -= $k + 1;
                         break $lb false;
                     }
-                    wild_copy32::<S>(d_ptr, l_ptr, ll);
+                    lit_copy32::<S, MODE>(d_ptr, l_ptr, ll);
                 } else {
                     S::copy16(d_ptr, l_ptr);
                 }
@@ -538,7 +584,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
             if ll < 15 {
                 S::copy16(d_ptr, l_ptr);
             } else {
-                wild_copy32::<S>(d_ptr, l_ptr, ll);
+                lit_copy32::<S, MODE>(d_ptr, l_ptr, ll);
             }
             l_ptr = l_ptr.add(ll);
             d_ptr = d_ptr.add(ll);

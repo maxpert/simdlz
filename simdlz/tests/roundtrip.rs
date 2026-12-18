@@ -224,3 +224,33 @@ fn wrong_dictionary_is_an_error_or_harmless() {
         );
     }
 }
+
+/// Literal runs of every length 1..=320 before an in-range match, through every entry: the
+/// literal wild copy's chunk edges (32, 64, 96, ...) in every output mode, with the run's
+/// escape both in the 4x batches and in the 1x tail.
+#[test]
+fn literal_run_lengths_around_chunk_edges() {
+    let anchor = gen("random", 7, 48);
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        let mut d = Decoders::new(isa);
+        let mut r = Rng::new(0x11C0);
+        for len in 1..=320 {
+            // [anchor | lits(len) | anchor | lits(len + 1) | anchor | ...]: the anchors match the
+            // first one, so each literal run ends at a match.
+            let mut src = anchor.clone();
+            for k in 0..12 {
+                src.extend_from_slice(&gen("random", r.next_u64(), len + k % 3));
+                src.extend_from_slice(&anchor);
+            }
+            round_trip(
+                &mut c,
+                &mut d,
+                &src,
+                &[],
+                None,
+                &format!("literal run {len} ({isa:?})"),
+            );
+        }
+    }
+}
