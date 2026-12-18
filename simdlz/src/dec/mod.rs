@@ -10,11 +10,13 @@
 //! Three output modes, fixed per entry point:
 //! - `MODE_PAD`: the output has `n + ZPAD` writable, initialised bytes (the decoder's own
 //!   `[dictionary | block | tail]` buffer). The 4x and 1x loops may write into the pad; a failed
-//!   batch reserve means the block is corrupt. This is the fastest loop (zxc-C's own shape).
-//! - `MODE_UNINIT`: the same, in `n + ZPAD` bytes of a `Vec`'s spare capacity. Never reads a
-//!   byte it has not written: in-output offsets below 32 (which the crate's own encoder never
-//!   emits without a dictionary) are copied byte by byte instead of by the 32-byte shuffles,
-//!   which read ahead of the write position.
+//!   batch reserve means the block is corrupt. This is zxc-C's own shape.
+//! - `MODE_UNINIT`: the same, in `n + ZPAD` bytes that need not be initialised: a `Vec`'s spare
+//!   capacity, or a caller's `dst` of `decompressed_buffer_len(n)` bytes. Never reads a byte it
+//!   has not written: in-output offsets below 32 (which the crate's own encoder never emits
+//!   without a dictionary) are copied byte by byte instead of by the 32-byte shuffles, which
+//!   read ahead of the write position. Without a dictionary it is the fastest loop (measured on
+//!   NEON at 4 KiB: 5-6% fewer instructions per block than `MODE_PAD` without a dictionary).
 //! - `MODE_EXACT`: the output is exactly the caller's `n` bytes. The 4x loop runs while a
 //!   batch's worst case fits; when an escaped sequence's reserve fails, that one sequence is
 //!   decoded with exact copies and the rest of the block goes to the 1x and exact loops. No
@@ -31,7 +33,7 @@ use crate::format::{block, check_tail, parse_spl, Block};
 use crate::simd::{Simd, PLAIN_CAP, SIMD_COPY_OUT};
 use crate::Error;
 
-/// Working room past `n` the pad modes write into.
+/// Working room past `n` the pad modes write into (`decompressed_buffer_len` is `n + ZPAD`).
 pub(crate) const ZPAD: usize = 192;
 /// Bytes past the block start of a decoder's own buffer: `ZPAD`, plus room for the 32-byte
 /// pattern reads that start below the capacity.
@@ -754,8 +756,10 @@ pub(crate) unsafe fn exact_impl<S: Simd>(
 }
 
 /// Decodes a block without a dictionary into `dst`, which has `n + ZPAD` writable, possibly
-/// uninitialised bytes. On `Ok`, `dst[..n]` holds the block. Called only through a level's
-/// entry point.
+/// uninitialised bytes (a `Vec`'s spare capacity, or a caller's padded slice). On `Ok`,
+/// `dst[..n]` holds the block; `dst[n..n + ZPAD]` is working room, written only with bytes of
+/// `src`, of the RLE scratch or of the output itself; nothing past `n + ZPAD` is touched.
+/// Called only through a level's entry point.
 #[inline(always)]
 pub(crate) unsafe fn append_impl<S: Simd>(
     rle: &mut Vec<u8>,

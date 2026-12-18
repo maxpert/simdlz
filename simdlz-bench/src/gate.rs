@@ -479,8 +479,8 @@ fn check_decode(c: &mut Cell, fail: &mut Vec<String>) {
     let mut dd = dict_decompressor(&d);
     let mut dec = decompressor();
     let mut od = odecoder();
-    let mut out = vec![0u8; PAGE + ZPAD];
-    let mut bad = [0usize; 8];
+    let mut out = vec![0u8; PAGE + room()];
+    let mut bad = [0usize; 11];
     let blocks: Vec<Vec<u8>> = c.blocks().map(|b| b.to_vec()).collect();
     let pages: Vec<Vec<u8>> = c.pages().map(|p| p.to_vec()).collect();
     for (b, p) in blocks.iter().zip(&pages) {
@@ -490,7 +490,13 @@ fn check_decode(c: &mut Cell, fail: &mut Vec<String>) {
             !(dd.decompress_block_into(b, n, &mut out[..n]).is_ok() && out[..n] == p[..]) as usize;
         bad[2] += (dd.decompress_block_ref(b, n).ok() != Some(&p[..])) as usize;
         bad[3] += !(c.zxc.dec(b, n, &mut out) && out[..n] == p[..]) as usize;
+        bad[8] += !(dd.decompress_block_into(b, n, &mut out[..dbl(n)]) == Ok(n)
+            && out[..n] == p[..]) as usize;
         if c.ds == 0 {
+            bad[9] += !(dec.decompress_block_into(b, n, &mut out[..dbl(n)]) == Ok(n)
+                && out[..n] == p[..]) as usize;
+            bad[10] += !(block::decompress_into(b, n, &mut out[..dbl(n)]) == Ok(n)
+                && out[..n] == p[..]) as usize;
             bad[4] += !(dec.decompress_block_into(b, n, &mut out[..n]).is_ok() && out[..n] == p[..])
                 as usize;
             let mut v = Vec::new();
@@ -509,6 +515,9 @@ fn check_decode(c: &mut Cell, fail: &mut Vec<String>) {
         "Decompressor::append",
         "block::decompress",
         "block::decompress_into",
+        "DictDecompressor::into (padded dst)",
+        "Decompressor::into (padded dst)",
+        "block::decompress_into (padded dst)",
     ];
     for (k, &b) in bad.iter().enumerate() {
         if b > 0 {
@@ -532,13 +541,18 @@ enum G {
     /// Decompressor::decompress_block_append vs POC decode_into at d0; hot (cleared Vec), fresh.
     P3Hot,
     P3Fresh,
-    /// Decompressor::decompress_block_into vs POC decode_into at d0; hot, fresh.
+    /// Decompressor::decompress_block_into with a decompressed_buffer_len dst (the padded fast
+    /// path) vs POC decode_into at d0 (its padded buffer); hot, fresh.
     P4Hot,
     P4Fresh,
-    /// block::decompress, block::decompress_into vs POC decode_into at d0 (hot).
+    /// The same with an exact (raw_len) dst, hot: the safe exact path. Not a POC parity gate
+    /// (the POC has no exact entry); compared with its own earlier numbers.
+    P4Exact,
+    /// block::decompress, block::decompress_into (decompressed_buffer_len dst) vs POC
+    /// decode_into at d0 (hot).
     P5Vec,
     P5Into,
-    /// compress_block_into (max_compressed_len dst) and compress_block_append vs POC encode.
+    /// compress_block_into (compressed_buffer_len dst) and compress_block_append vs POC encode.
     P6Into,
     P6Append,
     /// The same at d0, and block::compress, block::compress_into.
@@ -551,7 +565,7 @@ enum G {
 }
 
 impl G {
-    const ALL: [G; 16] = [
+    const ALL: [G; 17] = [
         G::P1Hot,
         G::P1Fresh,
         G::P2,
@@ -559,6 +573,7 @@ impl G {
         G::P3Fresh,
         G::P4Hot,
         G::P4Fresh,
+        G::P4Exact,
         G::P5Vec,
         G::P5Into,
         G::P6Into,
@@ -578,6 +593,7 @@ impl G {
             G::P3Fresh => "P3-append-fresh",
             G::P4Hot => "P4-into-hot",
             G::P4Fresh => "P4-into-fresh",
+            G::P4Exact => "P4-exact",
             G::P5Vec => "P5-block-decompress",
             G::P5Into => "P5-block-decompress_into",
             G::P6Into => "P6-compress_into",
@@ -628,12 +644,23 @@ impl Ctx {
             dd,
             dec,
             cc,
-            hot: vec![0x5A; PAGE + ZPAD],
-            fresh: vec![0x5A; c.test.len() + ZPAD + 64],
+            hot: vec![0x5A; PAGE + room()],
+            fresh: vec![0x5A; c.test.len() + room() + 64],
             vec: Vec::with_capacity(c.test.len() + ZPAD + 64),
-            dst: vec![0; simdlz::max_compressed_len(PAGE)],
+            dst: vec![0; simdlz::compressed_buffer_len(PAGE)],
         }
     }
+}
+
+/// Room past a block in the decode buffers: the POC's pad, and the crate's
+/// `decompressed_buffer_len` room.
+fn room() -> usize {
+    ZPAD.max(simdlz::decompressed_buffer_len(PAGE) - PAGE)
+}
+
+/// The crate's padded `dst` length for a block of `n` bytes.
+fn dbl(n: usize) -> usize {
+    simdlz::decompressed_buffer_len(n)
 }
 
 /// One side of one gate entry over every block of the cell; returns the number of failures.
@@ -672,7 +699,7 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
                 black_box(x.ob.as_ptr());
             }
         }
-        (G::P1Hot | G::P3Hot | G::P4Hot, false) => {
+        (G::P1Hot | G::P3Hot | G::P4Hot | G::P4Exact, false) => {
             for (b, p) in c.blocks().zip(c.pages()) {
                 bad += (x.od.decode_into(b, ozd, &mut x.hot, p.len()) != Ok(p.len())) as usize;
             }
@@ -736,7 +763,7 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
             for (b, p) in c.blocks().zip(c.pages()) {
                 bad += x
                     .dec
-                    .decompress_block_into(b, p.len(), &mut x.hot[..p.len()])
+                    .decompress_block_into(b, p.len(), &mut x.hot[..dbl(p.len())])
                     .is_err() as usize;
             }
         }
@@ -744,7 +771,19 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
             for (i, (b, p)) in c.blocks().zip(c.pages()).enumerate() {
                 bad += x
                     .dec
-                    .decompress_block_into(b, p.len(), &mut x.fresh[i * PAGE..i * PAGE + p.len()])
+                    .decompress_block_into(
+                        b,
+                        p.len(),
+                        &mut x.fresh[i * PAGE..i * PAGE + dbl(p.len())],
+                    )
+                    .is_err() as usize;
+            }
+        }
+        (G::P4Exact, true) => {
+            for (b, p) in c.blocks().zip(c.pages()) {
+                bad += x
+                    .dec
+                    .decompress_block_into(b, p.len(), &mut x.hot[..p.len()])
                     .is_err() as usize;
             }
         }
@@ -757,7 +796,8 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
         }
         (G::P5Into, true) => {
             for (b, p) in c.blocks().zip(c.pages()) {
-                bad += block::decompress_into(b, p.len(), &mut x.hot[..p.len()]).is_err() as usize;
+                bad += block::decompress_into(b, p.len(), &mut x.hot[..dbl(p.len())]).is_err()
+                    as usize;
             }
         }
         (G::P6Into | G::P6Append | G::P7Into | G::P7Append, false) => {
@@ -966,7 +1006,9 @@ pub(crate) fn main() {
                     format!("{:.3}", quantile(&mut a.refr, 0.5))
                 };
                 worst = worst.max(med);
-                let flag = if med <= 1.0 {
+                let flag = if g == G::P4Exact {
+                    " (no POC bar: compare with the crate's earlier numbers)"
+                } else if med <= 1.0 {
                     ""
                 } else if q1 <= 1.0 {
                     " STRADDLES (icount decides)"
@@ -1008,7 +1050,9 @@ pub(crate) fn main() {
             isa().name(),
             olevel()
         );
-        println!("gate cell instr_crate instr_poc instr_ratio cyc_crate cyc_poc cyc_ratio");
+        println!(
+            "gate cell instr_crate instr_poc instr_ratio cyc_crate cyc_poc cyc_ratio cyc_q1 cyc_q3"
+        );
         for (gi, &g) in gates.iter().enumerate() {
             let (mut wi, mut wc) = (0f64, 0f64);
             let (mut gi_ln, mut gc_ln, mut k) = (0f64, 0f64, 0usize);
@@ -1019,6 +1063,9 @@ pub(crate) fn main() {
                 }
                 let ic = quantile(&mut a.ins[1], 0.5);
                 let ip = quantile(&mut a.ins[0], 0.5);
+                // Interquartile range of the per-pass cycle ratios (before the sorts below).
+                let mut pr: Vec<f64> = a.cyc[1].iter().zip(&a.cyc[0]).map(|(c, p)| c / p).collect();
+                let (rq1, rq3) = (quantile(&mut pr, 0.25), quantile(&mut pr, 0.75));
                 let cc = quantile(&mut a.cyc[1], 0.5);
                 let cp = quantile(&mut a.cyc[0], 0.5);
                 wi = wi.max(ic / ip);
@@ -1027,7 +1074,7 @@ pub(crate) fn main() {
                 gc_ln += (cc / cp).ln();
                 k += 1;
                 println!(
-                    "{} {}/d{} {ic:.0} {ip:.0} {:.3} {cc:.0} {cp:.0} {:.3}",
+                    "{} {}/d{} {ic:.0} {ip:.0} {:.3} {cc:.0} {cp:.0} {:.3} {rq1:.3} {rq3:.3}",
                     g.id(),
                     c.name,
                     c.ds,

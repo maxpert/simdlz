@@ -60,8 +60,7 @@ pub const fn max_compressed_len(raw_len: usize) -> usize {
 /// (no internal copy): at least [`max_compressed_len`]`(src_len)`. Monotonic; saturates at
 /// `usize::MAX`.
 pub const fn compressed_buffer_len(src_len: usize) -> usize {
-    let _ = src_len;
-    unimplemented!()
+    src_len.saturating_add(DIRECT_ROOM)
 }
 
 /// The `dst` capacity at which the slice decode entries (`decompress_block_into`,
@@ -69,8 +68,7 @@ pub const fn compressed_buffer_len(src_len: usize) -> usize {
 /// speed: `raw_len` plus the decoder's working room. Any `dst.len() >= raw_len` is accepted;
 /// a shorter one than this takes the exact (slower) path. Monotonic; saturates at `usize::MAX`.
 pub const fn decompressed_buffer_len(raw_len: usize) -> usize {
-    let _ = raw_len;
-    unimplemented!()
+    raw_len.saturating_add(ZPAD)
 }
 
 // ------------------------------------------------------------------ errors
@@ -85,7 +83,8 @@ pub enum Error {
     InputTooLarge,
     /// A dictionary longer than [`MAX_DICT_SIZE`].
     DictTooLarge,
-    /// Compress: `dst` cannot hold the block.
+    /// Compress: `dst` cannot hold the block. Decompress into a slice: `dst` is shorter than
+    /// `raw_len`.
     OutputTooSmall,
     /// Bad training parameters or frame options.
     InvalidParams,
@@ -347,6 +346,42 @@ fn reserve_rle(rle: &mut Vec<u8>, n: usize) {
     }
 }
 
+/// The argument checks of the slice decode entries: `raw_len` in range, then `dst` at least
+/// `raw_len` bytes.
+#[inline(always)]
+fn check_dst(raw_len: usize, dst: &[u8]) -> Result<(), Error> {
+    check_raw_len(raw_len)?;
+    if dst.len() < raw_len {
+        return Err(Error::OutputTooSmall);
+    }
+    Ok(())
+}
+
+/// Decodes a block without a dictionary of `n` bytes (checked by [`check_dst`]) into `dst`:
+/// straight in `dst` with the padded loop of `decompress_block_append` when it has
+/// [`decompressed_buffer_len`]`(n)` bytes, otherwise exactly into `dst[..n]`. Writes nothing
+/// past `dst[..n + ZPAD]`.
+#[inline(always)]
+fn dec_slice(
+    k: &'static Kernels,
+    rle: &mut Vec<u8>,
+    src: &[u8],
+    n: usize,
+    dst: &mut [u8],
+) -> Result<(), Error> {
+    // n <= dst.len() (check_dst): no underflow.
+    if dst.len() - n >= ZPAD {
+        // SAFETY: the table's level is available; dst has n + ZPAD writable bytes, which is
+        // all dec_append needs (it writes only below n + ZPAD, reads only bytes it wrote, and
+        // checks every input bound).
+        unsafe { (k.dec_append)(rle, src, n, dst.as_mut_ptr()) }
+    } else {
+        // SAFETY: the table's level is available; dec_exact writes and reads only inside
+        // dst[..n] and checks every input bound.
+        unsafe { (k.dec_exact)(rle, src, &mut dst[..n]) }
+    }
+}
+
 /// Decompression context for blocks without a dictionary.
 pub struct Decompressor {
     k: &'static Kernels,
@@ -383,14 +418,16 @@ impl Decompressor {
     /// [`decompressed_buffer_len`]`(raw_len)` bytes the decode runs straight in `dst` at full
     /// speed. Bytes of `dst` past `raw_len`, and all of `dst` on error, are unspecified. Never
     /// writes outside `dst`.
+    #[inline]
     pub fn decompress_block_into(
         &mut self,
         src: &[u8],
         raw_len: usize,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        let _ = (src, raw_len, dst);
-        unimplemented!()
+        check_dst(raw_len, dst)?;
+        dec_slice(self.k, &mut self.rle, src, raw_len, dst)?;
+        Ok(raw_len)
     }
     /// Appends exactly `raw_len` decoded bytes to `out`. On error `out.len()` and its contents
     /// are unchanged (its capacity may grow).
@@ -518,14 +555,35 @@ impl DictDecompressor {
     /// Decodes a block of exactly `raw_len` bytes into `dst[..raw_len]` and returns `raw_len`,
     /// as [`Decompressor::decompress_block_into`] (`dst.len() >= raw_len`; bytes past `raw_len`
     /// unspecified). Never writes outside `dst`.
+    #[inline]
     pub fn decompress_block_into(
         &mut self,
         src: &[u8],
         raw_len: usize,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        let _ = (src, raw_len, dst);
-        unimplemented!()
+        check_dst(raw_len, dst)?;
+        if self.dn == 0 {
+            dec_slice(self.k, &mut self.rle, src, raw_len, dst)?;
+            return Ok(raw_len);
+        }
+        // With a dictionary the block decodes behind it in the context's own buffer, then is
+        // copied to dst[..raw_len] (a padded dst gains nothing: the copy is exact).
+        self.ensure(raw_len);
+        let (lead, dn) = (self.lead, self.dn);
+        // SAFETY: the table's level is available; buf[lead..] holds the dictionary then at least
+        // raw_len + BTAIL initialised bytes (ensure); dst[..raw_len] exists (check_dst);
+        // dec_own_into checks every input bound.
+        unsafe {
+            (self.k.dec_own_into)(
+                &mut self.rle,
+                &mut self.buf[lead..],
+                dn,
+                src,
+                &mut dst[..raw_len],
+            )
+        }?;
+        Ok(raw_len)
     }
     /// Decodes into the context's own buffer and lends exactly `raw_len` bytes until the next
     /// call.

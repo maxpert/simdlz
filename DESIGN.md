@@ -32,6 +32,12 @@ pub const MAX_BLOCK_SIZE: usize = 65_536;
 pub const MAX_DICT_SIZE: usize = 65_535;
 /// The longest block for raw_len input bytes: raw_len + 8 (R4, S1 round 2). Encoder working room is internal.
 pub const fn max_compressed_len(raw_len: usize) -> usize;
+/// The dst capacity at which compress_block_into encodes straight into dst (no internal copy):
+/// >= max_compressed_len(src_len); today src_len + 136. Monotonic, saturating (cf. ZXC zxc_compress_block_bound).
+pub const fn compressed_buffer_len(src_len: usize) -> usize;
+/// The dst capacity at which the slice decode entries decode straight into dst at full speed: raw_len plus the
+/// decoder's working room; today raw_len + 192. Monotonic, saturating (cf. ZXC zxc_decompress_block_bound).
+pub const fn decompressed_buffer_len(raw_len: usize) -> usize;
 
 // ---- errors
 #[non_exhaustive]
@@ -40,7 +46,7 @@ pub enum Error {
     EmptyInput,                 // compress: src is empty; decompress: raw_len is 0
     InputTooLarge,              // raw_len > MAX_BLOCK_SIZE, or a block longer than the format allows
     DictTooLarge,               // > MAX_DICT_SIZE
-    OutputTooSmall,             // compress: dst cannot hold the block
+    OutputTooSmall,             // compress: dst cannot hold the block; decompress into a slice: dst.len() < raw_len
     InvalidParams,              // TrainParams, frame options
     IsaUnavailable(Isa),        // with_isa on a CPU without it
     BadHeader,                  // header check, reserved bytes, lengths that do not add up
@@ -106,7 +112,8 @@ impl Compressor {
     pub fn with_isa(isa: Isa) -> Result<Compressor, Error>;
     pub fn with_level(self, level: Level) -> Compressor;     // builder (R6)
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error>;   // preallocate scratch
-    /// Writes one block to dst[..n] and returns n. Bytes of dst past n are unspecified.
+    /// Writes one block to dst[..n] and returns n. Bytes of dst past n are unspecified. Any dst that holds the
+    /// block works; dst.len() >= compressed_buffer_len(src.len()) encodes in dst directly (one copy fewer).
     pub fn compress_block_into(&mut self, src: &[u8], dict: Option<&EncoderDict>, dst: &mut [u8]) -> Result<usize, Error>;
     /// Appends one block to `out` (never clears it) and returns its length.
     pub fn compress_block_append(&mut self, src: &[u8], dict: Option<&EncoderDict>, out: &mut Vec<u8>) -> Result<usize, Error>;
@@ -119,8 +126,12 @@ impl Decompressor {
     pub fn new() -> Decompressor;
     pub fn with_isa(isa: Isa) -> Result<Decompressor, Error>;
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error>;
-    /// Decodes exactly dst.len() bytes into dst, or fails. Never writes outside dst.
-    pub fn decompress_block_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error>;
+    /// Decodes a block of exactly raw_len bytes into dst[..raw_len] and returns raw_len. Any dst.len() >= raw_len
+    /// (else OutputTooSmall). dst.len() >= decompressed_buffer_len(raw_len): decodes straight into dst, using
+    /// dst[raw_len..] as working room (the fast path; ZXC's zxc_decompress_block); a shorter dst takes the exact
+    /// path, which touches only dst[..raw_len] (ZXC's zxc_decompress_block_safe). dst past raw_len, and all of
+    /// dst on error, are unspecified; never writes outside dst.
+    pub fn decompress_block_into(&mut self, src: &[u8], raw_len: usize, dst: &mut [u8]) -> Result<usize, Error>;
     /// Appends exactly raw_len decoded bytes to `out`. The crate reserves its own working room in
     /// `out`'s spare capacity; `out.len()` grows by raw_len and nothing else is visible.
     pub fn decompress_block_append(&mut self, src: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result<(), Error>;
@@ -134,7 +145,9 @@ impl DictDecompressor {
     pub fn new(dict: &Dict) -> DictDecompressor;
     pub fn with_isa(dict: &Dict, isa: Isa) -> Result<DictDecompressor, Error>;
     pub fn rebind(&mut self, dict: &Dict);                    // explicit dictionary switch: one copy of dict, no allocation
-    pub fn decompress_block_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error>;
+    /// As Decompressor::decompress_block_into (same arguments and dst contract). With a dictionary the block is
+    /// decoded in the context's own buffer and copied to dst[..raw_len] whatever dst.len() is.
+    pub fn decompress_block_into(&mut self, src: &[u8], raw_len: usize, dst: &mut [u8]) -> Result<usize, Error>;
     /// Zero-copy: decodes into the context's own buffer and lends exactly raw_len bytes until the next call.
     pub fn decompress_block_ref(&mut self, src: &[u8], raw_len: usize) -> Result<&[u8], Error>;
     pub fn isa(&self) -> Isa;
@@ -146,7 +159,7 @@ pub mod block {
     pub fn compress(src: &[u8]) -> Result<Vec<u8>, Error>;
     pub fn compress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error>;
     pub fn decompress(src: &[u8], raw_len: usize) -> Result<Vec<u8>, Error>;
-    pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<(), Error>;
+    pub fn decompress_into(src: &[u8], raw_len: usize, dst: &mut [u8]) -> Result<usize, Error>;   // as Decompressor
 }
 
 // ---- feature "frame" (FORMAT.md §2)
@@ -167,7 +180,7 @@ self-test, the scalar-with-AVX2-control-flow test path (`scalar_w32`), any paddi
 |---|---|---|
 | G1 | **No panic from any public call**, for any arguments and any input bytes | Every size and parameter is checked and returned as `Err` (empty input, oversize input or dictionary, small `dst`, bad `TrainParams`, unavailable ISA). Internal arithmetic on untrusted lengths is checked or widened. Fuzz target per entry point; debug-build (overflow checks) runs of the hostile and golden sets |
 | G2 | **No environment, no global state** | No `std::env`, no statics that change, no process-wide counters, no thread-locals. The ISA is fixed when a context is built (`new` = `Isa::detect()`, `with_isa` = the caller's choice) and never changes |
-| G3 | **Exact-length decode** | Every decode entry yields exactly the requested bytes or an error. `&mut [u8]` entries never write outside `dst`; `append` writes past `out.len()` only inside capacity the crate itself reserved; `ref` lends exactly `raw_len` bytes. No caller-provided padding exists anywhere in the API |
+| G3 | **Exact-length decode** | Every decode entry yields exactly the requested bytes or an error. `&mut [u8]` entries never write outside `dst`; `append` writes past `out.len()` only inside capacity the crate itself reserved; `ref` lends exactly `raw_len` bytes. Caller padding is never required: a decode `dst` of exactly `raw_len` bytes always works, and `decompressed_buffer_len(raw_len)` bytes (an optional size, as ZXC's block bound) only select the faster path |
 | G4 | **Determinism** | For one crate version, the block is a pure function of (input, dictionary bytes, level): the same on every ISA, platform, thread and context history. The scalar path defines the bytes; SIMD paths are differential-tested against it. Pending §7 for what "dictionary bytes" means on the encode side |
 | G5 | **Decoder compatibility** | Every release decodes every block v1 and frame v1 ever written by a release (§10) |
 | G6 | **Memory is reported and bounded** | Each object has `memory_bytes()`; scratch is grow-only up to a bound fixed by `MAX_BLOCK_SIZE` (§6). After `reserve(n)`, calls with `raw_len ≤ n` do not allocate (`append` excepted: it may grow the caller's `Vec`) |
@@ -188,9 +201,9 @@ gate.
 | P1 | `DictDecompressor::decompress_block_into` (16 KiB, 64 KiB dictionary) | `zport+pad` = `pocx86tune` `decode_into` (decode in the context's `[dict \| block]` buffer, copy out) | ≤ 1.00× ns/block | S1 |
 | P2 | `DictDecompressor::decompress_block_ref` | `zport+pad+ref` = `pocx86tune` `decode_ref` | ≤ 1.00× | S1 |
 | P3 | `Decompressor::decompress_block_append` (no dictionary) | `zport+pad` at d0 (decodes in place with working room past the end) | ≤ 1.00× | S1 |
-| P4 | `Decompressor::decompress_block_into` (no dictionary, exact slice) | `zport+pad` at d0 | ≤ 1.00× | S1; **at risk**, below |
-| P5 | `block::decompress`, `block::decompress_into` | As P3, P4 | ≤ 1.00× | S1 |
-| P6 | `Compressor::compress_block_into` with `dst.len() ≥ max_compressed_len`, and `compress_block_append`, with an `EncoderDict` | S3e combined config + `pg` + shared index (`pocx86tune` `Encoder::encode`) | ≥ 1.00× MB/s, and **identical bytes** | S2 |
+| P4 | `Decompressor::decompress_block_into` (no dictionary, `dst` of `decompressed_buffer_len`) | `zport+pad` at d0 (its padded buffer) | ≤ 1.00× | S1, api-buflen. `P4-exact` (exact slice) is measured beside it against its own earlier numbers |
+| P5 | `block::decompress`, `block::decompress_into` (`dst` of `decompressed_buffer_len`) | As P3, P4 | ≤ 1.00× | S1 |
+| P6 | `Compressor::compress_block_into` with `dst.len() ≥ compressed_buffer_len`, and `compress_block_append`, with an `EncoderDict` | S3e combined config + `pg` + shared index (`pocx86tune` `Encoder::encode`) | ≥ 1.00× MB/s, and **identical bytes** | S2 |
 | P7 | The same without a dictionary; `block::compress*` | The same encoder with an empty index | ≥ 1.00×, identical bytes | S2 |
 | P8 | `EncoderDict::new(bytes, level)` (index from bytes alone) | Replay-built index (`pocs3e` #7) | Settled by the §7 Decision (option A, both paths). Bars: the replay path matches the baseline bytes and speed; freq3 is the fallback at 0.3718 | POC dictidx, before S2 |
 
@@ -381,3 +394,12 @@ and any second codec live in `gluon-storage` (`06-value-compression.md` §6).
 | S1-R2-7 | `simdlz-bench` builds with `RUSTFLAGS="--cfg simdlz_internal"`; without it `simdlz-gate` compiles to a stub that prints the command (so `cargo build/clippy --workspace` works without the flag) | R9; a `.cargo/config.toml` scoped to `simdlz-bench/` would not apply to `cargo build -p simdlz-bench` run from the workspace root |
 | S1-R2-8 | `simdlz/README.md` is a crate-level README (crates.io); the repository `README.md` stays the project write-up. `repository` is a placeholder (`https://github.com/OWNER/simdlz`), `documentation` is `https://docs.rs/simdlz` | R12; no public URL exists yet |
 
+### Decisions made in api-buflen (buffer-size API)
+
+| # | Decision | Why |
+|---|---|---|
+| B-1 | `decompressed_buffer_len(n) = n + 192` and `compressed_buffer_len(n) = n + 136`, both `saturating_add`; the slice decode entries take `raw_len` and accept any `dst.len() >= raw_len` | ZXC 1.1.0's block API (`zxc_decompress_block_bound` for the padded fast path, `zxc_decompress_block_safe` for the exact one): the caller may size `dst` for speed, never must |
+| B-2 | Order of argument errors: `raw_len` 0 or above `MAX_BLOCK_SIZE` first (`EmptyInput`, `InputTooLarge`), then `dst.len() < raw_len` (`OutputTooSmall`) | One check order for every slice entry; matches the `append` entries |
+| B-3 | A padded no-dictionary `dst` is decoded with the `append` loop (`MODE_UNINIT`, the decoder's `n + 192` working room), not the own-buffer loop (`MODE_PAD`) | Measured (`simdlz-gate counters`, M3, 4 KiB): on NEON `MODE_UNINIT` runs 5-6% fewer instructions per block than `MODE_PAD` without a dictionary (dickens 7,278 vs 7,713); the two give identical bytes; only blocks with in-output offsets 2..31, which this encoder never writes without a dictionary, take its byte loop |
+| B-4 | `DictDecompressor::decompress_block_into` with a dictionary keeps decode-then-copy whatever `dst.len()`; with an empty dictionary it takes the `Decompressor` paths | The dictionary must sit right before the block (S1-5); a padded `dst` cannot hold it |
+| B-5 | Both `decompress_block_into` methods are `#[inline]` | Measured: without it the larger dictionary entry stopped being inlined into the caller and P1 cost 33 more instructions per block (NEON) |
