@@ -108,6 +108,12 @@ fn compress_arguments() {
         no_panic(&format!("max_compressed_len({n})"), || {
             simdlz::max_compressed_len(n)
         });
+        no_panic(&format!("compressed_buffer_len({n})"), || {
+            simdlz::compressed_buffer_len(n)
+        });
+        no_panic(&format!("decompressed_buffer_len({n})"), || {
+            simdlz::decompressed_buffer_len(n)
+        });
     }
 }
 
@@ -118,12 +124,32 @@ fn decompress_arguments() {
     for isa in isas() {
         let mut d = Decompressor::with_isa(isa).unwrap();
         assert_eq!(
-            d.decompress_block_into(&block, &mut []),
+            d.decompress_block_into(&block, 0, &mut []),
             Err(Error::EmptyInput)
         );
         assert_eq!(
-            d.decompress_block_into(&block, &mut vec![0u8; MAX_BLOCK_SIZE + 1]),
+            d.decompress_block_into(&block, 0, &mut [0u8; 64]),
+            Err(Error::EmptyInput)
+        );
+        assert_eq!(
+            d.decompress_block_into(
+                &block,
+                MAX_BLOCK_SIZE + 1,
+                &mut vec![0u8; MAX_BLOCK_SIZE + 1]
+            ),
             Err(Error::InputTooLarge)
+        );
+        // A huge raw_len with a small dst: an error, no panic (which of the two is not
+        // specified).
+        let r = d.decompress_block_into(&block, usize::MAX, &mut [0u8; 64]);
+        assert!(
+            matches!(r, Err(Error::InputTooLarge | Error::OutputTooSmall)),
+            "raw_len usize::MAX: {r:?}"
+        );
+        // dst shorter than raw_len: OutputTooSmall.
+        assert_eq!(
+            d.decompress_block_into(&block, 23, &mut [0u8; 22]),
+            Err(Error::OutputTooSmall)
         );
         let mut out = Vec::new();
         assert_eq!(
@@ -143,7 +169,7 @@ fn decompress_arguments() {
         assert_eq!(d.reserve(MAX_BLOCK_SIZE + 1), Err(Error::InputTooLarge));
         assert!(d.reserve(usize::MAX).is_err());
         assert_eq!(
-            d.decompress_block_into(&[], &mut [0u8; 23]),
+            d.decompress_block_into(&[], 23, &mut [0u8; 23]),
             Err(Error::BadHeader)
         );
         let mut dd = DictDecompressor::with_isa(&empty, isa).unwrap();
@@ -160,8 +186,20 @@ fn decompress_arguments() {
             Some(Error::InputTooLarge)
         );
         assert_eq!(
-            dd.decompress_block_into(&block, &mut []),
+            dd.decompress_block_into(&block, 0, &mut []),
             Err(Error::EmptyInput)
+        );
+        assert_eq!(
+            dd.decompress_block_into(
+                &block,
+                MAX_BLOCK_SIZE + 1,
+                &mut vec![0u8; MAX_BLOCK_SIZE + 1]
+            ),
+            Err(Error::InputTooLarge)
+        );
+        assert_eq!(
+            dd.decompress_block_into(&block, 23, &mut [0u8; 22]),
+            Err(Error::OutputTooSmall)
         );
         assert!(dd.reserve(usize::MAX).is_err());
     }
@@ -171,8 +209,12 @@ fn decompress_arguments() {
         Err(Error::InputTooLarge)
     );
     assert_eq!(
-        simdlz::block::decompress_into(&block, &mut []),
+        simdlz::block::decompress_into(&block, 0, &mut []),
         Err(Error::EmptyInput)
+    );
+    assert_eq!(
+        simdlz::block::decompress_into(&block, 23, &mut [0u8; 22]),
+        Err(Error::OutputTooSmall)
     );
 }
 

@@ -217,7 +217,7 @@ fn wrong_dictionary_is_an_error_or_harmless() {
     assert!(b != plain, "the dictionary did not change the block");
     let mut d = simdlz::Decompressor::new();
     let mut out = vec![0u8; src.len()];
-    if let Ok(()) = d.decompress_block_into(&b, &mut out) {
+    if d.decompress_block_into(&b, src.len(), &mut out).is_ok() {
         assert!(
             out != src,
             "a block that uses the dictionary decoded to the input without it"

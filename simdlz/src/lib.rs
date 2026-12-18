@@ -56,6 +56,23 @@ pub const fn max_compressed_len(raw_len: usize) -> usize {
     raw_len.saturating_add(8)
 }
 
+/// The `dst` capacity at which [`Compressor::compress_block_into`] encodes straight into `dst`
+/// (no internal copy): at least [`max_compressed_len`]`(src_len)`. Monotonic; saturates at
+/// `usize::MAX`.
+pub const fn compressed_buffer_len(src_len: usize) -> usize {
+    let _ = src_len;
+    unimplemented!()
+}
+
+/// The `dst` capacity at which the slice decode entries (`decompress_block_into`,
+/// [`block::decompress_into`]) decode a block of `raw_len` bytes straight into `dst` at full
+/// speed: `raw_len` plus the decoder's working room. Any `dst.len() >= raw_len` is accepted;
+/// a shorter one than this takes the exact (slower) path. Monotonic; saturates at `usize::MAX`.
+pub const fn decompressed_buffer_len(raw_len: usize) -> usize {
+    let _ = raw_len;
+    unimplemented!()
+}
+
 // ------------------------------------------------------------------ errors
 
 /// Every error a public call can return. No public call panics.
@@ -269,8 +286,8 @@ impl Compressor {
     }
     /// Writes one block to `dst[..n]` and returns `n`. Bytes of `dst` past `n` are unspecified.
     /// A `dst` of [`max_compressed_len`]`(src.len())` bytes always suffices; a smaller one works
-    /// if the block fits (`Err(OutputTooSmall)` if not). With at least 128 bytes more than that,
-    /// the encoder works in `dst` directly and saves one internal copy of the literals.
+    /// if the block fits (`Err(OutputTooSmall)` if not). With [`compressed_buffer_len`]`(src.len())`
+    /// bytes or more, the encoder works in `dst` directly and saves one internal copy.
     pub fn compress_block_into(
         &mut self,
         src: &[u8],
@@ -361,12 +378,19 @@ impl Decompressor {
         reserve_rle(&mut self.rle, max_raw_len);
         Ok(())
     }
-    /// Decodes exactly `dst.len()` bytes into `dst`, or fails. Never writes outside `dst`; on
-    /// error the contents of `dst` are unspecified.
-    pub fn decompress_block_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        check_raw_len(dst.len())?;
-        // SAFETY: the table's level is available; dec_exact checks every input bound.
-        unsafe { (self.k.dec_exact)(&mut self.rle, src, dst) }
+    /// Decodes a block of exactly `raw_len` bytes into `dst[..raw_len]` and returns `raw_len`.
+    /// `dst.len()` must be at least `raw_len` (`Err(OutputTooSmall)` if not); with
+    /// [`decompressed_buffer_len`]`(raw_len)` bytes the decode runs straight in `dst` at full
+    /// speed. Bytes of `dst` past `raw_len`, and all of `dst` on error, are unspecified. Never
+    /// writes outside `dst`.
+    pub fn decompress_block_into(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, Error> {
+        let _ = (src, raw_len, dst);
+        unimplemented!()
     }
     /// Appends exactly `raw_len` decoded bytes to `out`. On error `out.len()` and its contents
     /// are unchanged (its capacity may grow).
@@ -491,19 +515,17 @@ impl DictDecompressor {
     pub fn rebind(&mut self, dict: &Dict) {
         self.place(dict.as_bytes());
     }
-    /// Decodes exactly `dst.len()` bytes into `dst`, or fails. Never writes outside `dst`.
-    pub fn decompress_block_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        let n = dst.len();
-        check_raw_len(n)?;
-        if self.dn == 0 {
-            // SAFETY: the table's level is available; dec_exact checks every input bound.
-            return unsafe { (self.k.dec_exact)(&mut self.rle, src, dst) };
-        }
-        self.ensure(n);
-        let (lead, dn) = (self.lead, self.dn);
-        // SAFETY: the table's level is available; buf[lead..] holds the dictionary then at least
-        // n + BTAIL initialised bytes (ensure); dec_own_into checks every input bound.
-        unsafe { (self.k.dec_own_into)(&mut self.rle, &mut self.buf[lead..], dn, src, dst) }
+    /// Decodes a block of exactly `raw_len` bytes into `dst[..raw_len]` and returns `raw_len`,
+    /// as [`Decompressor::decompress_block_into`] (`dst.len() >= raw_len`; bytes past `raw_len`
+    /// unspecified). Never writes outside `dst`.
+    pub fn decompress_block_into(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, Error> {
+        let _ = (src, raw_len, dst);
+        unimplemented!()
     }
     /// Decodes into the context's own buffer and lends exactly `raw_len` bytes until the next
     /// call.
@@ -579,9 +601,10 @@ pub mod block {
         Decompressor::new().decompress_block_append(src, raw_len, &mut out)?;
         Ok(out)
     }
-    /// Decompresses one block of exactly `dst.len()` bytes into `dst`.
-    pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        Decompressor::new().decompress_block_into(src, dst)
+    /// Decompresses one block of exactly `raw_len` bytes into `dst[..raw_len]` and returns
+    /// `raw_len`, as [`Decompressor::decompress_block_into`].
+    pub fn decompress_into(src: &[u8], raw_len: usize, dst: &mut [u8]) -> Result<usize, Error> {
+        Decompressor::new().decompress_block_into(src, raw_len, dst)
     }
 }
 

@@ -1,6 +1,10 @@
 //! Helpers over the public simdlz API: every decode entry with the G3 checks (canaries,
 //! untouched `append` prefix, exact `ref` length), the sentinel harness (no decode result may
 //! depend on bytes past the end of `src`), every encode entry, seeds, mutants.
+//!
+//! Buffer-size API: every slice decode entry (`decompress_block_into` on both contexts,
+//! `block::decompress_into`) runs with the three `dst` capacities of [`DstSize`] (exact,
+//! one byte short of [`simdlz::decompressed_buffer_len`], and that length), between canaries.
 
 use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa};
 
@@ -56,13 +60,39 @@ pub fn merr(e: MErr) -> Error {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    DecompressorInto,
+    DecompressorInto(DstSize),
     DecompressorAppend,
     BlockDecompress,
-    BlockDecompressInto,
-    DictInto,
+    BlockDecompressInto(DstSize),
+    DictInto(DstSize),
     DictRef,
-    WithDictInto,
+    WithDictInto(DstSize),
+}
+
+/// The `dst` capacity a slice decode entry gets for a block of `raw_len` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DstSize {
+    /// `raw_len` exactly (the exact, safe path).
+    Exact,
+    /// One byte short of [`simdlz::decompressed_buffer_len`] (but at least `raw_len`): the last
+    /// capacity below the fast path.
+    Between,
+    /// [`simdlz::decompressed_buffer_len`]`(raw_len)`: the fast path.
+    Padded,
+}
+
+pub const DST_SIZES: [DstSize; 3] = [DstSize::Exact, DstSize::Between, DstSize::Padded];
+
+impl DstSize {
+    pub fn cap(self, raw_len: usize) -> usize {
+        match self {
+            DstSize::Exact => raw_len,
+            DstSize::Between => simdlz::decompressed_buffer_len(raw_len)
+                .saturating_sub(1)
+                .max(raw_len),
+            DstSize::Padded => simdlz::decompressed_buffer_len(raw_len),
+        }
+    }
 }
 
 pub type Results = Vec<(Entry, Result<Vec<u8>, Error>)>;
@@ -81,6 +111,53 @@ pub fn into_checked(
     r.map(|()| dst)
 }
 
+/// A slice decode entry `f` (returning the decoded length) into a `dst` of `cap` bytes between
+/// two canaries. Panics if a canary changed (a write outside `dst`) or if `Ok(k)` has
+/// `k != raw_len`. Returns the result and all of `dst` after the call (`dst[..raw_len]` is the
+/// block on `Ok`; the rest is unspecified but must not depend on bytes outside `src`).
+pub fn dec_into_cap(
+    raw_len: usize,
+    cap: usize,
+    ctx: &str,
+    f: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+) -> (Result<(), Error>, Vec<u8>) {
+    let (r, dst) = into_kept(cap, ctx, |d| {
+        let k = f(d)?;
+        assert_eq!(
+            k, raw_len,
+            "{ctx}: decode into a dst of {cap} bytes returned Ok({k}), not raw_len {raw_len}"
+        );
+        Ok(())
+    });
+    (r, dst)
+}
+
+/// [`dec_into_cap`] with the capacity of `size`; on `Ok` the result is `dst[..raw_len]`.
+pub fn dec_into_sized(
+    raw_len: usize,
+    size: DstSize,
+    ctx: &str,
+    f: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+) -> (Result<(), Error>, Vec<u8>) {
+    let cap = size.cap(raw_len);
+    assert!(
+        cap >= raw_len,
+        "{ctx}: {size:?} capacity {cap} below raw_len {raw_len} (decompressed_buffer_len(n) >= n)"
+    );
+    dec_into_cap(raw_len, cap, &format!("{ctx} dst {size:?} ({cap} B)"), f)
+}
+
+/// [`dec_into_sized`], returning `dst[..raw_len]` on `Ok`.
+pub fn dec_into_checked(
+    raw_len: usize,
+    size: DstSize,
+    ctx: &str,
+    f: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+) -> Result<Vec<u8>, Error> {
+    let (r, d) = dec_into_sized(raw_len, size, ctx, f);
+    r.map(|()| d[..raw_len].to_vec())
+}
+
 /// [`into_checked`], also returning the contents of `dst` after the call, on `Ok` and on `Err`
 /// (the sentinel harness compares them).
 pub fn into_kept(
@@ -89,8 +166,8 @@ pub fn into_kept(
     f: impl FnOnce(&mut [u8]) -> Result<(), Error>,
 ) -> (Result<(), Error>, Vec<u8>) {
     assert!(
-        raw_len <= 1 << 17,
-        "test helper: raw_len {raw_len} too large for a canary buffer"
+        raw_len <= 1 << 18,
+        "test helper: dst of {raw_len} bytes too large for a canary buffer"
     );
     let mut buf = vec![CANARY_BYTE; raw_len + 2 * CANARY];
     buf[CANARY..CANARY + raw_len].fill(0x5A);
@@ -184,19 +261,27 @@ impl Decoders {
         let isa = self.isa;
         let mut v: Results = Vec::new();
         let mut dsts: Vec<(Entry, Vec<u8>)> = Vec::new();
+        // The whole dst is kept for the sentinel comparison (padding included: its bytes are
+        // unspecified, but they may not come from past the end of src); the result is
+        // dst[..raw_len].
         let mut kept = |e: Entry, (r, d): (Result<(), Error>, Vec<u8>)| {
-            let out = r.map(|()| d.clone());
+            let out = r.map(|()| d[..raw_len.min(d.len())].to_vec());
             dsts.push((e, d));
             (e, out)
         };
         if dict.is_empty() {
             let dec = &mut self.dec;
-            v.push(kept(
-                Entry::DecompressorInto,
-                into_kept(raw_len, &format!("{ctx} {isa:?} Decompressor::into"), |d| {
-                    dec.decompress_block_into(block, d)
-                }),
-            ));
+            for size in DST_SIZES {
+                v.push(kept(
+                    Entry::DecompressorInto(size),
+                    dec_into_sized(
+                        raw_len,
+                        size,
+                        &format!("{ctx} {isa:?} Decompressor::into"),
+                        |d| dec.decompress_block_into(block, raw_len, d),
+                    ),
+                ));
+            }
             v.push((
                 Entry::DecompressorAppend,
                 append_checked(
@@ -212,24 +297,32 @@ impl Decoders {
                     assert_eq!(b.len(), raw_len, "{ctx} block::decompress length (G3)");
                 }
                 v.push((Entry::BlockDecompress, r));
-                v.push(kept(
-                    Entry::BlockDecompressInto,
-                    into_kept(raw_len, &format!("{ctx} block::decompress_into"), |d| {
-                        simdlz::block::decompress_into(block, d)
-                    }),
-                ));
+                for size in DST_SIZES {
+                    v.push(kept(
+                        Entry::BlockDecompressInto(size),
+                        dec_into_sized(
+                            raw_len,
+                            size,
+                            &format!("{ctx} block::decompress_into"),
+                            |d| simdlz::block::decompress_into(block, raw_len, d),
+                        ),
+                    ));
+                }
             }
         }
         self.bind(dict);
         let dd = &mut self.dd;
-        v.push(kept(
-            Entry::DictInto,
-            into_kept(
-                raw_len,
-                &format!("{ctx} {isa:?} DictDecompressor::into"),
-                |d| dd.decompress_block_into(block, d),
-            ),
-        ));
+        for size in DST_SIZES {
+            v.push(kept(
+                Entry::DictInto(size),
+                dec_into_sized(
+                    raw_len,
+                    size,
+                    &format!("{ctx} {isa:?} DictDecompressor::into"),
+                    |d| dd.decompress_block_into(block, raw_len, d),
+                ),
+            ));
+        }
         let r = dd.decompress_block_ref(block, raw_len).map(|s| {
             assert_eq!(
                 s.len(),
@@ -245,12 +338,17 @@ impl Decoders {
             let mut wd = Decompressor::with_isa(isa)
                 .expect("available ISA")
                 .with_dict(&d);
-            v.push(kept(
-                Entry::WithDictInto,
-                into_kept(raw_len, &format!("{ctx} {isa:?} with_dict::into"), |o| {
-                    wd.decompress_block_into(block, o)
-                }),
-            ));
+            for size in DST_SIZES {
+                v.push(kept(
+                    Entry::WithDictInto(size),
+                    dec_into_sized(
+                        raw_len,
+                        size,
+                        &format!("{ctx} {isa:?} with_dict::into"),
+                        |o| wd.decompress_block_into(block, raw_len, o),
+                    ),
+                ));
+            }
         }
         self.dsts = dsts;
         v
@@ -418,6 +516,27 @@ pub fn encode_all(
         src.len()
     );
     let block = into[..n].to_vec();
+    // A dst of compressed_buffer_len (the direct path): same length, same bytes, canaries intact.
+    let direct = simdlz::compressed_buffer_len(src.len());
+    let padded = into_checked(
+        direct,
+        &format!("{ctx} {isa:?} compress_block_into dst compressed_buffer_len ({direct} B)"),
+        |d| {
+            let k = c.compress_block_into(src, dict, d)?;
+            assert_eq!(
+                k, n,
+                "{ctx} {isa:?}: compressed_buffer_len dst returned another length"
+            );
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| {
+        panic!("{ctx} {isa:?} compress_block_into, compressed_buffer_len dst: {e:?}")
+    });
+    assert!(
+        padded[..n] == block[..],
+        "{ctx} {isa:?}: compressed_buffer_len-dst bytes differ from max_compressed_len-dst bytes"
+    );
     let mut n2 = 0;
     let app = append_checked(n, &format!("{ctx} {isa:?} compress_block_append"), |o| {
         n2 = c.compress_block_append(src, dict, o)?;

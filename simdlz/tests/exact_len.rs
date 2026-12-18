@@ -12,13 +12,17 @@
 //! `max_compressed_len` (R4) is the true bound `raw_len + 8`, and a `dst` of exactly that size
 //! always works.
 //!
+//! Buffer-size API: the slice decode entries take `raw_len` and any `dst.len() >= raw_len`
+//! (exact, between, and `decompressed_buffer_len(raw_len)`); every check above runs on all three
+//! capacities (the harness in `common/api.rs`). `buffer_len.rs` has the size functions.
+//!
 //! Seeds: `SIMDLZ_SEEDS` (default 600), `SIMDLZ_SEED` replays one.
 
 mod common;
 
 use common::api::{
-    append_checked, encode_all, into_checked, into_kept, isas, mutate, placed, seeds,
-    SentinelDecoders,
+    append_checked, dec_into_sized, encode_all, into_checked, isas, mutate, placed, seeds,
+    SentinelDecoders, DST_SIZES,
 };
 use common::format::{model_decode, plan, MErr};
 use common::hostile::{self, batch_then_long_literal, repro_a, repro_a_rle, repro_b};
@@ -57,8 +61,12 @@ fn valid() -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     v
 }
 
+/// The slice entries decode exactly `raw_len` bytes: the right `raw_len` with any `dst` of at
+/// least `raw_len` bytes (exact, between, `decompressed_buffer_len`) gives `Ok(raw_len)` and the
+/// bytes in `dst[..raw_len]`; a `raw_len` one more or one less (or 64 off) is an error, at every
+/// capacity; canaries outside `dst` intact throughout.
 #[test]
-fn into_entries_write_exactly_dst() {
+fn into_entries_decode_exactly_raw_len() {
     let cases = valid();
     for isa in isas() {
         let mut dec = Decompressor::with_isa(isa).unwrap();
@@ -67,32 +75,50 @@ fn into_entries_write_exactly_dst() {
             let n = e.len();
             dd.rebind(&Dict::new(dict).unwrap());
             let ctx = format!("case {k} ({isa:?}, {n} B)");
-            // Exact length: Ok and the bytes; one more or one less: an error; canaries intact.
             for m in [n, n + 1, n.saturating_sub(1), n + 64, n.saturating_sub(64)] {
                 if m == 0 || m > MAX_BLOCK_SIZE + 1 {
                     continue;
                 }
-                let r = into_checked(m, &format!("{ctx} DictDecompressor dst {m}"), |d| {
-                    dd.decompress_block_into(b, d)
-                });
-                if m == n {
-                    assert_eq!(r.as_deref(), Ok(&e[..]), "{ctx}");
-                } else {
-                    assert!(
-                        r.is_err(),
-                        "{ctx}: decoded into a dst of {m} bytes, block has {n}"
+                for size in DST_SIZES {
+                    let r = dec_into_sized(
+                        m,
+                        size,
+                        &format!("{ctx} DictDecompressor raw_len {m}"),
+                        |d| dd.decompress_block_into(b, m, d),
                     );
-                }
-                if dict.is_empty() {
-                    let r = into_checked(m, &format!("{ctx} Decompressor dst {m}"), |d| {
-                        dec.decompress_block_into(b, d)
-                    });
-                    assert_eq!(r.is_ok(), m == n, "{ctx} Decompressor dst {m}");
-                    let r =
-                        into_checked(m, &format!("{ctx} block::decompress_into dst {m}"), |d| {
-                            simdlz::block::decompress_into(b, d)
-                        });
-                    assert_eq!(r.is_ok(), m == n, "{ctx} block::decompress_into dst {m}");
+                    let r = r.0.map(|()| r.1[..m].to_vec());
+                    if m == n {
+                        assert_eq!(r.as_deref(), Ok(&e[..]), "{ctx} {size:?}");
+                    } else {
+                        assert!(
+                            r.is_err(),
+                            "{ctx}: decoded with raw_len {m} into a {size:?} dst, block has {n}"
+                        );
+                    }
+                    if dict.is_empty() {
+                        let r = dec_into_sized(
+                            m,
+                            size,
+                            &format!("{ctx} Decompressor raw_len {m}"),
+                            |d| dec.decompress_block_into(b, m, d),
+                        );
+                        let r = r.0.map(|()| r.1[..m].to_vec());
+                        assert_eq!(r.is_ok(), m == n, "{ctx} Decompressor raw_len {m} {size:?}");
+                        if m == n {
+                            assert_eq!(r.as_deref(), Ok(&e[..]), "{ctx} Decompressor {size:?}");
+                        }
+                        let r = dec_into_sized(
+                            m,
+                            size,
+                            &format!("{ctx} block::decompress_into raw_len {m}"),
+                            |d| simdlz::block::decompress_into(b, m, d),
+                        );
+                        assert_eq!(
+                            r.0.is_ok(),
+                            m == n,
+                            "{ctx} block::decompress_into raw_len {m} {size:?}"
+                        );
+                    }
                 }
             }
         }
@@ -172,6 +198,10 @@ fn assert_no_sentinel(name: &str, block: &[u8], raw_len: usize, prefill: bool) {
     let (pre, pre_out) = plan(&[], &[], &vec![EE; MAX_BLOCK_SIZE], Some(true), true);
     let pre = pre.assemble();
     let small = Dict::new(&dict_bytes("small")).unwrap();
+    // The bytes of a slice entry's dst scanned for 0xEE: all of it (padding included: unspecified
+    // bytes still may not come from past the end of src), except that after `prefill` the RLE
+    // scratch legitimately holds stale 0xEE, which the padding may show; then dst[..raw_len].
+    let scanned = |d: Vec<u8>| if prefill { d[..raw_len].to_vec() } else { d };
     let mut failures = Vec::new();
     let mut check = |what: String, r: Result<(), Error>, dst: Option<Vec<u8>>| {
         let ee = dst
@@ -192,24 +222,44 @@ fn assert_no_sentinel(name: &str, block: &[u8], raw_len: usize, prefill: bool) {
         let mut dds = DictDecompressor::with_isa(&small, isa).unwrap();
         if prefill {
             let mut tmp = vec![0u8; MAX_BLOCK_SIZE];
-            dec.decompress_block_into(&pre, &mut tmp).unwrap();
-            dd.decompress_block_into(&pre, &mut tmp).unwrap();
-            dds.decompress_block_into(&pre, &mut tmp).unwrap();
+            let m = MAX_BLOCK_SIZE;
+            assert_eq!(dec.decompress_block_into(&pre, m, &mut tmp), Ok(m));
+            assert_eq!(dd.decompress_block_into(&pre, m, &mut tmp), Ok(m));
+            assert_eq!(dds.decompress_block_into(&pre, m, &mut tmp), Ok(m));
             assert!(tmp == pre_out);
         }
         let ctx = |e: &str| format!("{name} {isa:?} {e}");
-        let (r, d) = into_kept(raw_len, &ctx("Decompressor::decompress_block_into"), |d| {
-            dec.decompress_block_into(src, d)
-        });
-        check(ctx("Decompressor::decompress_block_into"), r, Some(d));
-        let (r, d) = into_kept(raw_len, &ctx("DictDecompressor(empty)::into"), |d| {
-            dd.decompress_block_into(src, d)
-        });
-        check(ctx("DictDecompressor(empty)::into"), r, Some(d));
-        let (r, d) = into_kept(raw_len, &ctx("DictDecompressor(small)::into"), |d| {
-            dds.decompress_block_into(src, d)
-        });
-        check(ctx("DictDecompressor(small)::into"), r, Some(d));
+        for size in DST_SIZES {
+            let (r, d) = dec_into_sized(
+                raw_len,
+                size,
+                &ctx("Decompressor::decompress_block_into"),
+                |d| dec.decompress_block_into(src, raw_len, d),
+            );
+            check(
+                ctx(&format!("Decompressor::decompress_block_into {size:?}")),
+                r,
+                Some(scanned(d)),
+            );
+            let (r, d) =
+                dec_into_sized(raw_len, size, &ctx("DictDecompressor(empty)::into"), |d| {
+                    dd.decompress_block_into(src, raw_len, d)
+                });
+            check(
+                ctx(&format!("DictDecompressor(empty)::into {size:?}")),
+                r,
+                Some(scanned(d)),
+            );
+            let (r, d) =
+                dec_into_sized(raw_len, size, &ctx("DictDecompressor(small)::into"), |d| {
+                    dds.decompress_block_into(src, raw_len, d)
+                });
+            check(
+                ctx(&format!("DictDecompressor(small)::into {size:?}")),
+                r,
+                Some(scanned(d)),
+            );
+        }
         let r = append_checked(raw_len, &ctx("append"), |o| {
             dec.decompress_block_append(src, raw_len, o)
         });
@@ -231,10 +281,19 @@ fn assert_no_sentinel(name: &str, block: &[u8], raw_len: usize, prefill: bool) {
             r.ok(),
         );
     }
-    let (r, d) = into_kept(raw_len, &format!("{name} block::decompress_into"), |d| {
-        simdlz::block::decompress_into(src, d)
-    });
-    check(format!("{name} block::decompress_into"), r, Some(d));
+    for size in DST_SIZES {
+        let (r, d) = dec_into_sized(
+            raw_len,
+            size,
+            &format!("{name} block::decompress_into"),
+            |d| simdlz::block::decompress_into(src, raw_len, d),
+        );
+        check(
+            format!("{name} block::decompress_into {size:?}"),
+            r,
+            Some(scanned(d)),
+        );
+    }
     let r = simdlz::block::decompress(src, raw_len);
     check(
         format!("{name} block::decompress"),
@@ -375,8 +434,9 @@ fn compress_entries_respect_dst() {
                         });
                         assert_eq!(r.err(), Some(Error::OutputTooSmall), "{ctx} dst {m}");
                     }
-                    // A dst larger than max_compressed_len: same bytes.
-                    let big = simdlz::max_compressed_len(n) + 1000;
+                    // A dst larger than max_compressed_len (and than compressed_buffer_len): same
+                    // bytes.
+                    let big = simdlz::compressed_buffer_len(n) + 1000;
                     let mut k = 0;
                     let r = into_checked(big, &format!("{ctx} big dst"), |d| {
                         k = c.compress_block_into(&src, dict, d)?;

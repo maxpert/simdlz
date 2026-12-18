@@ -38,6 +38,8 @@ fn every_public_item_has_its_specified_signature() {
     assert_eq!(simdlz::MAX_BLOCK_SIZE, 65_536);
     assert_eq!(simdlz::MAX_DICT_SIZE, 65_535);
     let _: fn(usize) -> usize = simdlz::max_compressed_len;
+    let _: fn(usize) -> usize = simdlz::compressed_buffer_len;
+    let _: fn(usize) -> usize = simdlz::decompressed_buffer_len;
 
     let _: fn() -> Isa = Isa::detect;
     let _: fn(Isa) -> bool = Isa::is_available;
@@ -79,7 +81,7 @@ fn every_public_item_has_its_specified_signature() {
     let _: fn() -> Decompressor = Decompressor::new;
     let _: fn(Isa) -> Result<Decompressor, Error> = Decompressor::with_isa;
     let _: fn(&mut Decompressor, usize) -> Result<(), Error> = Decompressor::reserve;
-    let _: fn(&mut Decompressor, &[u8], &mut [u8]) -> Result<(), Error> =
+    let _: fn(&mut Decompressor, &[u8], usize, &mut [u8]) -> Result<usize, Error> =
         Decompressor::decompress_block_into;
     let _: fn(&mut Decompressor, &[u8], usize, &mut Vec<u8>) -> Result<(), Error> =
         Decompressor::decompress_block_append;
@@ -91,7 +93,7 @@ fn every_public_item_has_its_specified_signature() {
     let _: fn(&Dict, Isa) -> Result<DictDecompressor, Error> = DictDecompressor::with_isa;
     let _: fn(&mut DictDecompressor, usize) -> Result<(), Error> = DictDecompressor::reserve;
     let _: fn(&mut DictDecompressor, &Dict) = DictDecompressor::rebind;
-    let _: fn(&mut DictDecompressor, &[u8], &mut [u8]) -> Result<(), Error> =
+    let _: fn(&mut DictDecompressor, &[u8], usize, &mut [u8]) -> Result<usize, Error> =
         DictDecompressor::decompress_block_into;
     let _: for<'a, 'b> fn(&'a mut DictDecompressor, &'b [u8], usize) -> Result<&'a [u8], Error> =
         DictDecompressor::decompress_block_ref;
@@ -101,7 +103,7 @@ fn every_public_item_has_its_specified_signature() {
     let _: fn(&[u8]) -> Result<Vec<u8>, Error> = block::compress;
     let _: fn(&[u8], &mut [u8]) -> Result<usize, Error> = block::compress_into;
     let _: fn(&[u8], usize) -> Result<Vec<u8>, Error> = block::decompress;
-    let _: fn(&[u8], &mut [u8]) -> Result<(), Error> = block::decompress_into;
+    let _: fn(&[u8], usize, &mut [u8]) -> Result<usize, Error> = block::decompress_into;
 
     #[cfg(feature = "frame")]
     {
@@ -393,6 +395,8 @@ const ALLOWED: &[&str] = &[
     "MAX_BLOCK_SIZE",
     "MAX_DICT_SIZE",
     "max_compressed_len",
+    "compressed_buffer_len",
+    "decompressed_buffer_len",
     "Error",
     "Isa",
     "Level",

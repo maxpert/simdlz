@@ -487,17 +487,17 @@ fn check_decode(c: &mut Cell, fail: &mut Vec<String>) {
         let n = p.len();
         bad[0] += !(od.decode_into(b, &c.ozd, &mut out, n) == Ok(n) && out[..n] == p[..]) as usize;
         bad[1] +=
-            !(dd.decompress_block_into(b, &mut out[..n]).is_ok() && out[..n] == p[..]) as usize;
+            !(dd.decompress_block_into(b, n, &mut out[..n]).is_ok() && out[..n] == p[..]) as usize;
         bad[2] += (dd.decompress_block_ref(b, n).ok() != Some(&p[..])) as usize;
         bad[3] += !(c.zxc.dec(b, n, &mut out) && out[..n] == p[..]) as usize;
         if c.ds == 0 {
-            bad[4] += !(dec.decompress_block_into(b, &mut out[..n]).is_ok() && out[..n] == p[..])
+            bad[4] += !(dec.decompress_block_into(b, n, &mut out[..n]).is_ok() && out[..n] == p[..])
                 as usize;
             let mut v = Vec::new();
             bad[5] += !(dec.decompress_block_append(b, n, &mut v).is_ok() && v == *p) as usize;
             bad[6] += (block::decompress(b, n).ok().as_ref() != Some(p)) as usize;
-            bad[7] +=
-                !(block::decompress_into(b, &mut out[..n]).is_ok() && out[..n] == p[..]) as usize;
+            bad[7] += !(block::decompress_into(b, n, &mut out[..n]).is_ok() && out[..n] == p[..])
+                as usize;
         }
     }
     let names = [
@@ -686,15 +686,16 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
         (G::P1Hot, true) => {
             for (b, p) in c.blocks().zip(c.pages()) {
                 bad +=
-                    x.dd.decompress_block_into(b, &mut x.hot[..p.len()])
+                    x.dd.decompress_block_into(b, p.len(), &mut x.hot[..p.len()])
                         .is_err() as usize;
             }
         }
         (G::P1Fresh, true) => {
             for (i, (b, p)) in c.blocks().zip(c.pages()).enumerate() {
-                bad +=
-                    x.dd.decompress_block_into(b, &mut x.fresh[i * PAGE..i * PAGE + p.len()])
-                        .is_err() as usize;
+                bad += x
+                    .dd
+                    .decompress_block_into(b, p.len(), &mut x.fresh[i * PAGE..i * PAGE + p.len()])
+                    .is_err() as usize;
             }
         }
         (G::P2, false) => {
@@ -735,7 +736,7 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
             for (b, p) in c.blocks().zip(c.pages()) {
                 bad += x
                     .dec
-                    .decompress_block_into(b, &mut x.hot[..p.len()])
+                    .decompress_block_into(b, p.len(), &mut x.hot[..p.len()])
                     .is_err() as usize;
             }
         }
@@ -743,7 +744,7 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
             for (i, (b, p)) in c.blocks().zip(c.pages()).enumerate() {
                 bad += x
                     .dec
-                    .decompress_block_into(b, &mut x.fresh[i * PAGE..i * PAGE + p.len()])
+                    .decompress_block_into(b, p.len(), &mut x.fresh[i * PAGE..i * PAGE + p.len()])
                     .is_err() as usize;
             }
         }
@@ -756,7 +757,7 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
         }
         (G::P5Into, true) => {
             for (b, p) in c.blocks().zip(c.pages()) {
-                bad += block::decompress_into(b, &mut x.hot[..p.len()]).is_err() as usize;
+                bad += block::decompress_into(b, p.len(), &mut x.hot[..p.len()]).is_err() as usize;
             }
         }
         (G::P6Into | G::P6Append | G::P7Into | G::P7Append, false) => {

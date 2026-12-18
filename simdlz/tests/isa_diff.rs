@@ -259,11 +259,17 @@ mod internal {
                     assert_eq!(wdd.decompress_block_ref(&a, n).unwrap(), &src[..]);
                     assert_eq!(sdd.decompress_block_ref(&a, n).unwrap(), &src[..]);
                     if bytes.is_empty() {
-                        let mut o1 = vec![0u8; n];
-                        let mut o2 = vec![0u8; n];
-                        sd.decompress_block_into(&a, &mut o1).unwrap();
-                        wd.decompress_block_into(&a, &mut o2).unwrap();
-                        assert!(o1 == src && o2 == src);
+                        // Exact and decompressed_buffer_len capacities: the same bytes.
+                        for cap in [n, simdlz::decompressed_buffer_len(n)] {
+                            let mut o1 = vec![0u8; cap];
+                            let mut o2 = vec![0u8; cap];
+                            assert_eq!(sd.decompress_block_into(&a, n, &mut o1), Ok(n));
+                            assert_eq!(wd.decompress_block_into(&a, n, &mut o2), Ok(n));
+                            assert!(
+                                o1[..n] == src[..] && o2[..n] == src[..],
+                                "{kind}-{n} {name}: dst of {cap} bytes"
+                            );
+                        }
                     }
                 }
             }
@@ -273,11 +279,17 @@ mod internal {
         for seed in seeds(400) {
             let mut r = Rng::new(seed ^ 0x3232);
             let m = mutate(&mut r, &base);
-            let mut o1 = vec![0u8; 4096];
-            let mut o2 = vec![0u8; 4096];
-            let a = sd.decompress_block_into(&m, &mut o1).map(|_| o1);
-            let b = wd.decompress_block_into(&m, &mut o2).map(|_| o2);
-            assert!(a == b, "seed {seed}: scalar_w32 decode differs from scalar; replay with SIMDLZ_SEED={seed}");
+            for cap in [4096, simdlz::decompressed_buffer_len(4096)] {
+                let mut o1 = vec![0u8; cap];
+                let mut o2 = vec![0u8; cap];
+                let a = sd
+                    .decompress_block_into(&m, 4096, &mut o1)
+                    .map(|k| o1[..k].to_vec());
+                let b = wd
+                    .decompress_block_into(&m, 4096, &mut o2)
+                    .map(|k| o2[..k].to_vec());
+                assert!(a == b, "seed {seed}, dst {cap} B: scalar_w32 decode differs from scalar; replay with SIMDLZ_SEED={seed}");
+            }
         }
     }
 

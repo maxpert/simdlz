@@ -278,7 +278,10 @@ fn rebind_switches_dictionaries() {
                 "dictionary {i} ({isa:?})"
             );
             let mut out = vec![0u8; src.len()];
-            dd.decompress_block_into(&blocks[i], &mut out).unwrap();
+            assert_eq!(
+                dd.decompress_block_into(&blocks[i], src.len(), &mut out),
+                Ok(src.len())
+            );
             assert!(out == src);
             assert_eq!(dd.isa(), isa, "rebind changed the ISA");
         }

@@ -136,6 +136,7 @@ fn compressor_after_reserve_does_not_allocate() {
             c.reserve(n).unwrap();
             let mem = c.memory_bytes();
             let mut dst = vec![0u8; simdlz::max_compressed_len(n)];
+            let mut direct = vec![0u8; simdlz::compressed_buffer_len(n)];
             let mut small = vec![0u8; n + 8];
             for kind in KINDS {
                 for m in [1usize, 33, n / 2, n] {
@@ -144,6 +145,10 @@ fn compressor_after_reserve_does_not_allocate() {
                         let (r, k) = count(|| c.compress_block_into(&src, dict, &mut dst));
                         let len = r.unwrap();
                         assert_eq!(k, 0, "{kind}-{m} ({isa:?}, reserve {n}): compress_block_into allocated {k} times (G6)");
+                        // The direct path (a dst of compressed_buffer_len) does not allocate.
+                        let (r, k) = count(|| c.compress_block_into(&src, dict, &mut direct));
+                        assert_eq!(r, Ok(len));
+                        assert_eq!(k, 0, "{kind}-{m} ({isa:?}, reserve {n}): compress_block_into into compressed_buffer_len allocated {k} times (G6)");
                         // The small-dst path (encode into scratch, copy) does not allocate either.
                         let (r, k) = count(|| c.compress_block_into(&src, dict, &mut small[..len]));
                         assert_eq!(r, Ok(len));
@@ -169,11 +174,18 @@ fn decompressor_after_reserve_does_not_allocate() {
             d.reserve(n).unwrap();
             let mem = d.memory_bytes();
             let mut dst = vec![0u8; n];
+            let mut padded = vec![0u8; simdlz::decompressed_buffer_len(n)];
             for (i, (b, e)) in bs.iter().enumerate() {
-                let (r, k) = count(|| d.decompress_block_into(b, &mut dst[..e.len()]));
+                let (r, k) = count(|| d.decompress_block_into(b, e.len(), &mut dst[..e.len()]));
                 r.unwrap_or_else(|err| panic!("block {i}: {err:?}"));
                 assert!(dst[..e.len()] == e[..]);
                 assert_eq!(k, 0, "block {i} ({} B, {isa:?}, reserve {n}): decompress_block_into allocated {k} times (G6)", e.len());
+                // The fast path (a dst of decompressed_buffer_len) does not allocate either.
+                let cap = simdlz::decompressed_buffer_len(e.len());
+                let (r, k) = count(|| d.decompress_block_into(b, e.len(), &mut padded[..cap]));
+                assert_eq!(r, Ok(e.len()), "block {i}: padded dst");
+                assert!(padded[..e.len()] == e[..]);
+                assert_eq!(k, 0, "block {i} ({} B, {isa:?}, reserve {n}): decompress_block_into into decompressed_buffer_len allocated {k} times (G6)", e.len());
                 // append into a Vec with room for raw_len and the crate's own working room is
                 // allowed to grow it: only correctness here.
                 let mut out = Vec::new();
@@ -202,10 +214,19 @@ fn dict_decompressor_after_reserve_does_not_allocate() {
             dd.reserve(n).unwrap();
             let mem = dd.memory_bytes();
             let mut dst = vec![0u8; n];
+            let mut padded = vec![0u8; simdlz::decompressed_buffer_len(n)];
             for (i, (b, e)) in bs.iter().enumerate() {
-                let (r, k) = count(|| dd.decompress_block_into(b, &mut dst[..e.len()]).map(|_| ()));
+                let (r, k) = count(|| {
+                    dd.decompress_block_into(b, e.len(), &mut dst[..e.len()])
+                        .map(|_| ())
+                });
                 r.unwrap_or_else(|err| panic!("block {i}: {err:?}"));
                 assert_eq!(k, 0, "block {i} ({} B, {isa:?}, reserve {n}): decompress_block_into allocated {k} times (G6)", e.len());
+                let cap = simdlz::decompressed_buffer_len(e.len());
+                let (r, k) = count(|| dd.decompress_block_into(b, e.len(), &mut padded[..cap]));
+                assert_eq!(r, Ok(e.len()), "block {i}: padded dst");
+                assert!(padded[..e.len()] == e[..]);
+                assert_eq!(k, 0, "block {i} ({} B, {isa:?}, reserve {n}): decompress_block_into into decompressed_buffer_len allocated {k} times (G6)", e.len());
                 let (r, k) = count(|| dd.decompress_block_ref(b, e.len()).map(|s| s == &e[..]));
                 assert_eq!(r, Ok(true));
                 assert_eq!(
@@ -233,10 +254,11 @@ fn grow_only_after_the_largest_block_seen() {
     let mut d = Decompressor::new();
     let mut dst = vec![0u8; MAX_BLOCK_SIZE];
     for (b, e) in &bs {
-        d.decompress_block_into(b, &mut dst[..e.len()]).unwrap();
+        d.decompress_block_into(b, e.len(), &mut dst[..e.len()])
+            .unwrap();
     }
     for (i, (b, e)) in bs.iter().enumerate() {
-        let (_, k) = count(|| d.decompress_block_into(b, &mut dst[..e.len()]));
+        let (_, k) = count(|| d.decompress_block_into(b, e.len(), &mut dst[..e.len()]));
         assert_eq!(
             k, 0,
             "block {i}: allocated {k} times after a larger block of the same kind was seen"

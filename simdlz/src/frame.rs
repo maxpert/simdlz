@@ -150,7 +150,7 @@ pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Ve
             Dec::Dict(d) => {
                 let at = out.len();
                 out.resize(at + n, 0);
-                d.decompress_block_into(b, &mut out[at..])?;
+                d.decompress_block_into(b, n, &mut out[at..])?;
             }
         }
         p += blen;
