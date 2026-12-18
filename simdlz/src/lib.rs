@@ -1,15 +1,20 @@
-//! simdlz: an LZ77-family block compressor for blocks of 1 to 65,536 bytes, with an optional
-//! shared dictionary of up to 65,535 bytes, SIMD kernels chosen at run time (scalar, NEON,
-//! SSE4.2, AVX2) and identical bytes on every level.
+//! An LZ77-family block compressor for blocks of 1 to 65,536 bytes, with an optional shared
+//! dictionary of up to 65,535 bytes, SIMD kernels chosen at run time (scalar, NEON, SSE4.2,
+//! AVX2) and identical bytes on every level.
 //!
-//! - [`Compressor`] writes one block (format: `FORMAT.md` §1); [`Decompressor`] and
-//!   [`DictDecompressor`] read one. Contexts are reusable and `Send`; use one per thread.
+//! - [`Compressor`] writes one block; [`Decompressor`] and [`DictDecompressor`] read one.
+//!   Contexts are reusable and `Send`; use one per thread.
 //! - [`EncoderDict`] (encode side) and [`Dict`] (decode side) are immutable and `Send + Sync`.
 //! - [`block`] has one-call helpers; `frame` (feature `frame`) a self-describing container.
 //!
-//! No call panics on any input: corrupt blocks are an [`Error`].
+//! A block stores neither its decoded length nor a checksum: the caller keeps the length (or
+//! uses the frame). No call panics on any input: corrupt blocks are an [`Error`]. The block
+//! format is specified in `FORMAT.md`.
 #![deny(missing_docs)]
 #![deny(unreachable_pub)]
+
+#[cfg(not(feature = "std"))]
+compile_error!("simdlz 0.1 requires the `std` feature (CPU feature detection and std::error::Error); a no_std build is not supported yet");
 
 use core::fmt;
 
@@ -27,8 +32,12 @@ pub use dict::{Dict, EncoderDict};
 pub use train::TrainParams;
 
 use dec::{BTAIL, ZPAD};
-use enc::{EncScratch, IndexRef, ENC_ROOM};
+use enc::{EncScratch, IndexRef, DIRECT_ROOM};
 use format::{check_raw_len, RLE_ROOM};
+
+/// Spare capacity [`Decompressor::decompress_block_append`] reserves past `raw_len`.
+#[cfg(feature = "frame")]
+pub(crate) const APPEND_ROOM: usize = ZPAD;
 use simd::Kernels;
 
 // ------------------------------------------------------------------ limits
@@ -39,11 +48,12 @@ pub const MAX_BLOCK_SIZE: usize = 65_536;
 /// Largest dictionary, in bytes.
 pub const MAX_DICT_SIZE: usize = 65_535;
 
-/// Size of a destination that [`Compressor::compress_block_into`] can always fill directly
-/// (stored bytes are at most `raw_len + 8`; the rest is encoder working room). Monotonic;
-/// saturates at `usize::MAX`.
+/// The longest block the encoder writes for `raw_len` input bytes: `raw_len + 8` (a block that
+/// would not be shorter is stored raw behind its 8-byte header). A destination of this size
+/// always suffices for [`Compressor::compress_block_into`]. Monotonic; saturates at
+/// `usize::MAX`.
 pub const fn max_compressed_len(raw_len: usize) -> usize {
-    raw_len.saturating_add(ENC_ROOM + 8)
+    raw_len.saturating_add(8)
 }
 
 // ------------------------------------------------------------------ errors
@@ -64,13 +74,12 @@ pub enum Error {
     InvalidParams,
     /// The instruction set is not available on this CPU.
     IsaUnavailable(Isa),
-    /// Header check, reserved bytes, or lengths that do not add up.
+    /// A header that fails its check, has non-zero reserved bytes, or lengths that do not add
+    /// up.
     BadHeader,
-    /// A reserved block type or encoding.
-    UnsupportedBlockType(u8),
-    /// A reserved block type or encoding (replaces `UnsupportedBlockType`; skeleton).
+    /// A block type, literal encoding or offset width this version does not implement.
     Unsupported,
-    /// Any other malformed section.
+    /// Malformed input not covered by a more specific error.
     Corrupt,
     /// A match before the start of the dictionary.
     BadOffset,
@@ -79,7 +88,8 @@ pub enum Error {
     /// Frame: the magic bytes are wrong.
     #[cfg(feature = "frame")]
     BadMagic,
-    /// Frame: an unknown frame version.
+    /// A format version (of a frame or an encoder-dictionary blob), or a configuration inside
+    /// one, that this release does not read. Carries the version byte.
     UnsupportedVersion(u8),
     /// Frame: the frame names a dictionary and none was given.
     #[cfg(feature = "frame")]
@@ -106,15 +116,14 @@ impl fmt::Display for Error {
             Error::IsaUnavailable(i) => {
                 write!(f, "instruction set {} not available on this CPU", i.name())
             }
-            Error::BadHeader => f.write_str("bad block header"),
-            Error::UnsupportedBlockType(t) => write!(f, "unsupported block type or encoding {t}"),
-            Error::Unsupported => unimplemented!("R2 skeleton"),
-            Error::Corrupt => f.write_str("corrupt block"),
+            Error::BadHeader => f.write_str("bad header"),
+            Error::Unsupported => f.write_str("unsupported block type or encoding"),
+            Error::Corrupt => f.write_str("corrupt input"),
             Error::BadOffset => f.write_str("match offset before the start of the dictionary"),
             Error::LengthMismatch => f.write_str("block does not decode to raw_len bytes"),
             #[cfg(feature = "frame")]
             Error::BadMagic => f.write_str("not a simdlz frame (bad magic)"),
-            Error::UnsupportedVersion(v) => write!(f, "unsupported frame version {v}"),
+            Error::UnsupportedVersion(v) => write!(f, "unsupported format version {v}"),
             #[cfg(feature = "frame")]
             Error::DictRequired => f.write_str("frame needs a dictionary"),
             #[cfg(feature = "frame")]
@@ -168,11 +177,11 @@ impl Isa {
     }
 }
 
-/// Encoder configuration. One measured configuration in 0.1.
+/// Encoder configuration, set with [`Compressor::with_level`]. One configuration in 0.1.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Level {
-    /// The measured default configuration.
+    /// The default configuration.
     #[default]
     Default,
 }
@@ -190,32 +199,31 @@ pub fn train_dictionary_with(samples: &[&[u8]], params: &TrainParams) -> Result<
     Ok(train::train(&train::concat(samples), params))
 }
 
-/// Trains a dictionary and builds its encoder index by replaying `samples` over it
-/// (DESIGN.md §7, option A, replay path). Encodes data like the samples better than
-/// [`EncoderDict::new`] of the same bytes.
+/// Trains a dictionary (as [`train_dictionary`]) and builds its encoder index by replaying
+/// `samples` over it. The result encodes data like the samples better than [`EncoderDict::new`]
+/// of the same bytes; its [`EncoderDict::as_bytes`] is the dictionary a decoder needs, and
+/// [`EncoderDict::to_bytes`] saves the index with it.
 pub fn train_encoder_dictionary(samples: &[&[u8]], max_size: usize) -> Result<EncoderDict, Error> {
-    train_encoder_dictionary_on(Kernels::detect(), samples, max_size, Level::Default)
+    train_encoder_dictionary_on(Kernels::detect(), samples, &TrainParams::new(max_size)?)
 }
 
-/// Trains an encoder dictionary with explicit parameters (skeleton).
+/// [`train_encoder_dictionary`] with explicit parameters: the encoder dictionary of
+/// [`train_dictionary_with`]`(samples, params)`.
 pub fn train_encoder_dictionary_with(
     samples: &[&[u8]],
     params: &TrainParams,
 ) -> Result<EncoderDict, Error> {
-    let _ = (samples, params);
-    unimplemented!("R6 skeleton")
+    train_encoder_dictionary_on(Kernels::detect(), samples, params)
 }
 
 fn train_encoder_dictionary_on(
     k: &'static Kernels,
     samples: &[&[u8]],
-    max_size: usize,
-    level: Level,
+    params: &TrainParams,
 ) -> Result<EncoderDict, Error> {
-    let params = TrainParams::new(max_size)?;
     let prefix = train::concat(samples);
-    let bytes = train::train(&prefix, &params);
-    EncoderDict::with_replay(&bytes, &prefix, level, k.build_replay)
+    let bytes = train::train(&prefix, params);
+    EncoderDict::with_replay(&bytes, &prefix, k.build_replay)
 }
 
 // ------------------------------------------------------------------ contexts
@@ -225,6 +233,7 @@ fn train_encoder_dictionary_on(
 pub struct Compressor {
     k: &'static Kernels,
     s: EncScratch,
+    level: Level,
 }
 
 impl Compressor {
@@ -237,15 +246,16 @@ impl Compressor {
     pub fn with_isa(isa: Isa) -> Result<Compressor, Error> {
         Ok(Compressor::on(Kernels::for_isa(isa)?))
     }
-    /// The context with the encoder configuration `level` (skeleton).
-    pub fn with_level(self, level: Level) -> Compressor {
-        let _ = level;
-        unimplemented!("R6 skeleton")
+    /// The context with the encoder configuration `level` (builder; the ISA is kept).
+    pub fn with_level(mut self, level: Level) -> Compressor {
+        self.level = level;
+        self
     }
     fn on(k: &'static Kernels) -> Compressor {
         Compressor {
             k,
             s: EncScratch::new(),
+            level: Level::Default,
         }
     }
     /// Preallocates scratch for blocks of up to `max_raw_len` bytes: later calls within it do
@@ -258,8 +268,9 @@ impl Compressor {
         Ok(())
     }
     /// Writes one block to `dst[..n]` and returns `n`. Bytes of `dst` past `n` are unspecified.
-    /// A `dst` of [`max_compressed_len`]`(src.len())` bytes always suffices and is the fast
-    /// path; a smaller one works if the block fits (`Err(OutputTooSmall)` if not).
+    /// A `dst` of [`max_compressed_len`]`(src.len())` bytes always suffices; a smaller one works
+    /// if the block fits (`Err(OutputTooSmall)` if not). With at least 128 bytes more than that,
+    /// the encoder works in `dst` directly and saves one internal copy of the literals.
     pub fn compress_block_into(
         &mut self,
         src: &[u8],
@@ -273,7 +284,7 @@ impl Compressor {
             None => IndexRef::empty(),
         };
         // SAFETY: the table's level is available (Kernels::for_isa); the scratch holds blocks of
-        // src.len(); dst has dst.len() writable bytes.
+        // src.len(); dst has dst.len() writable, initialised bytes.
         unsafe { (self.k.encode)(&mut self.s, src, &ix, dst.as_mut_ptr(), dst.len()) }
     }
     /// Appends one block to `out` (never clears it) and returns its length. On error `out` is
@@ -290,11 +301,11 @@ impl Compressor {
             Some(d) => d.index(),
             None => IndexRef::empty(),
         };
-        out.reserve(max_compressed_len(src.len()));
+        out.reserve(src.len() + DIRECT_ROOM);
         let len = out.len();
         let spare = out.capacity() - len;
-        // SAFETY: as compress_block_into, into the spare capacity (>= max_compressed_len, so
-        // the direct path, which only writes); on Ok the first k bytes are initialised.
+        // SAFETY: as compress_block_into, into the spare capacity (>= src.len() + DIRECT_ROOM,
+        // so the direct path, which only writes); on Ok the first k bytes are initialised.
         let k =
             unsafe { (self.k.encode)(&mut self.s, src, &ix, out.as_mut_ptr().add(len), spare) }?;
         // SAFETY: the encoder wrote k <= spare bytes at len.
@@ -391,10 +402,11 @@ impl Decompressor {
 
 /// Cache line of the buffer placement rule.
 const LINE: usize = 64;
-/// The block start in a [`DictDecompressor`] buffer sits at `PAGE_PHASE` modulo `LINE`
-/// (DESIGN.md §6): a 32-byte match read that starts in the last 32 bytes of the dictionary then
-/// never straddles a cache line between dictionary and block.
-const PAGE_PHASE: usize = 32;
+/// The block start in a [`DictDecompressor`] buffer sits at `BLOCK_LINE_OFFSET` modulo `LINE`:
+/// a 32-byte match read that starts in the last 32 bytes of the dictionary then never straddles
+/// a cache line between dictionary and block (such straddles were measured about ten times
+/// slower on Apple M-series cores).
+const BLOCK_LINE_OFFSET: usize = 32;
 
 /// Decompression context bound to one dictionary; owns `[dictionary | block | working room]`.
 pub struct DictDecompressor {
@@ -433,7 +445,7 @@ impl DictDecompressor {
         d.place(dict);
         d
     }
-    /// Copies `dict` into the buffer so the block starts at `PAGE_PHASE` mod `LINE`, first
+    /// Copies `dict` into the buffer so the block starts at `BLOCK_LINE_OFFSET` mod `LINE`, first
     /// replacing the buffer (zeroed) if it cannot hold `dict` and `n_max` bytes.
     fn place(&mut self, dict: &[u8]) {
         let dn = dict.len();
@@ -443,7 +455,7 @@ impl DictDecompressor {
             self.buf = vec![0; need];
         }
         let at = (self.buf.as_ptr() as usize).wrapping_add(dn) % LINE;
-        let lead = (PAGE_PHASE + LINE - at) % LINE;
+        let lead = (BLOCK_LINE_OFFSET + LINE - at) % LINE;
         self.buf[lead..lead + dn].copy_from_slice(dict);
         self.lead = lead;
         self.dn = dn;
@@ -464,8 +476,8 @@ impl DictDecompressor {
             self.place(&dict);
         }
     }
-    /// Preallocates the buffer for blocks of up to `max_raw_len` bytes (DESIGN.md §6, "seen or
-    /// reserved"): later calls within it do not allocate.
+    /// Preallocates the buffer for blocks of up to `max_raw_len` bytes: later calls within it
+    /// do not allocate.
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
         if max_raw_len > MAX_BLOCK_SIZE {
             return Err(Error::InputTooLarge);
@@ -513,49 +525,34 @@ impl DictDecompressor {
     }
 }
 
-// ------------------------------------------------------------------ skeletons (R3, R7)
-
-impl Dict {
-    /// The dictionary bytes of an encoder-dictionary blob of any version (skeleton).
-    pub fn from_encoder_blob(blob: &[u8]) -> Result<Dict, Error> {
-        let _ = blob;
-        unimplemented!("R3 skeleton")
-    }
-}
-
-impl Clone for Dict {
-    fn clone(&self) -> Dict {
-        unimplemented!("R7 skeleton")
-    }
-}
-
-impl fmt::Debug for Dict {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("R7 skeleton")
-    }
-}
-
-impl fmt::Debug for EncoderDict {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("R7 skeleton")
-    }
-}
+// ------------------------------------------------------------------ Debug (opaque)
 
 impl fmt::Debug for Compressor {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("R7 skeleton")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Compressor")
+            .field("isa", &self.k.isa)
+            .field("level", &self.level)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
     }
 }
 
 impl fmt::Debug for Decompressor {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("R7 skeleton")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decompressor")
+            .field("isa", &self.k.isa)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
     }
 }
 
 impl fmt::Debug for DictDecompressor {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("R7 skeleton")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DictDecompressor")
+            .field("isa", &self.k.isa)
+            .field("dict_len", &self.dn)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
     }
 }
 
@@ -588,11 +585,11 @@ pub mod block {
     }
 }
 
-// ------------------------------------------------------------------ internal-test
+// ------------------------------------------------------------------ hidden test API
 
-/// Per-kernel-set entry points for `simdlz-bench` and the differential tests. No semver
-/// promise; not for users.
-#[cfg(feature = "internal-test")]
+/// Per-kernel-set entry points for `simdlz-bench` and the differential tests
+/// (`--cfg simdlz_internal`). No semver promise; not for users.
+#[cfg(simdlz_internal)]
 #[doc(hidden)]
 pub mod __internal {
     use crate::simd::Kernels;
@@ -640,7 +637,8 @@ pub mod __internal {
     pub fn dict_decompressor(dict: &Dict, k: KernelSet) -> Result<DictDecompressor, Error> {
         Ok(DictDecompressor::on(table(k)?, Vec::new(), dict.as_bytes()))
     }
-    /// [`EncoderDict::new`] with the index built on `k` (freq3 is plain Rust on every set).
+    /// [`EncoderDict::new`] with the index built on `k` (that build is plain Rust on every
+    /// set).
     pub fn encoder_dict(bytes: &[u8], level: Level, k: KernelSet) -> Result<EncoderDict, Error> {
         table(k)?;
         let _ = level;
@@ -653,7 +651,8 @@ pub mod __internal {
         level: Level,
         k: KernelSet,
     ) -> Result<EncoderDict, Error> {
-        crate::train_encoder_dictionary_on(table(k)?, samples, max_size, level)
+        let _ = level;
+        crate::train_encoder_dictionary_on(table(k)?, samples, &crate::TrainParams::new(max_size)?)
     }
     /// Primitive self-test of `k` against scalar; the number of cases checked.
     pub fn selftest(k: KernelSet) -> Result<u64, String> {

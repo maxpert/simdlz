@@ -119,20 +119,20 @@ impl Simd for Scalar {
 /// Test-only: the AVX2 level's control flow in scalar code (32-byte match compares, a 32-wide
 /// RLE prefilter chunk handed on to a 16-wide one), so the generic code paths AVX2 selects are
 /// differential-tested on machines without AVX2. Same semantics as [`Scalar`].
-#[cfg(feature = "internal-test")]
+#[cfg(simdlz_internal)]
 #[derive(Clone, Copy)]
 pub(crate) struct ScalarW32;
 
-#[cfg(feature = "internal-test")]
+#[cfg(simdlz_internal)]
 mod w32 {
     use super::ScalarW32;
     crate::simd::level_entries!(ScalarW32);
 }
 
-#[cfg(feature = "internal-test")]
+#[cfg(simdlz_internal)]
 pub(crate) static KERNELS_W32: Kernels = kernels_of!(Isa::Scalar, w32);
 
-#[cfg(feature = "internal-test")]
+#[cfg(simdlz_internal)]
 impl Simd for ScalarW32 {
     const CMP_W: usize = 32;
     #[inline(always)]

@@ -1,11 +1,11 @@
-//! Block v1 (FORMAT.md §1): header, limits and section parsing. Plain Rust.
+//! Block v1: header, limits and section parsing. Plain Rust.
 
 use crate::simd::Simd;
 use crate::{Error, MAX_BLOCK_SIZE};
 
-/// The longest block a conforming encoder writes (`raw_len + 8`, FORMAT §1.1).
+/// The longest block a conforming encoder writes (`raw_len + 8`).
 pub(crate) const MAX_BLOCK_BYTES: usize = MAX_BLOCK_SIZE + 8;
-/// Bytes that follow the literal section in every sequence block (FORMAT §1.7); the decoder
+/// Bytes that follow the literal section in every sequence block (the tail pad); the decoder
 /// over-reads literals into them.
 pub(crate) const SLACK: usize = 32;
 /// RLE literal scratch past `n_lit`: 16-byte run copies over-write up to 15 bytes, and the
@@ -14,7 +14,7 @@ pub(crate) const RLE_ROOM: usize = 160;
 
 const G: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// FORMAT §1.2: `((x ^ G) * G) >> 56`, `x` = the header as LE u64 with byte 7 taken as 0.
+/// The header check: `((x ^ G) * G) >> 56`, `x` = the header as LE u64 with byte 7 taken as 0.
 #[inline]
 pub(crate) fn hdr_check(h: &[u8; 8]) -> u8 {
     let mut b = *h;
@@ -31,7 +31,7 @@ pub(crate) fn header(typ: u8, comp_len: u32) -> [u8; 8] {
     h
 }
 
-/// `raw_len` limits (FORMAT §1.1).
+/// `raw_len` limits: 1..=MAX_BLOCK_SIZE.
 #[inline]
 pub(crate) fn check_raw_len(n: usize) -> Result<(), Error> {
     if n == 0 {
@@ -49,7 +49,7 @@ pub(crate) enum Block<'a> {
     Seq(&'a [u8]),
 }
 
-/// Header checks (FORMAT §1.2), the block length limit (§1.1) and the type.
+/// Header checks, the block length limit and the type.
 #[inline]
 pub(crate) fn block(src: &[u8]) -> Result<Block<'_>, Error> {
     let Some(h) = src.first_chunk::<8>() else {
@@ -69,7 +69,7 @@ pub(crate) fn block(src: &[u8]) -> Result<Block<'_>, Error> {
     match h[0] {
         0 => Ok(Block::Raw(p)),
         1 => Ok(Block::Seq(p)),
-        t => Err(Error::UnsupportedBlockType(t)),
+        _ => Err(Error::Unsupported),
     }
 }
 
@@ -91,15 +91,26 @@ fn rd32(p: &[u8], i: usize) -> usize {
     u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]) as usize
 }
 
-/// RLE literal decode (FORMAT §1.5) into `rle` (n bytes + `RLE_ROOM` of scratch, grow-only).
+/// RLE literal decode of the section `p[q..q + sl]` into `rle` (n bytes +
+/// `RLE_ROOM` of scratch, grow-only). `p` has at least `SLACK` bytes after the section.
 #[inline(always)]
-fn rle_decode<S: Simd>(sec: &[u8], n: usize, rle: &mut Vec<u8>) -> Result<(), Error> {
+fn rle_decode<S: Simd>(
+    p: &[u8],
+    q: usize,
+    sl: usize,
+    n: usize,
+    rle: &mut Vec<u8>,
+) -> Result<(), Error> {
+    debug_assert!(q + sl + SLACK <= p.len());
+    let sec = &p[q..q + sl];
     rle.clear();
-    rle.reserve_exact(n + RLE_ROOM);
+    rle.reserve(n + RLE_ROOM);
     let dst = rle.as_mut_ptr();
-    let sp = sec.as_ptr();
+    // The 16-byte literal copies read up to 15 bytes past the section: the source pointer is
+    // derived from the whole payload, which holds them.
+    // SAFETY: q + sl <= p.len().
+    let sp = unsafe { p.as_ptr().add(q) };
     let (mut r, mut w) = (0usize, 0usize);
-    let sl = sec.len();
     while r < sl && w < n {
         let t = sec[r];
         r += 1;
@@ -108,8 +119,8 @@ fn rle_decode<S: Simd>(sec: &[u8], n: usize, rle: &mut Vec<u8>) -> Result<(), Er
             if w + len > n || r + len > sl {
                 return Err(Error::Corrupt);
             }
-            // SAFETY: reads sp[r .. r + roundup16(len)] <= sl + 15, and the caller guarantees
-            // >= SLACK readable bytes after `sec`; writes dst[w .. w + roundup16(len)] <= n + 15
+            // SAFETY: reads sp[r .. r + roundup16(len)] <= sl + 15 < sl + SLACK, inside p (the
+            // caller guarantees SLACK bytes after the section); writes dst[w .. w + roundup16(len)] <= n + 15
             // < capacity n + RLE_ROOM.
             unsafe {
                 let mut k = 0;
@@ -151,7 +162,7 @@ fn rle_decode<S: Simd>(sec: &[u8], n: usize, rle: &mut Vec<u8>) -> Result<(), Er
 }
 
 /// Parses a sequence block's payload for a block of `n` (1..=MAX_BLOCK_SIZE) bytes: the fixed
-/// part, the limits of FORMAT §1.1 and §1.4, and the section bounds. Decodes RLE literals into
+/// part, the `n_seq` and `n_lit` limits, and the section bounds. Decodes RLE literals into
 /// `rle`.
 #[inline(always)]
 pub(crate) fn parse_spl<'a, S: Simd>(
@@ -165,10 +176,10 @@ pub(crate) fn parse_spl<'a, S: Simd>(
     let n_seq = rd32(p, 0);
     let n_lit = rd32(p, 4);
     let (lit_enc, b9, b10, ow) = (p[8], p[9], p[10], p[11]);
-    if lit_enc > 1 {
-        return Err(Error::UnsupportedBlockType(lit_enc));
+    if lit_enc > 1 || ow > 1 {
+        return Err(Error::Unsupported);
     }
-    if b9 != 0 || b10 != 0 || ow > 1 {
+    if b9 != 0 || b10 != 0 {
         return Err(Error::Corrupt);
     }
     if n_seq > n / 5 || n_lit > n {
@@ -195,7 +206,7 @@ pub(crate) fn parse_spl<'a, S: Simd>(
     let lits: &'a [u8] = if lit_enc == 0 {
         &p[q..]
     } else {
-        rle_decode::<S>(&p[q..q + lit_sec], n_lit, rle)?;
+        rle_decode::<S>(p, q, lit_sec, n_lit, rle)?;
         &rle[..]
     };
     Ok(Spl {
@@ -209,7 +220,7 @@ pub(crate) fn parse_spl<'a, S: Simd>(
     })
 }
 
-/// FORMAT §1.6 and §1.7 (new in v1): the extras are fully consumed (`used` bytes) and followed
+/// The end-of-block rules new in block v1: the extras are fully consumed (`used` bytes) and followed
 /// by exactly `pad_len` zero bytes.
 #[inline(always)]
 pub(crate) fn check_tail(s: &Spl<'_>, used: usize) -> Result<(), Error> {

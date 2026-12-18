@@ -1,14 +1,17 @@
 //! Dictionaries: [`Dict`] (decode side), [`EncoderDict`] (encode side: bytes and match index),
-//! the two index builds of DESIGN.md §7 (replay of the training data; `freq3` from the bytes
-//! alone) and the encoder-dictionary blob (FORMAT.md §4).
+//! the two index builds (replay of the training data; most-frequent-content from the bytes
+//! alone) and the encoder-dictionary blob.
+
+use core::fmt;
 
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::enc::{common, hmul, IndexRef, DPAD, IX_BITS, IX_HSH, IX_SLOTS};
 use crate::simd::Simd;
-use crate::{Error, Level, MAX_DICT_SIZE};
+use crate::{Error, MAX_DICT_SIZE};
 
 /// Decode-side dictionary: validated dictionary bytes. Immutable; `Send + Sync`.
+#[derive(Clone)]
 pub struct Dict {
     bytes: Vec<u8>,
 }
@@ -32,6 +35,46 @@ impl Dict {
     pub fn memory_bytes(&self) -> usize {
         self.bytes.capacity()
     }
+
+    /// The dictionary bytes stored in an encoder-dictionary blob ([`EncoderDict::to_bytes`]),
+    /// of this or of any later blob version: the blob's prefix (magic, version, dictionary
+    /// length, dictionary) never changes, so a decoder can always be built from a saved blob.
+    /// A blob of a version this release writes is also checksum-verified.
+    pub fn from_encoder_blob(blob: &[u8]) -> Result<Dict, Error> {
+        if blob.len() < BLOB_FIXED || blob[..4] != BLOB_MAGIC {
+            return Err(Error::BadHeader);
+        }
+        let n = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
+        if n > MAX_DICT_SIZE {
+            return Err(Error::DictTooLarge);
+        }
+        let Some(bytes) = blob.get(BLOB_FIXED..BLOB_FIXED + n) else {
+            return Err(Error::Corrupt);
+        };
+        if blob[4] == BLOB_VERSION && !checksum_ok(blob) {
+            return Err(Error::Corrupt);
+        }
+        Dict::new(bytes)
+    }
+}
+
+impl fmt::Debug for Dict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dict")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether the blob ends with the XXH3-64 of everything before it.
+fn checksum_ok(blob: &[u8]) -> bool {
+    let Some(k) = blob.len().checked_sub(8) else {
+        return false;
+    };
+    let (body, sum) = blob.split_at(k);
+    let mut s8 = [0u8; 8];
+    s8.copy_from_slice(sum);
+    xxh3_64(body) == u64::from_le_bytes(s8)
 }
 
 /// Encode-side dictionary: the dictionary bytes (with zero padding for the match extension)
@@ -42,14 +85,13 @@ pub struct EncoderDict {
     d: Vec<u8>,
     n: usize,
     tab: Box<[u32; IX_SLOTS]>,
-    level: Level,
 }
 
 impl EncoderDict {
-    /// Builds the index from the dictionary bytes alone (`freq3`, DESIGN.md §7). Any bytes
-    /// are a valid dictionary; `Err(DictTooLarge)` past [`MAX_DICT_SIZE`].
+    /// Builds the match index from the dictionary bytes alone. Any bytes are a valid
+    /// dictionary; `Err(DictTooLarge)` past [`MAX_DICT_SIZE`]. When the training samples are at
+    /// hand, [`crate::train_encoder_dictionary`] builds a better index for data like them.
     pub fn new(bytes: &[u8]) -> Result<EncoderDict, Error> {
-        let level = Level::Default;
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }
@@ -59,7 +101,6 @@ impl EncoderDict {
             d,
             n: bytes.len(),
             tab,
-            level,
         })
     }
 
@@ -68,22 +109,22 @@ impl EncoderDict {
         &self.d[..self.n]
     }
 
-    /// The level the index was built for.
-    pub fn level(&self) -> Level {
-        self.level
-    }
-
     /// Heap bytes held (dictionary copy and index).
     pub fn memory_bytes(&self) -> usize {
         self.d.capacity() + IX_SLOTS * 4
     }
 
     /// The versioned, checksummed encoder-dictionary blob: the dictionary bytes and the index
-    /// as built (FORMAT.md §4). [`EncoderDict::from_bytes`] of it encodes exactly like `self`.
+    /// as built. [`EncoderDict::from_bytes`] of it encodes exactly like `self`.
+    ///
+    /// The blob is an encoder cache, not the dictionary of record: a later release may not
+    /// load it ([`Error::UnsupportedVersion`]). Keep [`EncoderDict::as_bytes`] as well (or
+    /// recover them with [`Dict::from_encoder_blob`], which reads every blob version), and when
+    /// `from_bytes` fails rebuild with [`EncoderDict::new`] of those bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(BLOB_FIXED + self.n + IX_SLOTS * 4 + 8);
         b.extend_from_slice(&BLOB_MAGIC);
-        b.extend_from_slice(&[BLOB_VERSION, level_byte(self.level), IX_BITS as u8, 0]);
+        b.extend_from_slice(&[BLOB_VERSION, BLOB_INDEX_CONFIG, IX_BITS as u8, 0]);
         b.extend_from_slice(&(self.n as u32).to_le_bytes());
         b.extend_from_slice(&self.d[..self.n]);
         for &s in self.tab.iter() {
@@ -96,27 +137,29 @@ impl EncoderDict {
 
     /// Loads a blob written by [`EncoderDict::to_bytes`]. A damaged blob is an error; every
     /// index slot is checked against the dictionary bytes, so even a blob with a valid
-    /// checksum cannot make the encoder probe outside its dictionary.
+    /// checksum cannot make the encoder probe outside its dictionary. A blob of another
+    /// version, or of an index configuration this release does not build, is
+    /// `Err(UnsupportedVersion)`.
     pub fn from_bytes(blob: &[u8]) -> Result<EncoderDict, Error> {
-        if blob.len() < BLOB_FIXED + 8 || blob[..4] != BLOB_MAGIC {
+        if blob.len() < 5 || blob[..4] != BLOB_MAGIC {
             return Err(Error::BadHeader);
         }
         if blob[4] != BLOB_VERSION {
+            return Err(Error::UnsupportedVersion(blob[4]));
+        }
+        if blob.len() < BLOB_FIXED + 8 {
             return Err(Error::BadHeader);
         }
-        let (body, sum) = blob.split_at(blob.len() - 8);
-        let mut s8 = [0u8; 8];
-        s8.copy_from_slice(sum);
-        if xxh3_64(body) != u64::from_le_bytes(s8) {
+        if !checksum_ok(blob) {
             return Err(Error::Corrupt);
         }
-        let level = match blob[5] {
-            0 => Level::Default,
-            _ => return Err(Error::Corrupt),
-        };
-        if blob[6] != IX_BITS as u8 || blob[7] != 0 {
+        if blob[5] != BLOB_INDEX_CONFIG || blob[6] != IX_BITS as u8 {
+            return Err(Error::UnsupportedVersion(blob[4]));
+        }
+        if blob[7] != 0 {
             return Err(Error::Corrupt);
         }
+        let body = &blob[..blob.len() - 8];
         let n = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
         if n > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
@@ -134,7 +177,7 @@ impl EncoderDict {
             }
             tab[i] = s;
         }
-        Ok(EncoderDict { d, n, tab, level })
+        Ok(EncoderDict { d, n, tab })
     }
 
     /// The index as the encoder reads it.
@@ -150,7 +193,6 @@ impl EncoderDict {
     pub(crate) fn with_replay(
         bytes: &[u8],
         prefix: &[u8],
-        level: Level,
         build: unsafe fn(&[u8], &[u8]) -> Vec<u32>,
     ) -> Result<EncoderDict, Error> {
         if bytes.len() > MAX_DICT_SIZE {
@@ -167,21 +209,26 @@ impl EncoderDict {
             d: padded(bytes),
             n: bytes.len(),
             tab,
-            level,
         })
     }
 }
 
-/// The blob's fixed part: magic, version, level, index bits, reserved, dictionary length.
+impl fmt::Debug for EncoderDict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncoderDict")
+            .field("len", &self.n)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The blob's fixed part: magic, version, index configuration, index bits, reserved,
+/// dictionary length.
 const BLOB_FIXED: usize = 12;
 const BLOB_MAGIC: [u8; 4] = *b"SDLD";
 const BLOB_VERSION: u8 = 1;
-
-fn level_byte(l: Level) -> u8 {
-    match l {
-        Level::Default => 0,
-    }
-}
+/// The index configuration byte: 0 is the only index this release builds.
+const BLOB_INDEX_CONFIG: u8 = 0;
 
 /// The dictionary bytes followed by `DPAD` zero bytes (8-byte reads at every position).
 fn padded(dict: &[u8]) -> Vec<u8> {
@@ -231,8 +278,8 @@ fn empty_tab() -> Box<[u32; IX_SLOTS]> {
     }
 }
 
-/// `freq3(dict, bits = 14, maxg = 64, cap = 64)` of POC dictidx: per bucket, among the newest
-/// 64 chain entries, the one whose exact 6 bytes recur most among them wins; ties go to the
+/// The index from the dictionary bytes alone (bits 14, group 64, cap 64): per bucket, among the
+/// newest 64 chain entries, the one whose exact 6 bytes recur most among them wins; ties go to the
 /// largest summed common prefix (capped at 64 bytes, clipped at the dictionary end) with those
 /// copies, then to the newest. `d` is the padded copy of an `n`-byte dictionary.
 fn freq3(d: &[u8], n: usize) -> Box<[u32; IX_SLOTS]> {

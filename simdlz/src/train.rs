@@ -1,6 +1,5 @@
-//! Dictionary training (FastCover-like, DESIGN.md §7): the POC's lean trainer with the adopted
-//! configuration (segment 1024, k-mer 7, step 2, 2^16 counters, segments ordered by score).
-//! Plain Rust on every level: training is not a hot loop.
+//! Dictionary training (FastCover-like): segment 1024, k-mer 7, step 2, 2^16 counters, segments
+//! ordered by score. Plain Rust on every level: training is not a hot loop.
 
 use crate::enc::hmul;
 use crate::{Error, MAX_BLOCK_SIZE, MAX_DICT_SIZE};
@@ -34,7 +33,8 @@ impl TrainParams {
             cstep: 2,
         })
     }
-    /// Segment size in bytes (default 1024): at least the k-mer length, at most 65,536.
+    /// Segment size in bytes (default 1024): at least the k-mer length, at most 65,536. A
+    /// segment longer than the dictionary's `max_size` is trained as `max_size` bytes.
     pub fn segment(mut self, bytes: usize) -> Result<TrainParams, Error> {
         if bytes < self.d || bytes > MAX_BLOCK_SIZE {
             return Err(Error::InvalidParams);
@@ -60,7 +60,8 @@ impl TrainParams {
     }
 }
 
-/// The samples concatenated in order: the POC trains (and replays) on one contiguous prefix.
+/// The samples concatenated in order: training (and the index replay) runs over one contiguous
+/// buffer.
 pub(crate) fn concat(samples: &[&[u8]]) -> Vec<u8> {
     let total = samples
         .iter()
@@ -79,11 +80,15 @@ fn rd64(s: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b)
 }
 
-/// POC `train2_lean` (pocmem `dtrain`) with `frac` 1, `passes` 1, no trim, no sample bounds,
-/// `Order::Score`. Changes that cannot alter the result: window counters are `u32` (a `u16`
-/// overflows for a 65,536-byte segment), frequency counters saturate.
+/// The trainer over the concatenated samples `s`: count k-mer frequencies (every `cstep`-th
+/// position), then per epoch pick the segment with the highest score of not-yet-used k-mers,
+/// until `size` bytes are chosen; the segments are emitted in ascending score order. Window
+/// counters are `u32` (a `u16` overflows for a 65,536-byte segment); frequency counters
+/// saturate. The segment is clamped to `size` (with at least one k-mer), so a dictionary smaller
+/// than the segment still trains.
 pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
-    let (size, k, d, cstep) = (c.size, c.k, c.d, c.cstep);
+    let (size, d, cstep) = (c.size, c.d, c.cstep);
+    let k = c.k.min(size.max(d));
     if s.len() < k + 16 || size < k {
         return s[..s.len().min(size)].to_vec();
     }

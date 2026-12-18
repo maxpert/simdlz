@@ -10,7 +10,7 @@
 //! Three output modes, fixed per entry point:
 //! - `MODE_PAD`: the output has `n + ZPAD` writable, initialised bytes (the decoder's own
 //!   `[dictionary | block | tail]` buffer). The 4x and 1x loops may write into the pad; a failed
-//!   batch reserve means the block is corrupt. This is the measured POC loop (`zport+pad`).
+//!   batch reserve means the block is corrupt. This is the fastest loop (zxc-C's own shape).
 //! - `MODE_UNINIT`: the same, in `n + ZPAD` bytes of a `Vec`'s spare capacity. Never reads a
 //!   byte it has not written: in-output offsets below 32 (which the crate's own encoder never
 //!   emits without a dictionary) are copied byte by byte instead of by the 32-byte shuffles,
@@ -254,8 +254,11 @@ unsafe fn seq_exact(
     off: usize,
 ) -> Result<(*mut u8, *const u8), Error> {
     // SAFETY: every copy is checked against d_end and l_end first; the offset against d_floor.
+    // A batch may have moved the literal cursor past l_end (literal lengths are checked against
+    // the literals only at the end of a batch), so l > l_end is rejected before any distance
+    // between the two is taken; d <= d_end holds (batch entry margin).
     unsafe {
-        if ll > l_end.offset_from(l) as usize || ll > d_end.offset_from(d) as usize {
+        if l > l_end || ll > l_end.offset_from(l) as usize || ll > d_end.offset_from(d) as usize {
             return Err(Error::Corrupt);
         }
         ptr::copy_nonoverlapping(l, d, ll);
@@ -629,7 +632,9 @@ pub(crate) unsafe fn own_into_impl<S: Simd>(
         }
         Block::Seq(p) => {
             let s = parse_spl::<S>(p, rle, n)?;
-            let base = buf[dn..].as_mut_ptr();
+            // Derived from the whole buffer: the decode loop reads the dictionary before base.
+            // SAFETY: dn <= buf.len().
+            let base = unsafe { buf.as_mut_ptr().add(dn) };
             // SAFETY: buf holds dn dictionary bytes then >= n + BTAIL initialised bytes.
             unsafe { spl_own::<S>(&s, base, dn, n) }?;
             if SIMD_COPY_OUT {
@@ -664,7 +669,8 @@ pub(crate) unsafe fn own_ref_impl<S: Simd>(
         }
         Block::Seq(p) => {
             let s = parse_spl::<S>(p, rle, n)?;
-            let base = buf[dn..].as_mut_ptr();
+            // SAFETY: dn <= buf.len() (as own_into_impl).
+            let base = unsafe { buf.as_mut_ptr().add(dn) };
             // SAFETY: as own_into_impl.
             unsafe { spl_own::<S>(&s, base, dn, n) }
         }

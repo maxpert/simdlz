@@ -1,5 +1,5 @@
 //! The encoder: greedy LZ77 parse over an in-block hash table and a shared, read-only dictionary
-//! index, emitting block v1 (FORMAT.md §1).
+//! index, emitting block v1.
 //!
 //! Plain Rust, generic over the level's [`Simd`] primitives, which are used in exactly four
 //! places: `common` (match length: `mismatch_w`), `copy_lits` (`copy16`), the u8-offset
@@ -7,7 +7,7 @@
 //! probing, parsing, varints, the block assembly, RLE encoding) is shared scalar code, so every
 //! level writes the same bytes.
 //!
-//! Configuration (the measured POC one): minimum match 5; in-block candidates at distance >= 32
+//! Configuration: minimum match 5; in-block candidates at distance >= 32
 //! from a 2^12-entry table of the last position per 8-byte hash; dictionary candidates from a
 //! 2^14-slot index (u16 tag + u16 position per slot, 6-byte hash); after four misses in a row
 //! the step grows by `(ip - anchor) >> 4`. The table and index hashes share one multiply.
@@ -35,8 +35,11 @@ const SKIP_SH: u32 = 4;
 pub(crate) const IX_HSH: u32 = 64 - 8 * 6;
 pub(crate) const IX_BITS: u32 = 14;
 pub(crate) const IX_SLOTS: usize = 1 << IX_BITS;
-/// Encoder working room past `raw_len` in the destination (literal over-copies and the header).
+/// Encoder working room past `raw_len` in the parse buffer (literal over-copies and the header).
 pub(crate) const ENC_ROOM: usize = 128;
+/// A destination of at least `raw_len + DIRECT_ROOM` bytes is the parse buffer itself (the
+/// direct path); a smaller one gets the block assembled from the scratch.
+pub(crate) const DIRECT_ROOM: usize = ENC_ROOM + 8;
 
 #[inline(always)]
 pub(crate) fn hmul(x: u64, sh: u32) -> u64 {
@@ -543,7 +546,7 @@ fn rle_may_win<S: Simd>(l: &[u8]) -> bool {
     2 * q > bar
 }
 
-/// RLE literal section (FORMAT §1.5): writes the encoding into `out` while it fits and returns
+/// RLE literal section: writes the encoding into `out` while it fits and returns
 /// its exact length (bytes past `out.len()` are counted, not written).
 fn rle_encode(lits: &[u8], out: &mut [u8]) -> usize {
     let cap = out.len();
@@ -599,11 +602,12 @@ fn rle_encode(lits: &[u8], out: &mut [u8]) -> usize {
 }
 
 /// Encodes one block (1..=MAX_BLOCK_SIZE bytes, scratch reserved for it) into `dst` (`cap`
-/// writable, possibly uninitialised bytes) and returns its length.
+/// writable bytes) and returns its length.
 ///
-/// With `cap >= len + ENC_ROOM` + 8 the parse writes literals straight into `dst`, as the POC
-/// encoder into its output buffer; otherwise into the scratch, and the block is assembled into
-/// `dst` if it fits (`OutputTooSmall` if not). Called only through a level's entry point.
+/// With `cap >= len + DIRECT_ROOM` the parse writes literals straight into `dst` (which may
+/// then be uninitialised); otherwise into the scratch, and the block is assembled into `dst`
+/// (whose `cap` bytes must then be initialised) if it fits (`OutputTooSmall` if not). Called
+/// only through a level's entry point.
 #[inline(always)]
 pub(crate) unsafe fn encode_impl<S: Simd>(
     sc: &mut EncScratch,
@@ -614,7 +618,7 @@ pub(crate) unsafe fn encode_impl<S: Simd>(
 ) -> Result<usize, Error> {
     let len = src.len();
     debug_assert!(len > 0 && len <= sc.max);
-    let direct = cap >= crate::max_compressed_len(len);
+    let direct = cap >= len + DIRECT_ROOM;
     // SAFETY: the parse buffer (dst when direct, else the scratch's buf) holds len + ENC_ROOM
     // bytes: literals (<= len, 16 B over-copy) start at 20; the token/offset/extra scratch is
     // sized for any block <= max (EncScratch::reserve); the parse reads src and the padded
@@ -647,8 +651,7 @@ pub(crate) unsafe fn encode_impl<S: Simd>(
             let rle_out: &mut [u8] = if direct {
                 &mut sc.buf[..]
             } else if cap > 24 {
-                // dst may be uninitialised: zero it before taking a slice of it.
-                ptr::write_bytes(dst.add(24), 0, cap - 24);
+                // Not direct: dst's cap bytes are initialised (contract above).
                 core::slice::from_raw_parts_mut(dst.add(24), cap - 24)
             } else {
                 &mut []

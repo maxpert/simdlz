@@ -30,8 +30,7 @@ Everything public is in this section. `#[non_exhaustive]` enums; no public field
 // ---- limits
 pub const MAX_BLOCK_SIZE: usize = 65_536;
 pub const MAX_DICT_SIZE: usize = 65_535;
-/// Size of a destination that `compress_block_into` can always fill directly (stored bytes are at most
-/// raw_len + 8; the rest is encoder working room). Exact formula fixed at S2 (POC: raw_len + 136).
+/// The longest block for raw_len input bytes: raw_len + 8 (R4, S1 round 2). Encoder working room is internal.
 pub const fn max_compressed_len(raw_len: usize) -> usize;
 
 // ---- errors
@@ -45,11 +44,12 @@ pub enum Error {
     InvalidParams,              // TrainParams, frame options
     IsaUnavailable(Isa),        // with_isa on a CPU without it
     BadHeader,                  // header check, reserved bytes, lengths that do not add up
-    UnsupportedBlockType(u8),   // reserved type or encoding
+    Unsupported,                // reserved block type, literal encoding or offset width (R2)
     Corrupt,                    // any other malformed section
     BadOffset,                  // a match before the start of the dictionary
     LengthMismatch,             // the block does not decode to exactly raw_len bytes
-    // feature "frame": BadMagic, UnsupportedVersion(u8), DictRequired, DictMismatch, ChecksumMismatch, LimitExceeded
+    UnsupportedVersion(u8),     // frame or encoder-dictionary blob version, unconditional (R2)
+    // feature "frame": BadMagic, DictRequired, DictMismatch, ChecksumMismatch, LimitExceeded
 }
 impl core::fmt::Display for Error { .. }
 impl std::error::Error for Error {}
@@ -66,7 +66,7 @@ impl Isa {
 
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Level { #[default] Default }      // one measured configuration in 0.1 (§12, D2)
+pub enum Level { #[default] Default }      // one measured configuration in 0.1 (§12, D2); a Compressor setting (R6)
 
 // ---- dictionaries
 pub fn train_dictionary(samples: &[&[u8]], max_size: usize) -> Result<Vec<u8>, Error>;
@@ -79,18 +79,23 @@ impl TrainParams {
     pub fn step(self, c: usize) -> Result<TrainParams, Error>;           // default 2
 }
 
-pub struct Dict { .. }                      // decode side: validated dictionary bytes. Send + Sync
+pub fn train_encoder_dictionary(samples: &[&[u8]], max_size: usize) -> Result<EncoderDict, Error>;   // replay index (§7)
+pub fn train_encoder_dictionary_with(samples: &[&[u8]], params: &TrainParams) -> Result<EncoderDict, Error>;
+
+pub struct Dict { .. }                      // decode side: validated dictionary bytes. Send + Sync + Clone; opaque Debug
 impl Dict {
     pub fn new(bytes: &[u8]) -> Result<Dict, Error>;      // copies; Err(DictTooLarge)
+    pub fn from_encoder_blob(blob: &[u8]) -> Result<Dict, Error>;   // the dictionary of a blob of any version (R3)
     pub fn as_bytes(&self) -> &[u8];
     pub fn memory_bytes(&self) -> usize;
 }
 
 pub struct EncoderDict { .. }               // encode side: dictionary bytes + match index. Send + Sync, read-only
 impl EncoderDict {
-    pub fn new(bytes: &[u8], level: Level) -> Result<EncoderDict, Error>;   // PENDING POC dictidx (§7)
+    pub fn new(bytes: &[u8]) -> Result<EncoderDict, Error>;   // index from the bytes alone (§7)
     pub fn as_bytes(&self) -> &[u8];        // the dictionary a decoder needs
-    pub fn level(&self) -> Level;
+    pub fn to_bytes(&self) -> Vec<u8>;      // encoder-dictionary blob (FORMAT §4): an encoder cache
+    pub fn from_bytes(blob: &[u8]) -> Result<EncoderDict, Error>;
     pub fn memory_bytes(&self) -> usize;
 }
 
@@ -99,6 +104,7 @@ pub struct Compressor { .. }
 impl Compressor {
     pub fn new() -> Compressor;                               // Isa::detect()
     pub fn with_isa(isa: Isa) -> Result<Compressor, Error>;
+    pub fn with_level(self, level: Level) -> Compressor;     // builder (R6)
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error>;   // preallocate scratch
     /// Writes one block to dst[..n] and returns n. Bytes of dst past n are unspecified.
     pub fn compress_block_into(&mut self, src: &[u8], dict: Option<&EncoderDict>, dst: &mut [u8]) -> Result<usize, Error>;
@@ -294,7 +300,7 @@ Features of `simdlz`:
 |---|---|---|
 | `std` | on | Required in 0.1 (ISA detection, `std::error::Error`) |
 | `frame` | off | `simdlz::frame` |
-| `internal-test` | off | `#[doc(hidden)] pub mod __internal`: per-ISA entry points, `scalar_w32`, primitive self-test, for `simdlz-bench` and the differential tests. **No semver promise; not for users** |
+| (`--cfg simdlz_internal`, not a feature) | off | `#[doc(hidden)] pub mod __internal`: per-ISA entry points, `scalar_w32`, primitive self-test, for `simdlz-bench` and the differential tests. A compiler flag, so no dependent crate can enable it (R9). **No semver promise; not for users** |
 
 Tests: differential (each ISA against scalar: same bytes, same error, over valid blocks and mutants), cross-platform
 digests (`pocx86` §3), oracle (zxc-C decodes our blocks; decoded bytes compared), 12,000+ mutants per decode entry with
@@ -361,3 +367,17 @@ and any second codec live in `gluon-storage` (`06-value-compression.md` §6).
 | S1-9 | Encoder-dictionary blob layout and checks: FORMAT §4 | Ruling (blob layout is the implementer's) |
 | S1-10 | Frame header check failures, reserved flags or bytes, and a bad `block_log2` are `BadHeader`; a block that runs past the frame is `BadHeader`; bytes after the last field are `Corrupt` | FORMAT §2 leaves the classes open |
 | S1-11 | `block::compress`/`block::decompress*` build a context per call (scratch allocated per call) | One-call convenience; reuse a context for speed |
+
+### Decisions made in S1 review round 2 (implementation)
+
+| # | Decision | Why |
+|---|---|---|
+| S1-R2-1 | `max_compressed_len(n) = n + 8` (R4; supersedes S1-1 and D4). The direct encode path needs `dst.len() ≥ n + 136` (internal `DIRECT_ROOM`); a smaller `dst` (including exactly `n + 8`) takes the scratch-and-copy path, which writes into `dst` only after the block is assembled. `compress_block_append` reserves `n + 136` itself. The rustdoc of `compress_block_into` says that 128 more bytes save one internal copy | The bound is the format's; the working room is the encoder's |
+| S1-R2-2 | The scratch path no longer zeroes `dst` before encoding RLE literals into it: that path is reached only from `compress_block_into`, whose `dst` is an initialised slice (`append` always has the direct room) | One `memset` of `dst` per RLE-candidate block saved; the contract is written on `encode_impl` |
+| S1-R2-3 | Encoder-dictionary blob byte 5 is the "index configuration" (0); a valid blob with another value, or `index_bits ≠ 14`, is `UnsupportedVersion(1)` (the version byte). `UnsupportedVersion(v)` for any version byte other than 1 is returned before the checksum. `Dict::from_encoder_blob` verifies the checksum of a version-1 blob only | R2, R3; FORMAT §4 |
+| S1-R2-4 | `EncoderDict::level()` is removed; `Level` lives on `Compressor` (`with_level`, shown in its `Debug`) | R6 |
+| S1-R2-5 | `Debug` of contexts and dictionaries: type name, ISA, level, lengths and `memory_bytes`, `finish_non_exhaustive` | R7: opaque |
+| S1-R2-6 | Trainer segment clamped to `max(max_size, k-mer)`; a `max_size` below the k-mer length still returns the samples' first `max_size` bytes | R5; the T1 digests (segment ≤ `max_size`) are unchanged |
+| S1-R2-7 | `simdlz-bench` builds with `RUSTFLAGS="--cfg simdlz_internal"`; without it `simdlz-gate` compiles to a stub that prints the command (so `cargo build/clippy --workspace` works without the flag) | R9; a `.cargo/config.toml` scoped to `simdlz-bench/` would not apply to `cargo build -p simdlz-bench` run from the workspace root |
+| S1-R2-8 | `simdlz/README.md` is a crate-level README (crates.io); the repository `README.md` stays the project write-up. `repository` is a placeholder (`https://github.com/OWNER/simdlz`), `documentation` is `https://docs.rs/simdlz` | R12; no public URL exists yet |
+

@@ -1,9 +1,9 @@
-//! Frame v1 (FORMAT.md §2): magic, version, content size, optional dictionary id and checksum,
-//! then the blocks.
+//! Frame v1: magic, version, content size, optional dictionary id and checksum, then the
+//! blocks.
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error};
+use crate::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, APPEND_ROOM};
 
 const MAGIC: [u8; 4] = *b"SDLZ";
 const VERSION: u8 = 1;
@@ -126,12 +126,13 @@ pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Ve
     };
     let tail = if flags & F_CHECK != 0 { 4 } else { 0 };
     let body = src.len().saturating_sub(hl + 1 + tail);
-    // Checked before allocating from content_size (FORMAT §2 "Limits").
+    // Checked before allocating from content_size (the frame's "Limits" rule).
     if cs > max_size as u64 || cs as u128 > (body / MIN_BLOCK) as u128 * bs as u128 {
         return Err(Error::LimitExceeded);
     }
     let cs = cs as usize;
-    let mut out = Vec::with_capacity(cs);
+    // One allocation: the content plus the working room a block decode reserves past it.
+    let mut out = Vec::with_capacity(cs + APPEND_ROOM);
     let mut p = hl + 1;
     let end = src.len() - tail;
     while out.len() < cs {

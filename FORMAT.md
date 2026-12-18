@@ -45,7 +45,8 @@ or content checksum.** Integrity and dictionary binding belong to the container 
 ### 1.3 Raw block (`type` 0)
 
 Payload = the `raw_len` bytes. MUST reject `comp_len ≠ raw_len`. An encoder emits a raw block whenever the sequence
-block would not be shorter than `raw_len` bytes in total, so `max_compressed_len(raw_len)` stored bytes = `raw_len + 8`.
+block would not be shorter than `raw_len` bytes in total, so a block is at most `raw_len + 8` bytes:
+`max_compressed_len(raw_len) = raw_len + 8` (any working room the encoder needs is internal to it).
 
 ### 1.4 Sequence block (`type` 1)
 
@@ -192,15 +193,19 @@ D1 and D2 are hand-built by a small generator in the test tree (not by the encod
 ## 4. Encoder-dictionary blob v1
 
 `EncoderDict::to_bytes` writes, and `EncoderDict::from_bytes` reads, the encoder side of a dictionary: the dictionary
-bytes and the 2^14-slot match index exactly as built (replay or freq3, `DESIGN.md` §7), so a reloaded `EncoderDict`
-encodes byte for byte like the one that wrote it. The blob is an encoder input only; decoders never see it, and blocks
-written with any index decode the same.
+bytes and the 2^14-slot match index exactly as built (replay or from the bytes alone, `DESIGN.md` §7), so a reloaded
+`EncoderDict` encodes byte for byte like the one that wrote it. The blob is an encoder input only; decoders never see
+it, and blocks written with any index decode the same.
+
+**The blob is an encoder cache, not the dictionary of record.** A later release may write a new blob version and
+stop reading this one (`UnsupportedVersion`); a caller keeps the dictionary bytes (`as_bytes()`) as well, or
+recovers them with `Dict::from_encoder_blob`, and rebuilds with `EncoderDict::new` when `from_bytes` fails.
 
 ```
 0   4   magic           53 44 4C 44 ("SDLD")
-4   1   version         1; MUST reject any other value
-5   1   level           0 = Level::Default; MUST reject others
-6   1   index_bits      14; MUST reject others
+4   1   version         1
+5   1   index config    0 (the index this release builds)
+6   1   index_bits      14
 7   1   reserved        MUST be 0
 8   4   dict_len        u32, 0..=65,535
 12  n   dictionary      dict_len bytes
@@ -208,11 +213,17 @@ written with any index decode the same.
 --  8   checksum        u64, XXH3-64 (seed 0) of every byte before it
 ```
 
+**Frozen prefix.** Bytes 0..12 + `dict_len` (magic, version, three configuration bytes, `dict_len`, the dictionary) have
+this layout in **every** blob version; only what follows the dictionary may change. `Dict::from_encoder_blob` reads
+the dictionary of a blob of any version (and verifies the checksum of a version-1 blob), so a saved blob never locks
+its owner out of decoding.
+
 | Rule | |
 |---|---|
-| Length | The blob is exactly `12 + dict_len + 65,536 + 8` bytes; MUST reject trailing bytes and truncation |
-| Checksum | Checked first after the magic and version; a mismatch is an error |
+| Length | A version-1 blob is exactly `12 + dict_len + 65,536 + 8` bytes; MUST reject trailing bytes and truncation |
+| Order of checks (`from_bytes`) | Magic, then version (before the checksum: another version may have another layout), then length, then the checksum, then the configuration bytes, the reserved byte, `dict_len` and the slots |
 | Slot hash | For a position `p`, `x` = the 8 bytes at `p` as a little-endian u64 (the dictionary is followed by zero bytes), `h = (x << 16) × 0x9E3779B185EBCA87` (wrapping), bucket = `h >> 50`, tag = `(h >> 34) & 0xFFFF` |
 | Slot validity (load) | Every slot MUST be empty, or hold a position `p ≤ dict_len − 6` whose bucket is the slot's index and whose tag is the slot's high 16 bits. A dictionary shorter than 6 bytes has only empty slots. A blob that breaks this is an error even when its checksum is valid, so no blob can make the encoder probe outside the dictionary |
-| Errors | Shorter than 20 bytes, wrong magic or version: `BadHeader`; `dict_len` above 65,535: `DictTooLarge`; anything else: `Corrupt` |
-| Versioning | A release either loads an old blob version or returns an error; it never misreads one (`DESIGN.md` §10) |
+| Errors (`from_bytes`) | Wrong magic, shorter than 5 bytes, or a version-1 blob shorter than 20 bytes: `BadHeader`. Version other than 1: `UnsupportedVersion(version)`. Checksum mismatch: `Corrupt`. Index config other than 0 or `index_bits` other than 14 under a valid checksum (an index from another release): `UnsupportedVersion(1)`. `dict_len` above 65,535: `DictTooLarge`. Anything else: `Corrupt` |
+| Errors (`Dict::from_encoder_blob`) | Wrong magic or shorter than 12 bytes: `BadHeader`. `dict_len` above 65,535: `DictTooLarge`. Dictionary past the end of the blob, or a version-1 checksum mismatch: `Corrupt` |
+| Versioning | A release either loads an old blob version or returns an error; it never misreads one (`DESIGN.md` §10). The prefix above never changes |

@@ -11,8 +11,13 @@ name = "simdlz-gate"
 path = "src/main.rs"
 
 [dependencies]
-simdlz = { path = "../simdlz", features = ["internal-test"] }
+# The hidden per-ISA entry points need RUSTFLAGS="--cfg simdlz_internal" (src/main.rs); without
+# it the binary only prints how to build it.
+simdlz = { path = "../simdlz" }
 # C baselines and oracles, the POC's versions (pocx86tune/simdlz/Cargo.lock).
 lzzzz = "=2.0.0"
 zstd = { version = "=0.14.5", features = ["zdict_builder"] }
 zxc-compress-sys = "=1.1.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(simdlz_internal)'] }

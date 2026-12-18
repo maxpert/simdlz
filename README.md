@@ -23,7 +23,7 @@ let back = simdlz::block::decompress(&block, data.len())?;
 
 // With a dictionary, reusing contexts (one per thread)
 let dict_bytes = simdlz::train_dictionary(&samples, simdlz::MAX_DICT_SIZE)?;
-let enc_dict = simdlz::EncoderDict::new(&dict_bytes, simdlz::Level::Default)?;   // share with Arc
+let enc_dict = simdlz::EncoderDict::new(&dict_bytes)?;                           // share with Arc
 let mut c = simdlz::Compressor::new();
 let mut out = vec![0u8; simdlz::max_compressed_len(data.len())];
 let n = c.compress_block_into(data, Some(&enc_dict), &mut out)?;
