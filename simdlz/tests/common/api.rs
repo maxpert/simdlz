@@ -1,5 +1,6 @@
 //! Helpers over the public simdlz API: every decode entry with the G3 checks (canaries,
-//! untouched `append` prefix, exact `ref` length), every encode entry, seeds, mutants.
+//! untouched `append` prefix, exact `ref` length), the sentinel harness (no decode result may
+//! depend on bytes past the end of `src`), every encode entry, seeds, mutants.
 
 use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa};
 
@@ -44,7 +45,7 @@ pub fn merr(e: MErr) -> Error {
         MErr::EmptyInput => Error::EmptyInput,
         MErr::InputTooLarge => Error::InputTooLarge,
         MErr::BadHeader => Error::BadHeader,
-        MErr::UnsupportedBlockType(t) => Error::UnsupportedBlockType(t),
+        MErr::Unsupported => Error::Unsupported,
         MErr::Corrupt => Error::Corrupt,
         MErr::BadOffset => Error::BadOffset,
         MErr::LengthMismatch => Error::LengthMismatch,
@@ -76,6 +77,17 @@ pub fn into_checked(
     ctx: &str,
     f: impl FnOnce(&mut [u8]) -> Result<(), Error>,
 ) -> Result<Vec<u8>, Error> {
+    let (r, dst) = into_kept(raw_len, ctx, f);
+    r.map(|()| dst)
+}
+
+/// [`into_checked`], also returning the contents of `dst` after the call, on `Ok` and on `Err`
+/// (the sentinel harness compares them).
+pub fn into_kept(
+    raw_len: usize,
+    ctx: &str,
+    f: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+) -> (Result<(), Error>, Vec<u8>) {
     assert!(
         raw_len <= 1 << 17,
         "test helper: raw_len {raw_len} too large for a canary buffer"
@@ -91,7 +103,7 @@ pub fn into_checked(
         lo.is_none() && hi.is_none(),
         "{ctx}: write outside dst (G3): below at {lo:?}, above at {hi:?}; result {r:?}"
     );
-    r.map(|()| buf[CANARY..CANARY + raw_len].to_vec())
+    (r, buf[CANARY..CANARY + raw_len].to_vec())
 }
 
 /// `append` onto a non-empty `Vec`; panics if the prefix changed, if `len` grew by anything but
@@ -135,6 +147,8 @@ pub struct Decoders {
     dec: Decompressor,
     dd: DictDecompressor,
     bound: Vec<u8>,
+    /// The `dst` of every `&mut [u8]` entry of the last [`Decoders::run`], on `Ok` and on `Err`.
+    pub dsts: Vec<(Entry, Vec<u8>)>,
 }
 
 impl Decoders {
@@ -145,6 +159,7 @@ impl Decoders {
             dec: Decompressor::with_isa(isa).expect("available ISA"),
             dd: DictDecompressor::with_isa(&empty, isa).expect("available ISA"),
             bound: Vec::new(),
+            dsts: Vec::new(),
         }
     }
 
@@ -168,11 +183,17 @@ impl Decoders {
     ) -> Results {
         let isa = self.isa;
         let mut v: Results = Vec::new();
+        let mut dsts: Vec<(Entry, Vec<u8>)> = Vec::new();
+        let mut kept = |e: Entry, (r, d): (Result<(), Error>, Vec<u8>)| {
+            let out = r.map(|()| d.clone());
+            dsts.push((e, d));
+            (e, out)
+        };
         if dict.is_empty() {
             let dec = &mut self.dec;
-            v.push((
+            v.push(kept(
                 Entry::DecompressorInto,
-                into_checked(raw_len, &format!("{ctx} {isa:?} Decompressor::into"), |d| {
+                into_kept(raw_len, &format!("{ctx} {isa:?} Decompressor::into"), |d| {
                     dec.decompress_block_into(block, d)
                 }),
             ));
@@ -191,9 +212,9 @@ impl Decoders {
                     assert_eq!(b.len(), raw_len, "{ctx} block::decompress length (G3)");
                 }
                 v.push((Entry::BlockDecompress, r));
-                v.push((
+                v.push(kept(
                     Entry::BlockDecompressInto,
-                    into_checked(raw_len, &format!("{ctx} block::decompress_into"), |d| {
+                    into_kept(raw_len, &format!("{ctx} block::decompress_into"), |d| {
                         simdlz::block::decompress_into(block, d)
                     }),
                 ));
@@ -201,9 +222,9 @@ impl Decoders {
         }
         self.bind(dict);
         let dd = &mut self.dd;
-        v.push((
+        v.push(kept(
             Entry::DictInto,
-            into_checked(
+            into_kept(
                 raw_len,
                 &format!("{ctx} {isa:?} DictDecompressor::into"),
                 |d| dd.decompress_block_into(block, d),
@@ -224,14 +245,119 @@ impl Decoders {
             let mut wd = Decompressor::with_isa(isa)
                 .expect("available ISA")
                 .with_dict(&d);
-            v.push((
+            v.push(kept(
                 Entry::WithDictInto,
-                into_checked(raw_len, &format!("{ctx} {isa:?} with_dict::into"), |o| {
+                into_kept(raw_len, &format!("{ctx} {isa:?} with_dict::into"), |o| {
                     wd.decompress_block_into(block, o)
                 }),
             ));
         }
+        self.dsts = dsts;
         v
+    }
+}
+
+// ------------------------------------------------------------------ sentinel harness
+
+/// Bytes placed after a block by the sentinel harness: more than the longest over-read a
+/// broken bound could produce (a literal length is below 2^21, but a copy is also bounded by
+/// `raw_len` <= 64 KiB), so an over-read lands in them instead of faulting.
+pub const SENTINEL_LEN: usize = 72 * 1024;
+/// The two sentinel fills. A decoder that reads past the end of `src` sees different bytes in
+/// the two placements; one that does not cannot tell them apart.
+pub const SENTINELS: [u8; 2] = [0xEE, 0x11];
+
+/// `block` at the start of a buffer, followed by `SENTINEL_LEN` bytes of `fill`. Decode
+/// `&buf[..block.len()]`.
+pub fn placed(block: &[u8], fill: u8) -> Vec<u8> {
+    let mut v = Vec::with_capacity(block.len() + SENTINEL_LEN);
+    v.extend_from_slice(block);
+    v.resize(block.len() + SENTINEL_LEN, fill);
+    v
+}
+
+/// Two [`Decoders`] on one ISA with the same history: one always sees the block followed by
+/// `SENTINELS[0]`, the other by `SENTINELS[1]`.
+pub struct SentinelDecoders {
+    pub isa: Isa,
+    a: Decoders,
+    b: Decoders,
+}
+
+impl SentinelDecoders {
+    pub fn new(isa: Isa) -> SentinelDecoders {
+        SentinelDecoders {
+            isa,
+            a: Decoders::new(isa),
+            b: Decoders::new(isa),
+        }
+    }
+
+    /// [`Decoders::run`] on `block` placed before each sentinel. Panics if any entry's result
+    /// (`Ok` bytes or error), or any `&mut [u8]` entry's `dst` after the call (on `Ok` and on
+    /// `Err`), differs between the two placements: the decoder read past the end of `src` and
+    /// the sentinel reached the caller. Returns the results.
+    pub fn run(
+        &mut self,
+        block: &[u8],
+        dict: &[u8],
+        raw_len: usize,
+        fresh_with_dict: bool,
+        ctx: &str,
+    ) -> Results {
+        let pa = placed(block, SENTINELS[0]);
+        let pb = placed(block, SENTINELS[1]);
+        let n = block.len();
+        let ra = self.a.run(&pa[..n], dict, raw_len, fresh_with_dict, ctx);
+        let rb = self.b.run(&pb[..n], dict, raw_len, fresh_with_dict, ctx);
+        assert_eq!(ra.len(), rb.len(), "{ctx}: entry lists differ");
+        for ((e, x), (_, y)) in ra.iter().zip(&rb) {
+            if x != y {
+                panic!(
+                    "{ctx} {e:?} ({:?}): the result depends on the bytes after src (read past \
+                     the end of src): {} with sentinel {:#04x}, {} with sentinel {:#04x}",
+                    self.isa,
+                    describe(x),
+                    SENTINELS[0],
+                    describe(y),
+                    SENTINELS[1]
+                );
+            }
+        }
+        assert_no_sentinel_in_dsts(&self.a.dsts, &self.b.dsts, self.isa, ctx);
+        ra
+    }
+}
+
+fn describe(r: &Result<Vec<u8>, Error>) -> String {
+    match r {
+        Ok(b) => format!("Ok({} bytes)", b.len()),
+        Err(e) => format!("Err({e:?})"),
+    }
+}
+
+/// The `dst` of every `&mut [u8]` entry is the same in both placements (`Ok` or `Err`).
+pub fn assert_no_sentinel_in_dsts(
+    a: &[(Entry, Vec<u8>)],
+    b: &[(Entry, Vec<u8>)],
+    isa: Isa,
+    ctx: &str,
+) {
+    assert_eq!(a.len(), b.len(), "{ctx}: dst lists differ");
+    for ((e, x), (_, y)) in a.iter().zip(b) {
+        if let Some(i) = x.iter().zip(y).position(|(p, q)| p != q) {
+            let count = x
+                .iter()
+                .zip(y)
+                .filter(|(p, q)| **p == SENTINELS[0] && **q == SENTINELS[1])
+                .count();
+            panic!(
+                "{ctx} {e:?} ({isa:?}): sentinel bytes in dst: dst differs between the two \
+                 placements from offset {i} ({:#04x} vs {:#04x}); {count} bytes are exactly \
+                 the sentinels (decoder read past the end of src)",
+                x[i], y[i]
+            );
+        }
     }
 }
 

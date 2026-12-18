@@ -8,7 +8,7 @@ mod common;
 use common::api::{assert_all_ok, encode_all, isas, seeds, Decoders};
 use common::golden::train64k;
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
-use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, Level, MAX_BLOCK_SIZE};
+use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, MAX_BLOCK_SIZE};
 
 const SIZES: [usize; 11] = [1, 2, 5, 31, 32, 33, 64, 4095, 4096, 65_535, 65_536];
 
@@ -18,14 +18,9 @@ fn dict_cases() -> Vec<(&'static str, Vec<u8>, Option<EncoderDict>)> {
     let refs: Vec<&[u8]> = s.iter().map(|v| &v[..]).collect();
     let t = train64k();
     let mut v: Vec<(&'static str, Vec<u8>, Option<EncoderDict>)> = vec![("none", vec![], None)];
-    let replay =
-        simdlz::train_encoder_dictionary(&refs, 65_535, Level::Default).expect("replay dictionary");
+    let replay = simdlz::train_encoder_dictionary(&refs, 65_535).expect("replay dictionary");
     v.push(("replay-64k", replay.as_bytes().to_vec(), Some(replay)));
-    v.push((
-        "freq3-64k",
-        t.clone(),
-        Some(EncoderDict::new(&t, Level::Default).unwrap()),
-    ));
+    v.push(("freq3-64k", t.clone(), Some(EncoderDict::new(&t).unwrap())));
     for (name, bytes) in [
         ("empty", vec![]),
         ("one-ff", vec![0xFF]),
@@ -33,7 +28,7 @@ fn dict_cases() -> Vec<(&'static str, Vec<u8>, Option<EncoderDict>)> {
         ("text-1000", gen("text", 77, 1000)),
         ("ff-65535", vec![0xFF; 65_535]),
     ] {
-        let ed = EncoderDict::new(&bytes, Level::Default).unwrap();
+        let ed = EncoderDict::new(&bytes).unwrap();
         v.push((name, bytes, Some(ed)));
     }
     v
@@ -101,7 +96,7 @@ fn every_kind_and_size_edge_with_dictionaries() {
 #[test]
 fn inputs_made_of_dictionary_content() {
     let t = train64k();
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     let dict = Dict::new(&t).unwrap();
     for isa in isas() {
         let mut c = Compressor::with_isa(isa).unwrap();
@@ -150,7 +145,7 @@ fn incompressible_is_raw_and_bounded() {
 #[test]
 fn context_history_does_not_change_bytes() {
     let t = train64k();
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     let mut long = Compressor::new();
     let mut r = Rng::new(42);
     for i in 0..120 {
@@ -209,7 +204,7 @@ fn seeded_random_round_trips() {
 #[test]
 fn wrong_dictionary_is_an_error_or_harmless() {
     let t = train64k();
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     let src = gen("json", 5, 4096);
     let b = encode_all(&mut Compressor::new(), &src, Some(&ed), "json with dict");
     let mut other = t.clone();

@@ -5,6 +5,9 @@
 //!
 //! This binary counts allocations with a `GlobalAlloc` that forwards to `System`; counters are
 //! per thread, so parallel tests do not disturb each other.
+//!
+//! Review round 2, R11 (feature `frame`): decoding a frame allocates its output once; the last
+//! block does not reallocate it (`--features frame`).
 
 mod common;
 
@@ -17,8 +20,7 @@ use common::golden::train64k;
 use common::inputs::{gen, KINDS};
 use common::vectors::{self, Expect};
 use simdlz::{
-    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Level, MAX_BLOCK_SIZE,
-    MAX_DICT_SIZE,
+    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, MAX_BLOCK_SIZE, MAX_DICT_SIZE,
 };
 
 struct Counting;
@@ -26,11 +28,20 @@ struct Counting;
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
     static LIVE: Cell<i64> = const { Cell::new(0) };
+    /// Allocations and reallocations of at least `BIG_AT` bytes.
+    static BIG: Cell<u64> = const { Cell::new(0) };
+    static BIG_AT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 fn note(allocs: u64, live: i64) {
     let _ = ALLOCS.try_with(|c| c.set(c.get() + allocs));
     let _ = LIVE.try_with(|c| c.set(c.get() + live));
+}
+
+fn note_size(size: usize) {
+    if BIG_AT.try_with(|c| size >= c.get()).unwrap_or(false) {
+        let _ = BIG.try_with(|c| c.set(c.get() + 1));
+    }
 }
 
 // SAFETY: every method forwards to `System` with the caller's arguments unchanged; the
@@ -39,11 +50,13 @@ fn note(allocs: u64, live: i64) {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         note(1, l.size() as i64);
+        note_size(l.size());
         // SAFETY: forwarded caller contract.
         unsafe { System.alloc(l) }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         note(1, l.size() as i64);
+        note_size(l.size());
         // SAFETY: forwarded caller contract.
         unsafe { System.alloc_zeroed(l) }
     }
@@ -54,6 +67,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         note(1, new as i64 - l.size() as i64);
+        note_size(new);
         // SAFETY: forwarded caller contract.
         unsafe { System.realloc(p, l, new) }
     }
@@ -115,7 +129,7 @@ fn blocks(max: usize, dict: &[u8], ed: Option<&EncoderDict>) -> Vec<(Vec<u8>, Ve
 
 #[test]
 fn compressor_after_reserve_does_not_allocate() {
-    let ed = EncoderDict::new(&train64k(), Level::Default).unwrap();
+    let ed = EncoderDict::new(&train64k()).unwrap();
     for n in [4096usize, MAX_BLOCK_SIZE] {
         for isa in isas() {
             let mut c = Compressor::with_isa(isa).unwrap();
@@ -178,7 +192,7 @@ fn decompressor_after_reserve_does_not_allocate() {
 #[test]
 fn dict_decompressor_after_reserve_does_not_allocate() {
     let t = train64k();
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     let dict = Dict::new(&t).unwrap();
     let smaller = Dict::new(&t[..30_000]).unwrap();
     for n in [4096usize, MAX_BLOCK_SIZE] {
@@ -264,7 +278,7 @@ fn memory_bytes_covers_the_heap_held() {
     );
 
     let base = live();
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     let held = live() - base;
     assert!(
         held <= ed.memory_bytes() as i64 + 1024,
@@ -287,7 +301,7 @@ fn memory_bytes_covers_the_heap_held() {
 fn memory_is_bounded_as_designed() {
     let t = train64k();
     // DESIGN.md §6: EncoderDict 131,135 B for a 65,535 B dictionary (bytes + slack + 2^14 x 4 B).
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     assert!(
         ed.memory_bytes() >= MAX_DICT_SIZE && ed.memory_bytes() <= 131_135 + 4096,
         "EncoderDict: {}",
@@ -295,7 +309,7 @@ fn memory_is_bounded_as_designed() {
     );
     let s = common::inputs::training_samples(common::inputs::TRAIN_SEED);
     let refs: Vec<&[u8]> = s.iter().map(|v| &v[..]).collect();
-    let er = simdlz::train_encoder_dictionary(&refs, MAX_DICT_SIZE, Level::Default).unwrap();
+    let er = simdlz::train_encoder_dictionary(&refs, MAX_DICT_SIZE).unwrap();
     assert!(
         er.memory_bytes() <= 131_135 + 4096,
         "replay EncoderDict: {}",
@@ -355,4 +369,51 @@ fn memory_is_bounded_as_designed() {
         "DictDecompressor at 64 KiB: {}",
         dd.memory_bytes()
     );
+}
+
+/// Allocations and reallocations of at least `at` bytes made by `f` on this thread.
+fn count_big<T>(at: usize, f: impl FnOnce() -> T) -> (T, u64) {
+    BIG_AT.with(|c| c.set(at));
+    let b = BIG.with(|c| c.get());
+    let v = f();
+    let n = BIG.with(|c| c.get()) - b;
+    BIG_AT.with(|c| c.set(usize::MAX));
+    (v, n)
+}
+
+/// R11: `frame::decompress` allocates its output once. Content sizes that are a multiple of the
+/// block size and ones with a short last block, with and without a dictionary and a checksum: at
+/// most one allocation (or reallocation) of `content_size` bytes or more, i.e. the output is not
+/// reallocated on its last block. Every other allocation of the call (the block decoder's
+/// scratch, at most 64 KiB + working room) is smaller than the content sizes used here.
+#[cfg(feature = "frame")]
+#[test]
+fn frame_decode_allocates_the_output_once() {
+    use simdlz::frame::{self, FrameOptions};
+    let t = train64k();
+    let ed = EncoderDict::new(&t).unwrap();
+    let d = Dict::new(&t).unwrap();
+    for n in [200_000usize, 4 * 65_536, 3 * 65_536 + 1, 300_001] {
+        for (bs, ck) in [(65_536usize, true), (65_536, false), (4096, true)] {
+            let src = gen("mixed", n as u64, n);
+            let opts = FrameOptions::new().checksum(ck).block_size(bs).unwrap();
+            for dict in [false, true] {
+                let ctx = format!("{n} B, block size {bs}, checksum {ck}, dictionary {dict}");
+                let f = if dict {
+                    frame::compress(&src, Some(&ed), &opts)
+                } else {
+                    frame::compress(&src, None, &opts)
+                }
+                .unwrap();
+                let (out, big) = count_big(n, || {
+                    frame::decompress(&f, if dict { Some(&d) } else { None }, n)
+                });
+                assert!(out.as_deref() == Ok(&src[..]), "{ctx}: round trip");
+                assert!(
+                    big <= 1,
+                    "{ctx}: {big} allocations of >= {n} bytes: the output was reallocated (R11)"
+                );
+            }
+        }
+    }
 }

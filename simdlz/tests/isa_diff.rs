@@ -2,11 +2,15 @@
 //! `Isa::Scalar`, gives the same encoder bytes, the same decode result (bytes or the same
 //! `Error`) on valid blocks and on mutants, on every entry.
 //!
-//! With `--features internal-test` (DESIGN.md §8 allows it for the per-ISA entries, `scalar_w32`
-//! and the primitive self-test) the same checks also run on the `scalar_w32` kernel set (the
-//! AVX2 control flow on scalar primitives: the only coverage AVX2's control flow gets on a host
-//! without AVX2), the dictionary-index builds (freq3 and replay) run per kernel set, and the
-//! self-test runs.
+//! With `--cfg simdlz_internal` (the hidden per-ISA entries, `scalar_w32` and the primitive
+//! self-test; a compiler flag, not a Cargo feature, so no dependent crate can turn it on) the
+//! same checks also run on the `scalar_w32` kernel set (the AVX2 control flow on scalar
+//! primitives: the only coverage AVX2's control flow gets on a host without AVX2), the
+//! dictionary-index builds (freq3 and replay) run per kernel set, and the self-test runs:
+//!
+//! ```sh
+//! RUSTFLAGS="--cfg simdlz_internal" cargo test -p simdlz --release --test isa_diff
+//! ```
 //!
 //! Seeds: `SIMDLZ_SEEDS` (default 800), `SIMDLZ_SEED` replays one.
 
@@ -17,7 +21,7 @@ use common::format::plan;
 use common::golden::{self, spec_dict_bytes, train64k};
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
 use common::vectors::{self, dict_bytes, random_program};
-use simdlz::{Compressor, EncoderDict, Isa, Level};
+use simdlz::{Compressor, EncoderDict, Isa};
 
 #[test]
 fn isa_detection_and_names() {
@@ -58,19 +62,15 @@ fn enc_dicts() -> Vec<(&'static str, Vec<u8>, Option<EncoderDict>)> {
     let s = training_samples(TRAIN_SEED);
     let refs: Vec<&[u8]> = s.iter().map(|v| &v[..]).collect();
     let t = train64k();
-    let replay = simdlz::train_encoder_dictionary(&refs, 65_535, Level::Default).unwrap();
+    let replay = simdlz::train_encoder_dictionary(&refs, 65_535).unwrap();
     vec![
         ("none", vec![], None),
-        (
-            "freq3-64k",
-            t.clone(),
-            Some(EncoderDict::new(&t, Level::Default).unwrap()),
-        ),
+        ("freq3-64k", t.clone(), Some(EncoderDict::new(&t).unwrap())),
         ("replay-64k", t, Some(replay)),
         (
             "freq3-small",
             dict_bytes("small"),
-            Some(EncoderDict::new(&dict_bytes("small"), Level::Default).unwrap()),
+            Some(EncoderDict::new(&dict_bytes("small")).unwrap()),
         ),
     ]
 }
@@ -205,10 +205,11 @@ fn decode_results_identical_across_isas() {
     }
 }
 
-#[cfg(feature = "internal-test")]
+#[cfg(simdlz_internal)]
 mod internal {
     use super::*;
     use simdlz::__internal::{self as int, KernelSet};
+    use simdlz::Level;
 
     #[test]
     fn kernel_sets_are_scalar_first_and_include_scalar_w32() {
@@ -298,11 +299,11 @@ mod internal {
         .unwrap()
         .to_bytes();
         assert!(
-            f0 == EncoderDict::new(&t, Level::Default).unwrap().to_bytes(),
+            f0 == EncoderDict::new(&t).unwrap().to_bytes(),
             "EncoderDict::new is not the scalar freq3 index"
         );
         assert!(
-            r0 == simdlz::train_encoder_dictionary(&refs, 65_535, Level::Default)
+            r0 == simdlz::train_encoder_dictionary(&refs, 65_535)
                 .unwrap()
                 .to_bytes(),
             "train_encoder_dictionary is not the scalar replay index"

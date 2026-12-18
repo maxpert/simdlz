@@ -14,7 +14,7 @@ use common::api::seeds;
 use common::golden::{self, xxh3};
 use common::inputs::{gen, Rng};
 use simdlz::frame::{self, FrameOptions};
-use simdlz::{Dict, EncoderDict, Error, Level};
+use simdlz::{Dict, EncoderDict, Error};
 
 struct F1 {
     name: String,
@@ -79,10 +79,7 @@ fn reseal(f: &mut [u8]) {
 #[test]
 fn f1_golden_frames_encode_and_decode() {
     for v in f1() {
-        let ed = v
-            .dict
-            .as_ref()
-            .map(|d| EncoderDict::new(d, Level::Default).unwrap());
+        let ed = v.dict.as_ref().map(|d| EncoderDict::new(d).unwrap());
         let dd = v.dict.as_ref().map(|d| Dict::new(d).unwrap());
         let f = frame::compress(&v.content, ed.as_ref(), &opts(v.checksum, v.block_size))
             .unwrap_or_else(|e| panic!("{}: {e:?}", v.name));
@@ -145,7 +142,7 @@ fn empty_content_is_a_frame_with_no_blocks() {
 #[test]
 fn round_trips_with_and_without_dictionary() {
     let t = golden::train64k();
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     let d = Dict::new(&t).unwrap();
     for n in [1usize, 255, 256, 257, 4096, 10_000, 65_536, 200_000] {
         for bs in [256usize, 4096, 65_536] {
@@ -177,7 +174,7 @@ fn round_trips_with_and_without_dictionary() {
 #[test]
 fn one_reject_per_rule() {
     let t = golden::train64k();
-    let ed = EncoderDict::new(&t, Level::Default).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
     let d = Dict::new(&t).unwrap();
     let src = gen("json", 3, 10_000);
     let plain = frame::compress(&src, None, &opts(true, 4096)).unwrap();

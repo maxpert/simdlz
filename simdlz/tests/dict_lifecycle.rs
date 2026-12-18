@@ -17,7 +17,7 @@ use std::sync::Arc;
 use common::api::{encode_all, seeds, Decoders};
 use common::golden::train64k;
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
-use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Level, MAX_DICT_SIZE};
+use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, MAX_DICT_SIZE};
 
 fn samples() -> Vec<Vec<u8>> {
     training_samples(TRAIN_SEED)
@@ -26,8 +26,8 @@ fn samples() -> Vec<Vec<u8>> {
 fn replay_and_freq3() -> (EncoderDict, EncoderDict) {
     let s = samples();
     let refs: Vec<&[u8]> = s.iter().map(|v| &v[..]).collect();
-    let r = simdlz::train_encoder_dictionary(&refs, MAX_DICT_SIZE, Level::Default).unwrap();
-    let f = EncoderDict::new(&train64k(), Level::Default).unwrap();
+    let r = simdlz::train_encoder_dictionary(&refs, MAX_DICT_SIZE).unwrap();
+    let f = EncoderDict::new(&train64k()).unwrap();
     (r, f)
 }
 
@@ -52,9 +52,8 @@ fn dict_and_encoder_dict_keep_their_bytes() {
         let d = Dict::new(&bytes).unwrap();
         assert!(d.as_bytes() == &bytes[..]);
         assert!(d.memory_bytes() >= bytes.len());
-        let ed = EncoderDict::new(&bytes, Level::Default).unwrap();
+        let ed = EncoderDict::new(&bytes).unwrap();
         assert!(ed.as_bytes() == &bytes[..]);
-        assert_eq!(ed.level(), Level::Default);
         assert!(ed.memory_bytes() >= bytes.len());
     }
 }
@@ -62,8 +61,8 @@ fn dict_and_encoder_dict_keep_their_bytes() {
 #[test]
 fn blob_round_trip_gives_identical_encoder_bytes() {
     let (r, f) = replay_and_freq3();
-    let small = EncoderDict::new(b"tiny", Level::Default).unwrap();
-    let empty = EncoderDict::new(&[], Level::Default).unwrap();
+    let small = EncoderDict::new(b"tiny").unwrap();
+    let empty = EncoderDict::new(&[]).unwrap();
     let mut c = Compressor::new();
     for (name, ed) in [
         ("replay", &r),
@@ -79,7 +78,6 @@ fn blob_round_trip_gives_identical_encoder_bytes() {
         let back =
             EncoderDict::from_bytes(&blob).unwrap_or_else(|e| panic!("{name}: from_bytes: {e:?}"));
         assert!(back.as_bytes() == ed.as_bytes(), "{name}: dictionary bytes");
-        assert_eq!(back.level(), ed.level());
         assert!(
             back.to_bytes() == blob,
             "{name}: blob of the reloaded dictionary differs"
@@ -138,7 +136,7 @@ fn freq3_and_replay_decode_identically_and_round_trip() {
 
 #[test]
 fn damaged_blobs_are_errors() {
-    let small = EncoderDict::new(&gen("text", 3, 100), Level::Default).unwrap();
+    let small = EncoderDict::new(&gen("text", 3, 100)).unwrap();
     let blob = small.to_bytes();
     assert!(blob.len() > 100, "a blob carries at least the dictionary");
     assert!(EncoderDict::from_bytes(&[]).is_err());
@@ -218,7 +216,7 @@ fn dictionaries_are_send_sync_and_shareable() {
     send::<Decompressor>();
     send::<DictDecompressor>();
     // Eight threads share one EncoderDict and one Dict: the same blocks as one thread (G4).
-    let ed = Arc::new(EncoderDict::new(&train64k(), Level::Default).unwrap());
+    let ed = Arc::new(EncoderDict::new(&train64k()).unwrap());
     let dict = Arc::new(Dict::new(&train64k()).unwrap());
     let srcs: Arc<Vec<Vec<u8>>> = Arc::new(
         (0..16)
@@ -262,10 +260,7 @@ fn rebind_switches_dictionaries() {
         gen("json", 8, 30_000),
         t.iter().rev().copied().collect(),
     ];
-    let eds: Vec<EncoderDict> = dicts
-        .iter()
-        .map(|d| EncoderDict::new(d, Level::Default).unwrap())
-        .collect();
+    let eds: Vec<EncoderDict> = dicts.iter().map(|d| EncoderDict::new(d).unwrap()).collect();
     let mut c = Compressor::new();
     let src = gen("json", 9, 4096);
     let blocks: Vec<Vec<u8>> = eds

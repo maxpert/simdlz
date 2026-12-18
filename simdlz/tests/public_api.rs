@@ -10,6 +10,12 @@
 //!    statics with interior mutability, no printing. G8: every `unsafe` block or impl carries a
 //!    `// SAFETY:` comment.
 //!
+//! 4. Review round 2: R2 (shared errors display neutral texts; `Unsupported` has no payload;
+//!    `UnsupportedVersion` is unconditional), R7 (opaque `Debug` on every context and
+//!    dictionary, `Clone` on `Dict`), R8 (building without `std` is a `compile_error!`), R9
+//!    (the hidden test API is `--cfg simdlz_internal`, not a Cargo feature), R10 (rustdoc text
+//!    carries no design-history labels).
+//!
 //! Known gap: the allow-list is by name, so an allow-listed method name on a new public type is
 //! caught only through the new type's name.
 
@@ -39,8 +45,9 @@ fn every_public_item_has_its_specified_signature() {
 
     let _: fn(&[&[u8]], usize) -> Result<Vec<u8>, Error> = simdlz::train_dictionary;
     let _: fn(&[&[u8]], &TrainParams) -> Result<Vec<u8>, Error> = simdlz::train_dictionary_with;
-    let _: fn(&[&[u8]], usize, Level) -> Result<EncoderDict, Error> =
-        simdlz::train_encoder_dictionary;
+    let _: fn(&[&[u8]], usize) -> Result<EncoderDict, Error> = simdlz::train_encoder_dictionary;
+    let _: fn(&[&[u8]], &TrainParams) -> Result<EncoderDict, Error> =
+        simdlz::train_encoder_dictionary_with;
     let _: fn(usize) -> Result<TrainParams, Error> = TrainParams::new;
     let _: fn(TrainParams, usize) -> Result<TrainParams, Error> = TrainParams::segment;
     let _: fn(TrainParams, usize) -> Result<TrainParams, Error> = TrainParams::kmer;
@@ -49,16 +56,18 @@ fn every_public_item_has_its_specified_signature() {
     let _: fn(&[u8]) -> Result<Dict, Error> = Dict::new;
     let _: for<'a> fn(&'a Dict) -> &'a [u8] = Dict::as_bytes;
     let _: fn(&Dict) -> usize = Dict::memory_bytes;
+    let _: fn(&[u8]) -> Result<Dict, Error> = Dict::from_encoder_blob;
+    let _: fn(&Dict) -> Dict = <Dict as Clone>::clone;
 
-    let _: fn(&[u8], Level) -> Result<EncoderDict, Error> = EncoderDict::new;
+    let _: fn(&[u8]) -> Result<EncoderDict, Error> = EncoderDict::new;
     let _: for<'a> fn(&'a EncoderDict) -> &'a [u8] = EncoderDict::as_bytes;
-    let _: fn(&EncoderDict) -> Level = EncoderDict::level;
     let _: fn(&EncoderDict) -> usize = EncoderDict::memory_bytes;
     let _: fn(&EncoderDict) -> Vec<u8> = EncoderDict::to_bytes;
     let _: fn(&[u8]) -> Result<EncoderDict, Error> = EncoderDict::from_bytes;
 
     let _: fn() -> Compressor = Compressor::new;
     let _: fn(Isa) -> Result<Compressor, Error> = Compressor::with_isa;
+    let _: fn(Compressor, Level) -> Compressor = Compressor::with_level;
     let _: fn(&mut Compressor, usize) -> Result<(), Error> = Compressor::reserve;
     let _: fn(&mut Compressor, &[u8], Option<&EncoderDict>, &mut [u8]) -> Result<usize, Error> =
         Compressor::compress_block_into;
@@ -126,6 +135,62 @@ fn trait_bounds() {
     send::<DictDecompressor>();
     send::<TrainParams>();
     assert_eq!(Level::default(), Level::Default);
+    // R7: every context and dictionary is Debug; Dict is Clone.
+    fn debug<T: std::fmt::Debug>() {}
+    fn clone<T: Clone>() {}
+    debug::<Compressor>();
+    debug::<Decompressor>();
+    debug::<DictDecompressor>();
+    debug::<Dict>();
+    debug::<EncoderDict>();
+    debug::<TrainParams>();
+    clone::<Dict>();
+}
+
+/// R7: `Debug` is opaque: it names the type and shows sizes and the ISA at most, never the
+/// dictionary bytes, the index or the scratch buffers.
+#[test]
+fn debug_is_opaque_and_dict_clones() {
+    let bytes = vec![b'Z'; simdlz::MAX_DICT_SIZE];
+    let d = Dict::new(&bytes).unwrap();
+    let ed = EncoderDict::new(&bytes).unwrap();
+    let mut c = Compressor::new();
+    c.reserve(simdlz::MAX_BLOCK_SIZE).unwrap();
+    let mut dec = Decompressor::new();
+    dec.reserve(simdlz::MAX_BLOCK_SIZE).unwrap();
+    let mut dd = DictDecompressor::new(&d);
+    dd.reserve(simdlz::MAX_BLOCK_SIZE).unwrap();
+    let cases = [
+        ("Dict", format!("{d:?}")),
+        ("EncoderDict", format!("{ed:?}")),
+        ("Compressor", format!("{c:?}")),
+        ("Decompressor", format!("{dec:?}")),
+        ("DictDecompressor", format!("{dd:?}")),
+        ("DictDecompressor", format!("{dd:#?}")),
+    ];
+    for (name, s) in &cases {
+        assert!(
+            s.contains(name),
+            "{name}: Debug `{s}` does not name the type"
+        );
+        assert!(
+            s.len() <= 256,
+            "{name}: Debug is {} characters long: not opaque (sizes and ISA at most)",
+            s.len()
+        );
+        // Dictionary bytes (b'Z' = 90), a kernel table, function pointers, raw pointers.
+        for leak in ["ZZZZ", "90, 90", "[90", "Kernels", "fn(", "0x"] {
+            assert!(
+                !s.contains(leak),
+                "{name}: Debug `{s}` shows internals (`{leak}`)"
+            );
+        }
+    }
+    let d2 = d.clone();
+    assert!(d2.as_bytes() == d.as_bytes());
+    assert_eq!(d2.memory_bytes(), d.memory_bytes());
+    let small = Dict::new(b"abc").unwrap();
+    assert_eq!(small.clone().as_bytes(), b"abc");
 }
 
 fn all_errors() -> Vec<Error> {
@@ -138,15 +203,15 @@ fn all_errors() -> Vec<Error> {
         Error::InvalidParams,
         Error::IsaUnavailable(Isa::Avx2),
         Error::BadHeader,
-        Error::UnsupportedBlockType(2),
+        Error::Unsupported,
         Error::Corrupt,
         Error::BadOffset,
         Error::LengthMismatch,
+        Error::UnsupportedVersion(2),
     ];
     #[cfg(feature = "frame")]
     v.extend([
         Error::BadMagic,
-        Error::UnsupportedVersion(2),
         Error::DictRequired,
         Error::DictMismatch,
         Error::ChecksumMismatch,
@@ -169,6 +234,33 @@ fn errors_display_distinct_messages() {
     );
     let src: &dyn std::error::Error = &Error::Corrupt;
     assert!(src.source().is_none());
+}
+
+/// R2: the errors shared by blocks, the encoder-dictionary blob and the frame display neutral
+/// texts (no "block", "frame", "blob" or "dictionary"); `Unsupported` carries no payload and
+/// `UnsupportedVersion` exists without the `frame` feature.
+#[test]
+fn shared_errors_display_neutral_texts() {
+    for e in [
+        Error::BadHeader,
+        Error::Corrupt,
+        Error::UnsupportedVersion(2),
+    ] {
+        let m = e.to_string().to_lowercase();
+        for w in ["block", "frame", "blob", "dictionary"] {
+            assert!(
+                !m.contains(w),
+                "{e:?} displays `{m}`: it is also returned for non-{w} input (R2: neutral text)"
+            );
+        }
+    }
+    assert!(matches!(Error::Unsupported, Error::Unsupported));
+    let lib =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
+    assert!(
+        !strip(&lib).contains("UnsupportedBlockType"),
+        "R2: UnsupportedBlockType(u8) is replaced by the payload-free Unsupported"
+    );
 }
 
 // ------------------------------------------------------------------ 2. source scan
@@ -307,6 +399,7 @@ const ALLOWED: &[&str] = &[
     "train_dictionary",
     "train_dictionary_with",
     "train_encoder_dictionary",
+    "train_encoder_dictionary_with",
     "TrainParams",
     "Dict",
     "EncoderDict",
@@ -326,8 +419,10 @@ const ALLOWED: &[&str] = &[
     "as_bytes",
     "memory_bytes",
     "level",
+    "with_level",
     "to_bytes",
     "from_bytes",
+    "from_encoder_blob",
     "with_isa",
     "reserve",
     "compress_block_into",
@@ -346,7 +441,7 @@ const ALLOWED: &[&str] = &[
     "FrameOptions",
     "checksum",
     "block_size",
-    // feature internal-test (#[doc(hidden)], DESIGN.md §8)
+    // cfg(simdlz_internal) (#[doc(hidden)], not a Cargo feature; R9)
     "__internal",
     "KernelSet",
     "kernel_sets",
@@ -642,4 +737,276 @@ fn every_unsafe_block_has_a_safety_comment() {
         "G8: unsafe without a `// SAFETY:` comment:\n{}",
         bad.join("\n")
     );
+}
+
+// ------------------------------------------------------------------ 4. review round 2 scans
+
+fn crate_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Source with `//` comment lines dropped and all whitespace removed (string literals kept).
+fn flat_code(src: &str) -> String {
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| l.split_whitespace())
+        .collect()
+}
+
+/// R8: the `std` feature stays (default on) for a future `no_std` build; building without it
+/// is a `compile_error!` with a message that names the feature.
+#[test]
+fn building_without_std_is_a_clear_compile_error() {
+    let lib = std::fs::read_to_string(crate_dir().join("src/lib.rs")).unwrap();
+    let flat = flat_code(&lib);
+    let pat = "#[cfg(not(feature=\"std\"))]compile_error!(";
+    let at = flat.find(pat).unwrap_or_else(|| {
+        panic!("src/lib.rs: no `#[cfg(not(feature = \"std\"))] compile_error!(\"...\")` (R8)")
+    });
+    let rest = &flat[at + pat.len()..];
+    let msg = rest
+        .strip_prefix('"')
+        .and_then(|r| r.split('"').next())
+        .unwrap_or("");
+    assert!(
+        msg.contains("std") && msg.len() >= 20,
+        "R8: the compile_error! message must say that the `std` feature is required: `{msg}`"
+    );
+    let toml = std::fs::read_to_string(crate_dir().join("Cargo.toml")).unwrap();
+    let t: String = toml.split_whitespace().collect();
+    assert!(
+        t.contains("default=[\"std\"") && t.contains("std=[]"),
+        "Cargo.toml: the `std` feature exists and is on by default"
+    );
+}
+
+/// R9: the hidden test API is `--cfg simdlz_internal` (a crates.io user cannot enable it), not
+/// the `internal-test` Cargo feature; the cfg is declared for `unexpected_cfgs`; the tests that
+/// use it say how to run them.
+#[test]
+fn hidden_test_api_is_a_cfg_not_a_feature() {
+    let mut bad = Vec::new();
+    let toml = std::fs::read_to_string(crate_dir().join("Cargo.toml")).unwrap();
+    if toml.contains("internal-test") {
+        bad.push("simdlz/Cargo.toml still has the `internal-test` feature".to_string());
+    }
+    let t: String = toml
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    if !((t.contains("[lints.rust]") || t.contains("[lints]"))
+        && t.contains("unexpected_cfgs")
+        && t.contains("cfg(simdlz_internal)"))
+    {
+        bad.push(
+            "simdlz/Cargo.toml: no `[lints.rust] unexpected_cfgs = { check-cfg = \
+             ['cfg(simdlz_internal)'] }`"
+                .to_string(),
+        );
+    }
+    let bench = crate_dir().join("../simdlz-bench/Cargo.toml");
+    if let Ok(b) = std::fs::read_to_string(&bench) {
+        if b.contains("internal-test") {
+            bad.push("simdlz-bench/Cargo.toml still enables `internal-test`".to_string());
+        }
+    }
+    for (p, src) in src_files() {
+        if flat_code(&src).contains("internal-test") {
+            bad.push(format!("{}: `feature = \"internal-test\"`", p.display()));
+        }
+    }
+    let lib = flat_code(&std::fs::read_to_string(crate_dir().join("src/lib.rs")).unwrap());
+    if !(lib.contains("#[cfg(simdlz_internal)]#[doc(hidden)]pubmod__internal")
+        || lib.contains("#[doc(hidden)]#[cfg(simdlz_internal)]pubmod__internal"))
+    {
+        bad.push("src/lib.rs: `pub mod __internal` is not behind #[cfg(simdlz_internal)]".into());
+    }
+    let readme = std::fs::read_to_string(crate_dir().join("tests/README.md")).unwrap_or_default();
+    let cmd = "RUSTFLAGS=\"--cfg simdlz_internal\"";
+    let mut users = 0;
+    for dir in ["tests", "tests/common"] {
+        for e in std::fs::read_dir(crate_dir().join(dir)).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "rs")
+                || p.file_name().is_some_and(|f| f == "public_api.rs")
+            {
+                continue;
+            }
+            let s = std::fs::read_to_string(&p).unwrap();
+            if flat_code(&s).contains("feature=\"internal-test\"") {
+                bad.push(format!("{}: cfg(feature = \"internal-test\")", p.display()));
+            }
+            if s.contains("cfg(simdlz_internal)") {
+                users += 1;
+                let header: String = s
+                    .lines()
+                    .take_while(|l| l.starts_with("//!") || l.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !header.contains(cmd) && !readme.contains(cmd) {
+                    bad.push(format!(
+                        "{}: uses cfg(simdlz_internal) but neither its header nor \
+                         tests/README.md gives `{cmd} cargo test ...`",
+                        p.display()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(users > 0, "no test uses cfg(simdlz_internal): scan broken?");
+    assert!(bad.is_empty(), "R9:\n{}", bad.join("\n"));
+}
+
+/// The `///` and `//!` text of every source file, one entry per run of consecutive doc lines:
+/// (file, first line, text joined with spaces).
+fn doc_blocks() -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    for (p, src) in src_files() {
+        let file = p
+            .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+            .display()
+            .to_string();
+        let mut cur: Option<(usize, String)> = None;
+        for (i, l) in src.lines().enumerate() {
+            let t = l.trim_start();
+            let doc = t
+                .strip_prefix("//!")
+                .or_else(|| t.strip_prefix("///").filter(|_| !t.starts_with("////")));
+            match (doc, cur.as_mut()) {
+                (Some(d), Some((_, text))) => {
+                    text.push(' ');
+                    text.push_str(d.trim());
+                }
+                (Some(d), None) => cur = Some((i + 1, d.trim().to_string())),
+                (None, _) => {
+                    if let Some((at, text)) = cur.take() {
+                        out.push((file.clone(), at, text));
+                    }
+                }
+            }
+        }
+        if let Some((at, text)) = cur.take() {
+            out.push((file.clone(), at, text));
+        }
+    }
+    out
+}
+
+/// Removes the one allowed mention of FORMAT.md: "the block format is specified in FORMAT.md",
+/// optionally as a Markdown link (`[FORMAT.md](<relative path>)`), any case.
+fn drop_allowed_format_phrase(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let key = "block format is specified in";
+    let mut out = String::new();
+    let mut from = 0;
+    while let Some(k) = lower[from..].find(key) {
+        let at = from + k;
+        let Some(f) = lower[at..].find("format.md") else {
+            break;
+        };
+        let mut end = at + f + "format.md".len();
+        if lower[end..].starts_with("`") {
+            end += 1;
+        }
+        if lower[end..].starts_with("](") {
+            if let Some(c) = lower[end..].find(')') {
+                end += c + 1;
+            }
+        }
+        out.push_str(&text[from..at]);
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+fn word_at(s: &str, at: usize, len: usize) -> bool {
+    let b = s.as_bytes();
+    let before = at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
+    let after = at + len >= b.len() || !(b[at + len].is_ascii_alphanumeric());
+    before && after
+}
+
+/// R10: rustdoc text describes the crate, not its history: no DESIGN.md, no FORMAT.md section
+/// labels (`§`), no "option A", "freq3", POC labels (`zport`, `S3e`, `pocfinal`, `v14`, `v15`,
+/// any `poc…` word), "page" or Gluon. One phrase is allowed: "the block format is specified in
+/// FORMAT.md" (optionally a repository-relative link).
+#[test]
+fn rustdoc_has_no_design_history_labels() {
+    // (needle, whole word only)
+    const SUBSTR: &[&str] = &[
+        "design.md",
+        "format.md",
+        "§",
+        "freq3",
+        "zport",
+        "pocfinal",
+        "page",
+        "gluon",
+    ];
+    const WORDS: &[&str] = &["option a", "s3e", "v14", "v15"];
+    let mut bad = Vec::new();
+    let blocks = doc_blocks();
+    assert!(
+        blocks.len() > 20,
+        "doc scan found {} doc blocks: broken?",
+        blocks.len()
+    );
+    for (file, line, text) in blocks {
+        let t = drop_allowed_format_phrase(&text).to_lowercase();
+        let mut hits: Vec<String> = Vec::new();
+        for n in SUBSTR {
+            if t.contains(n) {
+                hits.push(n.to_string());
+            }
+        }
+        for n in WORDS {
+            let mut from = 0;
+            while let Some(k) = t[from..].find(n) {
+                let at = from + k;
+                if word_at(&t, at, n.len()) {
+                    hits.push(n.to_string());
+                    break;
+                }
+                from = at + n.len();
+            }
+        }
+        for (i, _) in t.match_indices("poc") {
+            let b = t.as_bytes();
+            if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+                hits.push("poc…".into());
+                break;
+            }
+        }
+        if !hits.is_empty() {
+            let snippet: String = text.chars().take(100).collect();
+            bad.push(format!("{file}:{line}: {hits:?} in `{snippet}`"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "R10: rustdoc text with design-history labels ({} doc blocks):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// The R10 scan's allowance works and its words match.
+#[test]
+fn rustdoc_scan_self_check() {
+    assert_eq!(
+        drop_allowed_format_phrase(
+            "x The block format is specified in [FORMAT.md](../FORMAT.md). y"
+        ),
+        "x The . y"
+    );
+    assert_eq!(
+        drop_allowed_format_phrase("the block format is specified in `FORMAT.md`"),
+        "the "
+    );
+    assert!(drop_allowed_format_phrase("see FORMAT.md §4").contains("FORMAT.md"));
+    assert!(word_at("use option a here", 4, 8));
+    assert!(!word_at("option and", 0, 8));
 }

@@ -68,6 +68,8 @@ pub enum Error {
     BadHeader,
     /// A reserved block type or encoding.
     UnsupportedBlockType(u8),
+    /// A reserved block type or encoding (replaces `UnsupportedBlockType`; skeleton).
+    Unsupported,
     /// Any other malformed section.
     Corrupt,
     /// A match before the start of the dictionary.
@@ -78,7 +80,6 @@ pub enum Error {
     #[cfg(feature = "frame")]
     BadMagic,
     /// Frame: an unknown frame version.
-    #[cfg(feature = "frame")]
     UnsupportedVersion(u8),
     /// Frame: the frame names a dictionary and none was given.
     #[cfg(feature = "frame")]
@@ -107,12 +108,12 @@ impl fmt::Display for Error {
             }
             Error::BadHeader => f.write_str("bad block header"),
             Error::UnsupportedBlockType(t) => write!(f, "unsupported block type or encoding {t}"),
+            Error::Unsupported => unimplemented!("R2 skeleton"),
             Error::Corrupt => f.write_str("corrupt block"),
             Error::BadOffset => f.write_str("match offset before the start of the dictionary"),
             Error::LengthMismatch => f.write_str("block does not decode to raw_len bytes"),
             #[cfg(feature = "frame")]
             Error::BadMagic => f.write_str("not a simdlz frame (bad magic)"),
-            #[cfg(feature = "frame")]
             Error::UnsupportedVersion(v) => write!(f, "unsupported frame version {v}"),
             #[cfg(feature = "frame")]
             Error::DictRequired => f.write_str("frame needs a dictionary"),
@@ -192,12 +193,17 @@ pub fn train_dictionary_with(samples: &[&[u8]], params: &TrainParams) -> Result<
 /// Trains a dictionary and builds its encoder index by replaying `samples` over it
 /// (DESIGN.md §7, option A, replay path). Encodes data like the samples better than
 /// [`EncoderDict::new`] of the same bytes.
-pub fn train_encoder_dictionary(
+pub fn train_encoder_dictionary(samples: &[&[u8]], max_size: usize) -> Result<EncoderDict, Error> {
+    train_encoder_dictionary_on(Kernels::detect(), samples, max_size, Level::Default)
+}
+
+/// Trains an encoder dictionary with explicit parameters (skeleton).
+pub fn train_encoder_dictionary_with(
     samples: &[&[u8]],
-    max_size: usize,
-    level: Level,
+    params: &TrainParams,
 ) -> Result<EncoderDict, Error> {
-    train_encoder_dictionary_on(Kernels::detect(), samples, max_size, level)
+    let _ = (samples, params);
+    unimplemented!("R6 skeleton")
 }
 
 fn train_encoder_dictionary_on(
@@ -230,6 +236,11 @@ impl Compressor {
     /// A context on `isa`; `Err(IsaUnavailable)` if this CPU cannot run it.
     pub fn with_isa(isa: Isa) -> Result<Compressor, Error> {
         Ok(Compressor::on(Kernels::for_isa(isa)?))
+    }
+    /// The context with the encoder configuration `level` (skeleton).
+    pub fn with_level(self, level: Level) -> Compressor {
+        let _ = level;
+        unimplemented!("R6 skeleton")
     }
     fn on(k: &'static Kernels) -> Compressor {
         Compressor {
@@ -502,6 +513,52 @@ impl DictDecompressor {
     }
 }
 
+// ------------------------------------------------------------------ skeletons (R3, R7)
+
+impl Dict {
+    /// The dictionary bytes of an encoder-dictionary blob of any version (skeleton).
+    pub fn from_encoder_blob(blob: &[u8]) -> Result<Dict, Error> {
+        let _ = blob;
+        unimplemented!("R3 skeleton")
+    }
+}
+
+impl Clone for Dict {
+    fn clone(&self) -> Dict {
+        unimplemented!("R7 skeleton")
+    }
+}
+
+impl fmt::Debug for Dict {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("R7 skeleton")
+    }
+}
+
+impl fmt::Debug for EncoderDict {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("R7 skeleton")
+    }
+}
+
+impl fmt::Debug for Compressor {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("R7 skeleton")
+    }
+}
+
+impl fmt::Debug for Decompressor {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("R7 skeleton")
+    }
+}
+
+impl fmt::Debug for DictDecompressor {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("R7 skeleton")
+    }
+}
+
 // ------------------------------------------------------------------ one-call convenience
 
 /// One-call compression and decompression without a dictionary. Each call builds a context
@@ -586,7 +643,8 @@ pub mod __internal {
     /// [`EncoderDict::new`] with the index built on `k` (freq3 is plain Rust on every set).
     pub fn encoder_dict(bytes: &[u8], level: Level, k: KernelSet) -> Result<EncoderDict, Error> {
         table(k)?;
-        EncoderDict::new(bytes, level)
+        let _ = level;
+        EncoderDict::new(bytes)
     }
     /// [`crate::train_encoder_dictionary`] with the replay index built on `k`.
     pub fn train_encoder_dictionary(

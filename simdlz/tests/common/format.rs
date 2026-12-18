@@ -42,7 +42,8 @@ pub enum MErr {
     EmptyInput,
     InputTooLarge,
     BadHeader,
-    UnsupportedBlockType(u8),
+    /// A reserved block type, literal encoding or offset width (review round 2, R2).
+    Unsupported,
     Corrupt,
     BadOffset,
     LengthMismatch,
@@ -174,7 +175,7 @@ pub fn model_decode(src: &[u8], dict: &[u8], raw_len: usize) -> Result<Vec<u8>, 
             return Ok(p.to_vec());
         }
         1 => {}
-        t => return Err(MErr::UnsupportedBlockType(t)),
+        _ => return Err(MErr::Unsupported),
     }
     // §1.4 sequence block
     if p.len() < 12 {
@@ -184,10 +185,10 @@ pub fn model_decode(src: &[u8], dict: &[u8], raw_len: usize) -> Result<Vec<u8>, 
     let n_seq = rd32(0);
     let n_lit = rd32(4);
     let (lit_enc, b9, b10, ow) = (p[8], p[9], p[10], p[11]);
-    if lit_enc > 1 {
-        return Err(MErr::UnsupportedBlockType(lit_enc));
+    if lit_enc > 1 || ow > 1 {
+        return Err(MErr::Unsupported);
     }
-    if b9 != 0 || b10 != 0 || ow > 1 {
+    if b9 != 0 || b10 != 0 {
         return Err(MErr::Corrupt);
     }
     if n_seq > raw_len / 5 || n_lit > raw_len {

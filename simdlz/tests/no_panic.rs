@@ -5,6 +5,9 @@
 //! - Bytes: random and hostile blocks into every decode entry on every ISA, compared with the
 //!   FORMAT.md §1 model (`Ok` exactly when the model accepts, with its bytes), and mutants of
 //!   valid blocks (hand-built, POC encoder blocks, random programs).
+//! - Read bounds (review round 2, R1): every block is decoded from the start of a buffer
+//!   followed by sentinel bytes, twice with two different sentinels; no result and no `dst`
+//!   (on `Ok` or `Err`) may differ between the two (`common::api::SentinelDecoders`).
 //!
 //! Seeds: `SIMDLZ_SEEDS` (default 1,500 per test), `SIMDLZ_SEED` replays one; every failure
 //! prints its seed.
@@ -13,13 +16,14 @@ mod common;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use common::api::{assert_matches_model, isas, mutate, seeds, Decoders, ALL_ISAS};
+use common::api::{assert_matches_model, isas, mutate, seeds, SentinelDecoders, ALL_ISAS};
 use common::format::{model_decode, plan, raw_block, reseal_len, seal};
 use common::golden::{self, spec_dict_bytes};
+use common::hostile;
 use common::inputs::{gen, Rng};
 use common::vectors::{self, dict_bytes, random_program};
 use simdlz::{
-    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, Level, TrainParams,
+    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, TrainParams,
     MAX_BLOCK_SIZE, MAX_DICT_SIZE,
 };
 
@@ -42,7 +46,7 @@ fn no_panic<T>(ctx: &str, f: impl FnOnce() -> T) -> T {
 #[test]
 fn compress_arguments() {
     let big = vec![7u8; MAX_BLOCK_SIZE + 1];
-    let ed = EncoderDict::new(b"some dictionary bytes", Level::Default).unwrap();
+    let ed = EncoderDict::new(b"some dictionary bytes").unwrap();
     for isa in isas() {
         let mut c = Compressor::with_isa(isa).unwrap();
         for dict in [None, Some(&ed)] {
@@ -176,14 +180,11 @@ fn decompress_arguments() {
 fn dictionary_arguments() {
     let big = vec![1u8; MAX_DICT_SIZE + 1];
     assert_eq!(Dict::new(&big).err(), Some(Error::DictTooLarge));
-    assert_eq!(
-        EncoderDict::new(&big, Level::Default).err(),
-        Some(Error::DictTooLarge)
-    );
+    assert_eq!(EncoderDict::new(&big).err(), Some(Error::DictTooLarge));
     assert!(Dict::new(&big[..MAX_DICT_SIZE]).is_ok());
-    assert!(EncoderDict::new(&big[..MAX_DICT_SIZE], Level::Default).is_ok());
+    assert!(EncoderDict::new(&big[..MAX_DICT_SIZE]).is_ok());
     assert!(Dict::new(&[]).is_ok());
-    assert!(EncoderDict::new(&[], Level::Default).is_ok());
+    assert!(EncoderDict::new(&[]).is_ok());
     let s = [&b"sample one, sample two"[..], b"another sample"];
     // max_size in 1..=MAX_DICT_SIZE (DESIGN.md §7). Which variant 0 and 65,536 give is not
     // named: InvalidParams or DictTooLarge.
@@ -193,7 +194,7 @@ fn dictionary_arguments() {
             matches!(e, Some(Error::InvalidParams) | Some(Error::DictTooLarge)),
             "train_dictionary max_size {m}: {e:?}"
         );
-        let e = simdlz::train_encoder_dictionary(&s, m, Level::Default).err();
+        let e = simdlz::train_encoder_dictionary(&s, m).err();
         assert!(
             matches!(e, Some(Error::InvalidParams) | Some(Error::DictTooLarge)),
             "train_encoder_dictionary max_size {m}: {e:?}"
@@ -270,7 +271,7 @@ fn trainer_hostile_samples() {
                 assert!(d.len() <= m, "{name}: {} bytes > max_size {m}", d.len());
             }
             let r = no_panic(&format!("train_encoder_dictionary {name} {m}"), || {
-                simdlz::train_encoder_dictionary(s, m, Level::Default)
+                simdlz::train_encoder_dictionary(s, m)
             });
             if let Ok(ed) = r {
                 assert!(ed.as_bytes().len() <= m);
@@ -315,7 +316,7 @@ fn random_bytes_into_every_decode_entry() {
         .iter()
         .map(|d| dict_bytes(d))
         .collect();
-    let mut ds: Vec<Decoders> = isas().into_iter().map(Decoders::new).collect();
+    let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
     for seed in seeds(1500) {
         let mut r = Rng::new(seed ^ 0xB10C);
         let len = match r.below(4) {
@@ -394,7 +395,7 @@ fn bases() -> Vec<(Vec<u8>, Vec<u8>, usize)> {
 fn mutants_into_every_decode_entry() {
     let bases = bases();
     assert!(bases.len() > 150);
-    let mut ds: Vec<Decoders> = isas().into_iter().map(Decoders::new).collect();
+    let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
     for seed in seeds(1500) {
         let mut r = Rng::new(seed ^ 0x3017);
         let k = r.below(bases.len() as u64) as usize;
@@ -438,7 +439,7 @@ fn every_byte_of_small_blocks() {
     }
     cases.push((raw_block(b"0123456789"), vec![], 10));
     assert_eq!(cases.len(), 6);
-    let mut ds: Vec<Decoders> = isas().into_iter().map(Decoders::new).collect();
+    let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
     for (ci, (b, dict, n)) in cases.iter().enumerate() {
         for i in 0..b.len() {
             for v in [0u8, 1, 0x80, 0xFF, b[i] ^ 0x10] {
@@ -463,10 +464,36 @@ fn every_byte_of_small_blocks() {
     }
 }
 
+/// Hand-assembled blocks of the overrun shape (literal lengths past `n_lit` inside a 4x batch,
+/// long escaped literal copies, both literal encodings and offset widths) into every decode
+/// entry on every ISA: no panic, the model's verdict, no read past `src` (R1).
+#[test]
+fn overrun_blocks_into_every_decode_entry() {
+    let dicts = [dict_bytes("none"), dict_bytes("one"), dict_bytes("small")];
+    let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
+    for seed in seeds(1500) {
+        let mut r = Rng::new(seed ^ 0x0E4D);
+        let (b, n) = hostile::overrun(&mut r);
+        let dict = &dicts[r.below(3) as usize];
+        let model = model_decode(&b, dict, n);
+        for d in ds.iter_mut() {
+            let ctx = format!(
+                "seed {seed} (overrun, {} B, raw_len {n}, dict {} B, {:?}); replay with \
+                 SIMDLZ_SEED={seed}",
+                b.len(),
+                dict.len(),
+                d.isa
+            );
+            let res = no_panic(&ctx, || d.run(&b, dict, n, false, &ctx));
+            assert_matches_model(&res, &model, &ctx);
+        }
+    }
+}
+
 /// Encoded-block round trip through hostile-but-valid inputs: never a panic in the encoder.
 #[test]
 fn encoder_never_panics_on_any_input() {
-    let ed = EncoderDict::new(&dict_bytes("synth64k"), Level::Default).unwrap();
+    let ed = EncoderDict::new(&dict_bytes("synth64k")).unwrap();
     let mut cs: Vec<Compressor> = isas()
         .into_iter()
         .map(|i| Compressor::with_isa(i).unwrap())

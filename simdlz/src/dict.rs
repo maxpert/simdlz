@@ -48,7 +48,8 @@ pub struct EncoderDict {
 impl EncoderDict {
     /// Builds the index from the dictionary bytes alone (`freq3`, DESIGN.md §7). Any bytes
     /// are a valid dictionary; `Err(DictTooLarge)` past [`MAX_DICT_SIZE`].
-    pub fn new(bytes: &[u8], level: Level) -> Result<EncoderDict, Error> {
+    pub fn new(bytes: &[u8]) -> Result<EncoderDict, Error> {
+        let level = Level::Default;
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }

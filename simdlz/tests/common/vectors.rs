@@ -309,13 +309,7 @@ pub fn d2() -> Vec<Vector> {
         let mut b = base.clone();
         b[0] = t;
         seal(&mut b);
-        v.push(err(
-            &format!("type-{t}"),
-            "none",
-            20,
-            b,
-            &[&format!("UnsupportedBlockType({t})")],
-        ));
+        v.push(err(&format!("type-{t}"), "none", 20, b, &["Unsupported"]));
     }
     // §1.1 limits on raw_len and on the block length.
     let raw20 = raw_block(&lits20);
@@ -385,7 +379,7 @@ pub fn d2() -> Vec<Vector> {
             "none",
             20,
             p.assemble(),
-            &[&format!("UnsupportedBlockType({x})")],
+            &["Unsupported"],
         ));
     }
     for x in [1u8, 2] {
@@ -396,11 +390,7 @@ pub fn d2() -> Vec<Vector> {
             "none",
             20,
             p.assemble(),
-            &[
-                &format!("UnsupportedBlockType({x})"),
-                "Corrupt",
-                "BadHeader",
-            ],
+            &["Unsupported", "Corrupt", "BadHeader"],
         ));
     }
     for x in [1u8, 255] {
@@ -422,11 +412,7 @@ pub fn d2() -> Vec<Vector> {
             "none",
             20,
             p.assemble(),
-            &[
-                &format!("UnsupportedBlockType({x})"),
-                "Corrupt",
-                "BadHeader",
-            ],
+            &["Unsupported"],
         ));
     }
     // §1.1 n_seq and n_lit limits, + 1 (the limits themselves are D1 vectors).

@@ -5,5 +5,6 @@
 pub mod api;
 pub mod format;
 pub mod golden;
+pub mod hostile;
 pub mod inputs;
 pub mod vectors;
