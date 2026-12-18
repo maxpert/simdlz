@@ -454,6 +454,9 @@ const ALLOWED: &[&str] = &[
     "dict_decompressor",
     "encoder_dict",
     "selftest",
+    "DecodePath",
+    "decompress_block_into_traced",
+    "dict_decompress_block_into_traced",
 ];
 
 #[derive(Debug, Default)]

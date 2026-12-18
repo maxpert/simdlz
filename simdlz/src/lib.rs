@@ -735,6 +735,40 @@ pub mod __internal {
         let _ = level;
         crate::train_encoder_dictionary_on(table(k)?, samples, &crate::TrainParams::new(max_size)?)
     }
+    /// The path a slice decode (`decompress_block_into`) took.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DecodePath {
+        /// Straight into `dst` with the padded loop (`dst` has at least
+        /// `decompressed_buffer_len(raw_len)` bytes).
+        PaddedDirect,
+        /// Exactly into `dst[..raw_len]` (`dst` shorter than `decompressed_buffer_len(raw_len)`).
+        Exact,
+        /// Behind the dictionary in the context's own buffer, then copied to `dst`.
+        DictCopy,
+    }
+    /// [`Decompressor::decompress_block_into`], also returning the path it took. Runs the same
+    /// code as the public entry (which is this with the path dropped), so a change to the path
+    /// choice shows here.
+    pub fn decompress_block_into_traced(
+        d: &mut Decompressor,
+        src: &[u8],
+        raw_len: usize,
+        dst: &mut [u8],
+    ) -> Result<(usize, DecodePath), Error> {
+        let _ = (d, src, raw_len, dst);
+        unimplemented!("decode-path probe")
+    }
+    /// [`DictDecompressor::decompress_block_into`], also returning the path it took (as
+    /// [`decompress_block_into_traced`]).
+    pub fn dict_decompress_block_into_traced(
+        d: &mut DictDecompressor,
+        src: &[u8],
+        raw_len: usize,
+        dst: &mut [u8],
+    ) -> Result<(usize, DecodePath), Error> {
+        let _ = (d, src, raw_len, dst);
+        unimplemented!("decode-path probe")
+    }
     /// Primitive self-test of `k` against scalar; the number of cases checked.
     pub fn selftest(k: KernelSet) -> Result<u64, String> {
         let t = table(k).map_err(|e| e.to_string())?;
