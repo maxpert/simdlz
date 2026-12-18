@@ -394,6 +394,7 @@ fn memory_is_bounded_as_designed() {
 }
 
 /// Allocations and reallocations of at least `at` bytes made by `f` on this thread.
+#[cfg(feature = "frame")]
 fn count_big<T>(at: usize, f: impl FnOnce() -> T) -> (T, u64) {
     BIG_AT.with(|c| c.set(at));
     let b = BIG.with(|c| c.get());
