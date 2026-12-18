@@ -9,3 +9,11 @@ exclude = ["tools/golden-gen"]
 edition = "2021"
 license = "MIT"
 authors = ["Zohaib Sibte Hassan"]
+
+# The speed-gate build of simdlz-bench (`--profile gate`): the POC's release settings, so the
+# frozen baseline (orig/) and the crate are compiled alike in one binary.
+[profile.gate]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = 1
