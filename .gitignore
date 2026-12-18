@@ -1,0 +1,4 @@
+/target
+/tools/golden-gen/poc/
+/tools/golden-gen/target/
+/tools/golden-gen/Cargo.lock

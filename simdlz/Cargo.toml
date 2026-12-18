@@ -1,0 +1,25 @@
+[package]
+name = "simdlz"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "LZ77-family block compressor for small blocks with an optional shared dictionary and run-time SIMD dispatch (NEON, SSE4.2, AVX2)"
+keywords = ["compression", "lz77", "simd", "dictionary"]
+categories = ["compression"]
+
+[features]
+default = ["std"]
+# Required in 0.1 (ISA detection, std::error::Error).
+std = []
+# simdlz::frame (FORMAT.md §2) and its pure-Rust XXH3 dependency.
+frame = ["dep:xxhash-rust"]
+# #[doc(hidden)] pub mod __internal for simdlz-bench and the differential tests. No semver promise.
+internal-test = []
+
+[dependencies]
+xxhash-rust = { version = "0.8", features = ["xxh3"], optional = true }
+
+[dev-dependencies]
+# Golden-vector digests (FORMAT.md §3) and frame vectors in the tests only.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
