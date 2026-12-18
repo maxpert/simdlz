@@ -200,11 +200,10 @@ impl EncoderDict {
         }
         // SAFETY: `build` is a kernel table entry, handed out only for an available level.
         let v = unsafe { build(bytes, prefix) };
-        let mut tab = empty_tab();
-        if v.len() != IX_SLOTS {
-            return Err(Error::Corrupt);
-        }
-        tab.copy_from_slice(&v);
+        let tab: Box<[u32; IX_SLOTS]> = v
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| Error::Corrupt)?;
         Ok(EncoderDict {
             d: padded(bytes),
             n: bytes.len(),
@@ -350,16 +349,19 @@ fn freq3(d: &[u8], n: usize) -> Box<[u32; IX_SLOTS]> {
     tab
 }
 
+/// Replay: probe every `RP_STEP`-th position, up to `RP_MAXC` chain entries, matches capped at
+/// `RP_LCAP` bytes, credited from `MM` bytes.
+const RP_STEP: usize = 16;
+const RP_MAXC: usize = 4;
+const RP_LCAP: usize = 64;
+const MM: usize = 5;
+
 /// Index replay: chains of the dictionary's 6-byte hashes; every 16th position of the training
 /// data `prefix` probes up to 4 chain entries and credits the longest match (>= 5, capped at
 /// 64) to its entry; each bucket keeps its most credited entry (the newest when none is).
 /// Called only through a level's entry point (`common` uses the level's compare).
 #[inline(always)]
 pub(crate) unsafe fn replay_impl<S: Simd>(dict: &[u8], prefix: &[u8]) -> Vec<u32> {
-    const RP_STEP: usize = 16;
-    const RP_MAXC: usize = 4;
-    const RP_LCAP: usize = 64;
-    const MM: usize = 5;
     let n = dict.len();
     let d = padded(dict);
     let mut tab = vec![u32::MAX; IX_SLOTS];
@@ -376,43 +378,17 @@ pub(crate) unsafe fn replay_impl<S: Simd>(dict: &[u8], prefix: &[u8]) -> Vec<u32
     }
     let mut score = vec![0u32; n];
     if prefix.len() > 16 {
-        let pl = prefix.len();
-        let pp = prefix.as_ptr();
-        let dpp = d.as_ptr();
-        let mut p = 0;
-        while p + 8 <= pl {
-            // SAFETY: p + 8 <= pl; chain entries ci <= n - 6 so dpp + ci + 4 is inside d
-            // (n + 64 bytes); common reads lim - 4 <= min(n - ci, pl - p) - 4 bytes past ci + 4
-            // and p + 4, inside d and prefix; head/next indexes are < IX_SLOTS / n.
-            unsafe {
-                let x = u64::from_le(core::ptr::read_unaligned(pp.add(p) as *const u64));
-                let mut c = *head.get_unchecked(bucket(x));
-                let (mut best, mut bc, mut cnt) = (0usize, NO, 0);
-                while c != NO && cnt < RP_MAXC {
-                    let ci = c as usize;
-                    if u32::from_le(core::ptr::read_unaligned(dpp.add(ci) as *const u32))
-                        == x as u32
-                    {
-                        let lim = RP_LCAP.min(n - ci).min(pl - p);
-                        let l = if lim > 4 {
-                            4 + common::<S>(dpp.add(ci + 4), pp.add(p + 4), lim - 4, lim - 4)
-                        } else {
-                            lim
-                        };
-                        if l > best {
-                            best = l;
-                            bc = c;
-                        }
-                    }
-                    c = *next.get_unchecked(ci);
-                    cnt += 1;
-                }
-                if best >= MM {
-                    let sc = score.get_unchecked_mut(bc as usize);
-                    *sc = sc.saturating_add(best as u32);
-                }
+        // A credit is at most RP_LCAP per probed position: below 2^32 in all, no score can
+        // overflow and the add needs no saturation.
+        let total = (prefix.len() / RP_STEP + 1).saturating_mul(RP_LCAP);
+        // SAFETY: as `replay_credit` requires: d is the padded copy of the n-byte `dict`,
+        // n >= 6, head/next/score as built above.
+        unsafe {
+            if total < u32::MAX as usize {
+                replay_credit::<S, false>(&d, n, prefix, &head, &next, &mut score);
+            } else {
+                replay_credit::<S, true>(&d, n, prefix, &head, &next, &mut score);
             }
-            p += RP_STEP;
         }
     }
     for b in 0..IX_SLOTS {
@@ -430,4 +406,63 @@ pub(crate) unsafe fn replay_impl<S: Simd>(dict: &[u8], prefix: &[u8]) -> Vec<u32
         }
     }
     tab
+}
+
+/// The probe pass of [`replay_impl`]: every `RP_STEP`-th position of `prefix` credits its
+/// longest chain match (>= `MM`) to that chain entry's score; `SAT` saturates the add (needed
+/// only when the credits could sum past `u32::MAX`).
+///
+/// # Safety
+/// `d` is `padded` of an `n`-byte dictionary, `n >= 6`; `head` has `IX_SLOTS` entries and
+/// `next` and `score` `n`, every chain entry `<= n - 6`; `common::<S>` is available.
+#[inline(always)]
+unsafe fn replay_credit<S: Simd, const SAT: bool>(
+    d: &[u8],
+    n: usize,
+    prefix: &[u8],
+    head: &[u16],
+    next: &[u16],
+    score: &mut [u32],
+) {
+    const NO: u16 = u16::MAX;
+    let pl = prefix.len();
+    let pp = prefix.as_ptr();
+    let dpp = d.as_ptr();
+    let mut p = 0;
+    while p + 8 <= pl {
+        // SAFETY: p + 8 <= pl; chain entries ci <= n - 6 so dpp + ci + 4 is inside d
+        // (n + 64 bytes); common reads lim - 4 <= min(n - ci, pl - p) - 4 bytes past ci + 4
+        // and p + 4, inside d and prefix; head/next indexes are < IX_SLOTS / n.
+        unsafe {
+            let x = u64::from_le(core::ptr::read_unaligned(pp.add(p) as *const u64));
+            let mut c = *head.get_unchecked(bucket(x));
+            let (mut best, mut bc, mut cnt) = (0usize, NO, 0);
+            while c != NO && cnt < RP_MAXC {
+                let ci = c as usize;
+                if u32::from_le(core::ptr::read_unaligned(dpp.add(ci) as *const u32)) == x as u32 {
+                    let lim = RP_LCAP.min(n - ci).min(pl - p);
+                    let l = if lim > 4 {
+                        4 + common::<S>(dpp.add(ci + 4), pp.add(p + 4), lim - 4, lim - 4)
+                    } else {
+                        lim
+                    };
+                    if l > best {
+                        best = l;
+                        bc = c;
+                    }
+                }
+                c = *next.get_unchecked(ci);
+                cnt += 1;
+            }
+            if best >= MM {
+                let sc = score.get_unchecked_mut(bc as usize);
+                *sc = if SAT {
+                    sc.saturating_add(best as u32)
+                } else {
+                    *sc + best as u32
+                };
+            }
+        }
+        p += RP_STEP;
+    }
 }

@@ -1,6 +1,8 @@
 //! Dictionary training (FastCover-like): segment 1024, k-mer 7, step 2, 2^16 counters, segments
 //! ordered by score. Plain Rust on every level: training is not a hot loop.
 
+use std::borrow::Cow;
+
 use crate::enc::hmul;
 use crate::{Error, MAX_BLOCK_SIZE, MAX_DICT_SIZE};
 
@@ -61,8 +63,11 @@ impl TrainParams {
 }
 
 /// The samples concatenated in order: training (and the index replay) runs over one contiguous
-/// buffer.
-pub(crate) fn concat(samples: &[&[u8]]) -> Vec<u8> {
+/// buffer. A single sample is borrowed, not copied.
+pub(crate) fn concat<'a>(samples: &[&'a [u8]]) -> Cow<'a, [u8]> {
+    if let [one] = samples {
+        return Cow::Borrowed(one);
+    }
     let total = samples
         .iter()
         .fold(0usize, |a, s| a.saturating_add(s.len()));
@@ -70,7 +75,57 @@ pub(crate) fn concat(samples: &[&[u8]]) -> Vec<u8> {
     for s in samples {
         v.extend_from_slice(s);
     }
-    v
+    Cow::Owned(v)
+}
+
+/// A window counter of the segment scan. The window holds at most `kd + 1` k-mers, so `u16`
+/// counters suffice unless `kd + 1` exceeds 65,535; `u16` halves the table (128 KiB instead of
+/// 256 KiB), which keeps the scan's random accesses in cache.
+trait WinCtr: Copy {
+    const ZERO: Self;
+    /// A zeroed table of `n` counters (allocated zeroed, not filled).
+    fn zeros(n: usize) -> Vec<Self>;
+    fn is_zero(self) -> bool;
+    fn inc(&mut self);
+    fn dec(&mut self);
+}
+
+impl WinCtr for u16 {
+    const ZERO: u16 = 0;
+    fn zeros(n: usize) -> Vec<u16> {
+        vec![0; n]
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+    #[inline(always)]
+    fn inc(&mut self) {
+        *self += 1;
+    }
+    #[inline(always)]
+    fn dec(&mut self) {
+        *self -= 1;
+    }
+}
+
+impl WinCtr for u32 {
+    const ZERO: u32 = 0;
+    fn zeros(n: usize) -> Vec<u32> {
+        vec![0; n]
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+    #[inline(always)]
+    fn inc(&mut self) {
+        *self += 1;
+    }
+    #[inline(always)]
+    fn dec(&mut self) {
+        *self -= 1;
+    }
 }
 
 #[inline(always)]
@@ -83,9 +138,10 @@ fn rd64(s: &[u8], i: usize) -> u64 {
 /// The trainer over the concatenated samples `s`: count k-mer frequencies (every `cstep`-th
 /// position), then per epoch pick the segment with the highest score of not-yet-used k-mers,
 /// until `size` bytes are chosen; the segments are emitted in ascending score order. Window
-/// counters are `u32` (a `u16` overflows for a 65,536-byte segment); frequency counters
-/// saturate. The segment is clamped to `size` (with at least one k-mer), so a dictionary smaller
-/// than the segment still trains.
+/// counters are `u16`, or `u32` when a window of `kd + 1` k-mers could overflow a `u16`;
+/// frequency counters saturate (unchecked when fewer than 2^32 positions are counted). The
+/// segment is clamped to `size` (with at least one k-mer), so a dictionary smaller than the
+/// segment still trains.
 pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
     let (size, d, cstep) = (c.size, c.d, c.cstep);
     let k = c.k.min(size.max(d));
@@ -96,17 +152,40 @@ pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
     let nd = s.len() - 8;
     let key = |i: usize| -> usize { (hmul(rd64(s, i), sh) >> (64 - F)) as usize };
     let mut freq = vec![0u32; 1 << F];
-    let mut i = 0;
-    while i < nd {
-        let f = &mut freq[key(i)];
-        *f = f.saturating_add(1);
-        i += cstep;
+    if nd / cstep < u32::MAX as usize {
+        // At most nd / cstep + 1 <= u32::MAX counts in all: no counter can overflow.
+        for i in (0..nd).step_by(cstep) {
+            freq[key(i)] += 1;
+        }
+    } else {
+        for i in (0..nd).step_by(cstep) {
+            let f = &mut freq[key(i)];
+            *f = f.saturating_add(1);
+        }
     }
+    let kd = k - d + 1;
+    if kd < u16::MAX as usize {
+        select::<u16>(s, &key, freq, c, k)
+    } else {
+        select::<u32>(s, &key, freq, c, k)
+    }
+}
+
+/// The segment selection and output of [`train`], with window counters of type `W`.
+fn select<W: WinCtr>(
+    s: &[u8],
+    key: &impl Fn(usize) -> usize,
+    mut freq: Vec<u32>,
+    c: &TrainParams,
+    k: usize,
+) -> Vec<u8> {
+    let (size, d) = (c.size, c.d);
+    let nd = s.len() - 8;
     let kd = k - d + 1;
     let epochs = (size / k).max(1);
     let esz = (nd / epochs).max(kd);
     let epochs = (nd / esz).max(1);
-    let mut segf = vec![0u32; 1 << F];
+    let mut segf = W::zeros(1 << F);
     let mut tail = size;
     let mut segs: Vec<(u64, usize, usize)> = vec![]; // score, begin, byte length
     let max_zero = 10.max(100.min(epochs >> 3));
@@ -126,14 +205,14 @@ pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
         let mut ws = start;
         for we in start..end {
             let h = key(we);
-            if segf[h] == 0 {
+            if segf[h].is_zero() {
                 score += freq[h] as u64;
             }
-            segf[h] += 1;
+            segf[h].inc();
             if we + 1 - ws > kd {
                 let h0 = key(ws);
-                segf[h0] -= 1;
-                if segf[h0] == 0 {
+                segf[h0].dec();
+                if segf[h0].is_zero() {
                     score -= freq[h0] as u64;
                 }
                 ws += 1;
@@ -143,7 +222,7 @@ pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
             }
         }
         for t in ws..end {
-            segf[key(t)] = 0;
+            segf[key(t)] = W::ZERO;
         }
         if best.0 == 0 {
             zero_run += 1;
@@ -171,4 +250,52 @@ pub(crate) fn train(s: &[u8], c: &TrainParams) -> Vec<u8> {
     }
     let cut = o.len().saturating_sub(size.min(MAX_DICT_SIZE));
     o[cut..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The trainer split at the window-counter width: `u16` and `u32` counters choose the same
+    /// dictionary, including at the largest window a `u16` holds (one k-mer repeated across a
+    /// full 65,535-byte segment), and the `u32` path trains when `u16` would overflow. Debug
+    /// builds check every counter add.
+    #[test]
+    fn window_counter_width() {
+        let zeros = vec![0u8; 4 * 65536 + 64];
+        let mut mixed = Vec::with_capacity(zeros.len());
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        while mixed.len() < zeros.len() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            mixed.push(b"abcdefgh"[(x % 8) as usize]);
+        }
+        for s in [&zeros, &mixed] {
+            for d in 1..=4 {
+                let c = TrainParams::new(MAX_DICT_SIZE)
+                    .unwrap()
+                    .segment(MAX_BLOCK_SIZE)
+                    .unwrap()
+                    .kmer(d)
+                    .unwrap();
+                let got = train(s, &c);
+                let k = c.k.min(c.size.max(c.d));
+                let nd = s.len() - 8;
+                let key = |i: usize| -> usize {
+                    (hmul(rd64(s, i), 64 - 8 * d as u32) >> (64 - F)) as usize
+                };
+                let mut freq = vec![0u32; 1 << F];
+                for i in (0..nd).step_by(c.cstep) {
+                    freq[key(i)] += 1;
+                }
+                let wide = select::<u32>(s, &key, freq.clone(), &c, k);
+                assert_eq!(got, wide, "d {d}");
+                if k - d + 1 < u16::MAX as usize {
+                    assert_eq!(select::<u16>(s, &key, freq, &c, k), wide, "d {d}");
+                }
+                assert!(!got.is_empty() && got.len() <= MAX_DICT_SIZE);
+            }
+        }
+    }
 }
