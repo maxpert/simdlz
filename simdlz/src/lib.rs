@@ -357,25 +357,44 @@ fn check_dst(raw_len: usize, dst: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Observer of the path a slice decode takes. The public entries pass `()`, whose hooks are
+/// empty and inline away; the hidden probe (`__internal::*_traced`, `--cfg simdlz_internal`)
+/// passes a recorder. One dispatch function serves both, so the probe sees the public choice.
+trait PathSink {
+    /// Straight into `dst` with the padded loop.
+    #[inline(always)]
+    fn padded_direct(&mut self) {}
+    /// Exactly into `dst[..n]`.
+    #[inline(always)]
+    fn exact(&mut self) {}
+    /// Behind the dictionary in the context's buffer, then copied.
+    #[inline(always)]
+    fn dict_copy(&mut self) {}
+}
+impl PathSink for () {}
+
 /// Decodes a block without a dictionary of `n` bytes (checked by [`check_dst`]) into `dst`:
 /// straight in `dst` with the padded loop of `decompress_block_append` when it has
 /// [`decompressed_buffer_len`]`(n)` bytes, otherwise exactly into `dst[..n]`. Writes nothing
 /// past `dst[..n + ZPAD]`.
 #[inline(always)]
-fn dec_slice(
+fn dec_slice<P: PathSink>(
     k: &'static Kernels,
     rle: &mut Vec<u8>,
     src: &[u8],
     n: usize,
     dst: &mut [u8],
+    path: &mut P,
 ) -> Result<(), Error> {
     // n <= dst.len() (check_dst): no underflow.
     if dst.len() - n >= ZPAD {
+        path.padded_direct();
         // SAFETY: the table's level is available; dst has n + ZPAD writable bytes, which is
         // all dec_append needs (it writes only below n + ZPAD, reads only bytes it wrote, and
         // checks every input bound).
         unsafe { (k.dec_append)(rle, src, n, dst.as_mut_ptr()) }
     } else {
+        path.exact();
         // SAFETY: the table's level is available; dec_exact writes and reads only inside
         // dst[..n] and checks every input bound.
         unsafe { (k.dec_exact)(rle, src, &mut dst[..n]) }
@@ -425,8 +444,19 @@ impl Decompressor {
         raw_len: usize,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
+        self.dispatch_into(src, raw_len, dst, &mut ())
+    }
+    /// [`Decompressor::decompress_block_into`], reporting its path to `path`.
+    #[inline(always)]
+    fn dispatch_into<P: PathSink>(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        dst: &mut [u8],
+        path: &mut P,
+    ) -> Result<usize, Error> {
         check_dst(raw_len, dst)?;
-        dec_slice(self.k, &mut self.rle, src, raw_len, dst)?;
+        dec_slice(self.k, &mut self.rle, src, raw_len, dst, path)?;
         Ok(raw_len)
     }
     /// Appends exactly `raw_len` decoded bytes to `out`. On error `out.len()` and its contents
@@ -548,7 +578,7 @@ impl DictDecompressor {
         Ok(())
     }
     /// Switches to another dictionary: one copy of it. Does not allocate when the buffer holds
-    /// the new dictionary and the largest block reserved or seen.
+    /// the new dictionary and the largest block reserved, or seen by a dictionary decode.
     pub fn rebind(&mut self, dict: &Dict) {
         self.place(dict.as_bytes());
     }
@@ -562,13 +592,25 @@ impl DictDecompressor {
         raw_len: usize,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
+        self.dispatch_into(src, raw_len, dst, &mut ())
+    }
+    /// [`DictDecompressor::decompress_block_into`], reporting its path to `path`.
+    #[inline(always)]
+    fn dispatch_into<P: PathSink>(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        dst: &mut [u8],
+        path: &mut P,
+    ) -> Result<usize, Error> {
         check_dst(raw_len, dst)?;
         if self.dn == 0 {
-            dec_slice(self.k, &mut self.rle, src, raw_len, dst)?;
+            dec_slice(self.k, &mut self.rle, src, raw_len, dst, path)?;
             return Ok(raw_len);
         }
         // With a dictionary the block decodes behind it in the context's own buffer, then is
         // copied to dst[..raw_len] (a padded dst gains nothing: the copy is exact).
+        path.dict_copy();
         self.ensure(raw_len);
         let (lead, dn) = (self.lead, self.dn);
         // SAFETY: the table's level is available; buf[lead..] holds the dictionary then at least
@@ -674,7 +716,9 @@ pub mod block {
 #[doc(hidden)]
 pub mod __internal {
     use crate::simd::Kernels;
-    use crate::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, Level};
+    use crate::{
+        Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, Level, PathSink,
+    };
 
     /// A kernel set: one ISA's primitives, or the scalar primitives driven through the AVX2
     /// level's control flow (`scalar_w32`).
@@ -755,8 +799,9 @@ pub mod __internal {
         raw_len: usize,
         dst: &mut [u8],
     ) -> Result<(usize, DecodePath), Error> {
-        let _ = (d, src, raw_len, dst);
-        unimplemented!("decode-path probe")
+        let mut p = Trace(None);
+        let n = d.dispatch_into(src, raw_len, dst, &mut p)?;
+        Ok((n, p.path()))
     }
     /// [`DictDecompressor::decompress_block_into`], also returning the path it took (as
     /// [`decompress_block_into_traced`]).
@@ -766,8 +811,35 @@ pub mod __internal {
         raw_len: usize,
         dst: &mut [u8],
     ) -> Result<(usize, DecodePath), Error> {
-        let _ = (d, src, raw_len, dst);
-        unimplemented!("decode-path probe")
+        let mut p = Trace(None);
+        let n = d.dispatch_into(src, raw_len, dst, &mut p)?;
+        Ok((n, p.path()))
+    }
+    /// Records the one path a decode took.
+    struct Trace(Option<DecodePath>);
+    impl Trace {
+        fn set(&mut self, p: DecodePath) {
+            assert!(
+                self.0.is_none(),
+                "two decode paths: {:?} then {p:?}",
+                self.0
+            );
+            self.0 = Some(p);
+        }
+        fn path(self) -> DecodePath {
+            self.0.expect("a successful decode reports its path")
+        }
+    }
+    impl PathSink for Trace {
+        fn padded_direct(&mut self) {
+            self.set(DecodePath::PaddedDirect);
+        }
+        fn exact(&mut self) {
+            self.set(DecodePath::Exact);
+        }
+        fn dict_copy(&mut self) {
+            self.set(DecodePath::DictCopy);
+        }
     }
     /// Primitive self-test of `k` against scalar; the number of cases checked.
     pub fn selftest(k: KernelSet) -> Result<u64, String> {
