@@ -75,6 +75,18 @@ pub(crate) const PLAIN_CAP: bool = cfg!(target_arch = "aarch64");
 /// call inside is 0.99x (SSE4.2) and 0.93x (scalar) of the call after; on aarch64 (counters)
 /// it is 1.02x (NEON) and 1.04x (scalar).
 pub(crate) const EXACT_SEQ_IN_LOOP: bool = cfg!(target_arch = "x86_64");
+/// x86 `MODE_UNINIT` in-output offsets 2..=31: the byte-by-byte copy is inlined as a cold loop
+/// instead of called. On x86-64 a value live across a call needs one of the six callee-saved
+/// registers, and the batch keeps more than six live: with the 17 call sites in the loop the
+/// batch spilled the offsets word, the offset cursor and the sequence count. Measured on Ivy
+/// Bridge (`simdlz-gate counters`, P3-append-hot geomean crate / POC instructions): SSE4.2
+/// 1.057 -> 1.040, scalar 1.061 -> 1.017. aarch64 (ten callee-saved registers) keeps the call.
+pub(crate) const INLINE_OVERLAP_BYTES: bool = cfg!(target_arch = "x86_64");
+/// x86 `MODE_UNINIT`: the 4x batch room test compares against the precomputed bound, as the
+/// other modes do, instead of recomputing the distance (aarch64 keeps the distance form, one
+/// value fewer live). On top of `INLINE_OVERLAP_BYTES`, on Ivy Bridge (P3-append-hot geomean
+/// crate / POC): SSE4.2 instructions 1.040 -> 1.011, cycles 1.046 -> 1.024.
+pub(crate) const UNINIT_ROOM_BOUND: bool = cfg!(target_arch = "x86_64");
 
 impl Kernels {
     /// The table of `isa`, if this CPU runs it.
@@ -131,6 +143,14 @@ pub(crate) fn is_available(isa: Isa) -> bool {
 pub(crate) trait Simd: Copy + 'static {
     /// Width of [`Simd::mismatch_w`]: 16, or 32 for AVX2.
     const CMP_W: usize;
+    /// Decode loop shape (x86 tuning; the aarch64 levels keep the defaults): bit `1 << MODE`
+    /// (`dec::MODE_*`) set bounds that mode's SAFE 4x batch loop (offsets checked) by the token
+    /// end pointer instead of a sequence count, which frees the count's register (or its stack
+    /// slot and the reload) across the batch. Same bytes, same checks. Per level and mode
+    /// because Ivy Bridge measured it both ways (see the level impls).
+    const DEC_TOKEN_END_SAFE: u8 = 0;
+    /// As `DEC_TOKEN_END_SAFE`, for the FAST 4x loop (offsets past the floor check).
+    const DEC_TOKEN_END_FAST: u8 = 0;
     /// Index of the first `i < CMP_W` with `a[i] != b[i]`, or `CMP_W` if all equal.
     /// Reads `CMP_W` bytes from each.
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize;

@@ -7,6 +7,17 @@ use crate::{Error, Isa};
 #[derive(Clone, Copy)]
 pub(crate) struct Scalar;
 
+/// The scalar level's `Simd::DEC_TOKEN_END_SAFE` and `_FAST`: on x86 `MODE_PAD` and
+/// `MODE_UNINIT`, both 4x loops; none on aarch64. Ivy Bridge, crate / POC cycles, worst cell:
+/// P1-into-hot 1.08 -> 1.01, P2-ref 1.05 -> 1.02, P3-append-hot 1.04 -> 1.01 (with
+/// `INLINE_OVERLAP_BYTES` and `UNINIT_ROOM_BOUND`). `MODE_EXACT` keeps the count (the token
+/// end measured 1.011 -> 1.014 instructions there).
+const DEC_TOKEN_END_SCALAR: u8 = if cfg!(target_arch = "x86_64") {
+    0b011
+} else {
+    0
+};
+
 mod e {
     use super::Scalar;
     crate::simd::level_entries!(Scalar);
@@ -16,6 +27,8 @@ pub(crate) static KERNELS: Kernels = kernels_of!(Isa::Scalar, e);
 
 impl Simd for Scalar {
     const CMP_W: usize = 16;
+    const DEC_TOKEN_END_SAFE: u8 = DEC_TOKEN_END_SCALAR;
+    const DEC_TOKEN_END_FAST: u8 = DEC_TOKEN_END_SCALAR;
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
         // SAFETY: the caller guarantees 16 readable bytes at a and b.

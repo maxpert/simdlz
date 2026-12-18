@@ -41,6 +41,11 @@ pub(crate) static AVX2: Kernels = kernels_of!(Isa::Avx2, avx2);
 
 impl Simd for Sse42 {
     const CMP_W: usize = 16;
+    // DEC_TOKEN_END_SAFE / _FAST: none. Measured on Ivy Bridge (crate / POC cycles): in
+    // MODE_UNINIT the token end cost 3% (P3-append-hot geomean 1.02 -> 1.05); in MODE_PAD's FAST
+    // loop 1-3% on the 64 KiB dictionary cells; in MODE_PAD's SAFE loop alone it moved single
+    // cells by +-2% between builds with no net gain (P1-into-hot / P2-ref geomean 0.99 / 0.99
+    // either way). AVX2 takes the SSE4.2 choice (no AVX2 machine measured).
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
         // SAFETY: the caller guarantees 16 readable bytes at a and b; loadu has no alignment

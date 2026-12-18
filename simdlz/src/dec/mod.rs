@@ -30,7 +30,9 @@ use core::ptr;
 
 pub(crate) use crate::format::Spl;
 use crate::format::{block, check_tail, parse_spl, Block};
-use crate::simd::{Simd, EXACT_SEQ_IN_LOOP, PLAIN_CAP, SIMD_COPY_OUT};
+use crate::simd::{
+    Simd, EXACT_SEQ_IN_LOOP, INLINE_OVERLAP_BYTES, PLAIN_CAP, SIMD_COPY_OUT, UNINIT_ROOM_BOUND,
+};
 use crate::Error;
 
 /// Working room past `n` the pad modes write into (`decompressed_buffer_len` is `n + ZPAD`).
@@ -166,6 +168,23 @@ unsafe fn overlap_bytes(d: *mut u8, off: usize, ml: usize) {
     }
 }
 
+/// `MODE_UNINIT`'s overlapping match: `overlap_bytes` as a call, or with
+/// `INLINE_OVERLAP_BYTES` (x86) the same loop inlined as a cold path.
+#[inline(always)]
+unsafe fn overlap_uninit(d: *mut u8, off: usize, ml: usize) {
+    // SAFETY: as overlap_bytes.
+    unsafe {
+        if INLINE_OVERLAP_BYTES {
+            cold_path();
+            for i in 0..ml {
+                *d.add(i) = *d.add(i).sub(off);
+            }
+        } else {
+            overlap_bytes(d, off, ml);
+        }
+    }
+}
+
 /// zxc_decode_copy_match (any ml).
 #[inline(always)]
 unsafe fn copy_match<S: Simd, const MODE: u8>(d: *mut u8, off: usize, ml: usize) {
@@ -176,7 +195,7 @@ unsafe fn copy_match<S: Simd, const MODE: u8>(d: *mut u8, off: usize, ml: usize)
         } else if off == 1 {
             fill_run::<S>(d, *d.sub(1), ml);
         } else if MODE == MODE_UNINIT {
-            overlap_bytes(d, off, ml);
+            overlap_uninit(d, off, ml);
         } else {
             S::overlap_run32(d, off, ml);
         }
@@ -195,7 +214,7 @@ unsafe fn copy_match_short<S: Simd, const MODE: u8>(d: *mut u8, off: usize, ml: 
             cold_path();
             fill_run::<S>(d, *d.sub(1), ml);
         } else if MODE == MODE_UNINIT {
-            overlap_bytes(d, off, ml);
+            overlap_uninit(d, off, ml);
         } else {
             cold_path();
             S::overlap_short(d, off, ml);
@@ -382,15 +401,15 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
             dst
         };
         // Room for a 4x batch at d (d <= d_end always holds). MODE_PAD and MODE_EXACT compare
-        // against the precomputed bound; MODE_UNINIT recomputes the distance each batch, which
-        // keeps one value fewer live across the loop (on x86 that form cuts MODE_UNINIT
-        // instructions and costs MODE_PAD 2%). MODE_EXACT measured best with the bound plus the
+        // against the precomputed bound; on aarch64 MODE_UNINIT recomputes the distance each
+        // batch, which keeps one value fewer live across the loop (x86 MODE_UNINIT takes the
+        // bound: see UNINIT_ROOM_BOUND). MODE_EXACT measured best with the bound plus the
         // peeled literal copy (`lit_copy32`) on every level (P4-exact crate instructions per
         // block against the distance form with `wild_copy32`: NEON 0.96x, aarch64 scalar 0.98x,
         // x86 SSE4.2 0.94x and scalar 0.93x with EXACT_SEQ_IN_LOOP); the bound alone cost NEON
         // 1.8%.
         let room4 = |d: *mut u8| {
-            if MODE != MODE_UNINIT {
+            if MODE != MODE_UNINIT || UNINIT_ROOM_BOUND {
                 d < d_end_safe
             } else {
                 d_end as usize - d as usize > MARGIN_4X
@@ -401,6 +420,27 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         let d_bounds = if span >= cap { d_end } else { dst.add(span) };
         let ow: usize = if OFF8 { 1 } else { 2 };
         let mut n_seq = s.n_seq;
+        // A 4x loop whose mode bit is set in S::DEC_TOKEN_END_SAFE / _FAST tests the token
+        // cursor against the token end and leaves n_seq alone; n_seq is rederived after it
+        // (every batch and every failed reserve leaves t_ptr at the next sequence to decode).
+        let tok_safe = S::DEC_TOKEN_END_SAFE & (1 << MODE) != 0;
+        let tok_fast = S::DEC_TOKEN_END_FAST & (1 << MODE) != 0;
+        // One past the token section (parse_spl splits exactly n_seq tokens off).
+        let t_end = t_ptr.add(s.n_seq);
+        let more4_safe = |t: *const u8, n: usize| {
+            if tok_safe {
+                t_end as usize - t as usize >= 4
+            } else {
+                n >= 4
+            }
+        };
+        let more4_fast = |t: *const u8, n: usize| {
+            if tok_fast {
+                t_end as usize - t as usize >= 4
+            } else {
+                n >= 4
+            }
+        };
         // MODE_EXACT: the sequence whose reserve failed (literals still to copy, match length,
         // offset), decoded by seq_exact after the loop, unless EXACT_SEQ_IN_LOOP (x86) decodes
         // it at the failed reserve. On aarch64 keeping that call out of the loop body keeps the
@@ -432,7 +472,9 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                         }
                         t_ptr = t_ptr.sub($nrem);
                         o_ptr = o_ptr.sub($nrem * ow);
-                        n_seq -= $k + 1;
+                        if !(if $safe { tok_safe } else { tok_fast }) {
+                            n_seq -= $k + 1;
+                        }
                         break $lb false;
                     }
                     lit_copy32::<S, MODE>(d_ptr, l_ptr, ll);
@@ -455,7 +497,9 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                         }
                         t_ptr = t_ptr.sub($nrem);
                         o_ptr = o_ptr.sub($nrem * ow);
-                        n_seq -= $k + 1;
+                        if !(if $safe { tok_safe } else { tok_fast }) {
+                            n_seq -= $k + 1;
+                        }
                         break $lb false;
                     }
                     ml += MIN_ML;
@@ -527,7 +571,9 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                     $safe,
                     $lb
                 );
-                n_seq -= 4;
+                if !(if $safe { tok_safe } else { tok_fast }) {
+                    n_seq -= 4;
+                }
             }};
         }
 
@@ -536,7 +582,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         // loops; seq_exact checks the offset) and leaves the rest of the block to the 1x and
         // exact loops.
         let mut tail = false;
-        while n_seq >= 4 && room4(d_ptr) && l_ptr < l_stop && d_ptr < d_bounds {
+        while more4_safe(t_ptr, n_seq) && room4(d_ptr) && l_ptr < l_stop && d_ptr < d_bounds {
             let ok = 'b: {
                 batch!(true, 'b);
                 true
@@ -546,8 +592,11 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                 break;
             }
         }
+        if tok_safe && !tok_fast {
+            n_seq = t_end as usize - t_ptr as usize;
+        }
         // FAST loop: no encodable offset reaches below d_floor.
-        while !tail && n_seq >= 4 && room4(d_ptr) && l_ptr < l_stop {
+        while !tail && more4_fast(t_ptr, n_seq) && room4(d_ptr) && l_ptr < l_stop {
             let ok = 'f: {
                 batch!(false, 'f);
                 true
@@ -556,6 +605,9 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
                 tail = true;
                 break;
             }
+        }
+        if tok_fast {
+            n_seq = t_end as usize - t_ptr as usize;
         }
         if exact && tail && !EXACT_SEQ_IN_LOOP {
             let (ll, ml, off) = pend;
