@@ -90,44 +90,49 @@ The tests refer to these guarantees by number.
 
 ## 4. Benchmarks
 
-`simdlz-bench` measures the crate against two C libraries and against a frozen Rust copy of the codec, which serves
-as a baseline for detecting regressions. It needs a C compiler and is not published.
+`simdlz-bench` compares simdlz with three C libraries: LZ4 1.10 at level 1, zstd at level 1 and ZXC at level 3, each
+writing its own format. It uses only the public API of simdlz. It needs a C compiler and is not published.
 
-It reads its data from the directory named by `SIMDLZ_DATA`:
+**Data.** It reads six files from the directory named by `SIMDLZ_DATA`:
 
 - `silesia/dickens`, `silesia/xml`, `silesia/nci`, `silesia/osdb` and `silesia/samba`, from the
   [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia);
-- `gh.jsonl`, at least the first 8 MiB of the uncompressed [GH Archive](https://www.gharchive.org/) file for the hour
+- `gh.jsonl`, the first 8 MiB of the uncompressed [GH Archive](https://www.gharchive.org/) file for the hour
   `2024-01-01-12`.
 
 ```sh
-RUSTFLAGS="--cfg simdlz_internal" cargo build -p simdlz-bench --profile gate
-SIMDLZ_DATA=<dir> target/gate/simdlz-gate check   # check the output and print compression ratios; no timing
-SIMDLZ_DATA=<dir> target/gate/simdlz-gate gates   # measure speed
+mkdir -p data/silesia
+curl -fL -o silesia.zip https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
+unzip silesia.zip dickens nci osdb samba xml -d data/silesia
+curl -fL https://data.gharchive.org/2024-01-01-12.json.gz | gunzip | head -c 8388608 > data/gh.jsonl
 ```
 
-**Method.** Each file provides 4 MiB of training data and up to 4 MiB of test data, cut into 4 KiB blocks.
-Dictionaries are 0, 16,384 and 65,535 bytes. Each measurement runs 31 times, and the first run is discarded. Every
-run times both sides, and the result is the median of the per-run ratios. Everything runs on one thread.
+**Running it.**
 
-**C libraries.** For decompression, ZXC decodes the same blocks as simdlz. For compression, LZ4 uses its own
-dictionary of the same size, trained with zstd's dictionary builder. The last column of the output is simdlz's time
-divided by the C library's. LZ4 goes through its dictionary interface here even without a dictionary, which is slower
-than its plain functions, so do not quote those figures. The README's comparison with LZ4 uses the plain functions.
+```sh
+SIMDLZ_DATA=data cargo run -p simdlz-bench --release                  # 4 KiB blocks, 31 passes
+SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block size, passes
+```
 
-**Regression baseline.** The benchmark names each comparison with the baseline as follows. The crate must not be
-slower than the baseline, and for P6 to P8 it must also produce identical output.
+The workspace's release profile uses fat LTO and one codegen unit. For each data set and codec, and then as a geometric
+mean over the data sets, it prints the compressed size as a fraction of the input and the speed of compression and
+decompression in MB/s. The README's tables come from the rows for simdlz and LZ4: 31 passes for 4 KiB blocks, 11 for
+other block sizes.
 
-| Name | Measures |
-|---|---|
-| P1 | `DictDecompressor::decompress_block_into` with a dictionary |
-| P2 | `DictDecompressor::decompress_block_ref` |
-| P3 | `Decompressor::decompress_block_append` |
-| P4 | `Decompressor::decompress_block_into`, padded destination. `P4-exact` uses a destination of exactly `raw_len` bytes and has no limit |
-| P5 | `block::decompress` and `block::decompress_into` |
-| P6 | Compression with a dictionary |
-| P7 | Compression without a dictionary, including `block::compress` and `block::compress_into` |
-| P8 | `train_encoder_dictionary` |
+**Method.** Of the first 8 MiB of each file, 4 MiB train the dictionaries and the rest is the test data, cut into
+independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
+passes. Each one compresses and then decompresses all blocks with each codec in turn, starting with a different codec
+every time. The first pass is discarded, and each figure is the median of the others. Everything runs on one thread.
+
+**Codecs.** Dictionaries hold at most 65,535 bytes.
+
+| Rows | Library calls | Dictionary |
+|---|---|---|
+| `simdlz`, `simdlz+dict` | `Compressor`, `Decompressor` and `DictDecompressor` | simdlz's trainer |
+| `lz4` | `LZ4_compress_fast_extState`, `LZ4_decompress_safe` | none |
+| `lz4+dict` | The stream interface with an attached dictionary, `LZ4_decompress_safe_usingDict` | The content of one from zstd's builder, since LZ4 has no trainer |
+| `zstd`, `zstd+dict` | Contexts that are reused, one frame per block, without the content size and dictionary ID | zstd's builder |
+| `zxc`, `zxc+dict` | The block interface, without checksums | ZXC's trainer |
 
 ## 5. Instruction sets
 
