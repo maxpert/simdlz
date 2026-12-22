@@ -1,5 +1,6 @@
-//! The frozen POC crate (`pocx86tune/simdlz`, the baseline of every gate, DESIGN.md §4), copied
-//! verbatim except for module paths (`crate::x` -> `crate::orig::x`). Do not edit.
+//! The frozen reference crate: an earlier implementation of the same codec and the baseline of
+//! every gate (DESIGN.md §4). The code is a verbatim copy except for module paths (`crate::x` ->
+//! `crate::orig::x`). Do not change the code.
 #![allow(clippy::all, dead_code, unused_imports, unreachable_pub)]
 
 pub mod blk;

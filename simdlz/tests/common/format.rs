@@ -42,7 +42,7 @@ pub enum MErr {
     EmptyInput,
     InputTooLarge,
     BadHeader,
-    /// A reserved block type, literal encoding or offset width (review round 2, R2).
+    /// A reserved block type, literal encoding or offset width.
     Unsupported,
     Corrupt,
     BadOffset,

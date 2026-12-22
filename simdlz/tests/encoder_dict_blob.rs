@@ -1,4 +1,4 @@
-//! The encoder-dictionary blob (FORMAT.md §4, added by the S1 implementer): round trip, and
+//! The encoder-dictionary blob (FORMAT.md §4): round trip, and
 //! hostile blobs. A damaged blob is an error; a blob with a *valid checksum* but a hostile index
 //! is an error too (every slot is checked against the dictionary bytes), and the only hostile
 //! indexes that load are made of valid slots, which are harmless: the encoder still writes
@@ -7,11 +7,11 @@
 //! Layout used here (FORMAT.md §4): magic (4) | version | level | index bits | reserved |
 //! dict_len u32 | dictionary | 2^14 slots u32 LE | XXH3-64 (seed 0) of everything before it.
 //!
-//! Review round 2:
-//! - R2: an unknown blob version is `UnsupportedVersion`, not corruption (the version is read
+//! Versions:
+//! - an unknown blob version is `UnsupportedVersion`, not corruption (the version is read
 //!   before the checksum, FORMAT.md §4); an unknown level or `index_bits` under a valid checksum
 //!   is `UnsupportedVersion` too.
-//! - R3: the prefix (magic, version, level, index bits, reserved, `dict_len`, dictionary) is the
+//! - the prefix (magic, version, level, index bits, reserved, `dict_len`, dictionary) is the
 //!   same in every version, and `Dict::from_encoder_blob` returns the dictionary of any version,
 //!   so a blob from a newer release never locks a user out of decoding.
 //!

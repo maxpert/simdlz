@@ -1,9 +1,5 @@
-//! Encoder: POC S3e combined (`h8,skb,kp,ix=s4k,rep,b14,rs16,rm4`) + `pg` page-sized
-//! scratch + shared read-only dictionary index (built by the lean replay, equal tables).
-//!
-//! Extracted from pocmem `s3enc.rs` / `senc.rs` with the flag set fixed (H8 | SKB | KP, L = 1,
-//! index IxS4K<16, 14>, no split, no gate, no BVAR, no P16). Plain Rust, generic over the
-//! level's [`Simd`] primitives, which are used in exactly four places:
+//! Encoder: page-sized scratch and a shared read-only dictionary index (built by replaying the
+//! training data). Plain Rust, generic over the level's [`Simd`] primitives, which are used in exactly four places:
 //! `common` (match length: `mismatch_w`), `copy_lits` (`copy16`), the off8 narrowing
 //! (`narrow_u16`) and the RLE prefilter (`run4_count`). Everything else (hashing, probing,
 //! parsing, varints, the block wrapper, RLE encoding, the index build) is shared scalar code.
@@ -116,7 +112,7 @@ impl DictIndex {
     pub fn dict(&self) -> &[u8] {
         &self.d[..self.n]
     }
-    /// pocmem `IxS4::replay_lean` with hl 6, bits 14, step 16, maxc 4, lcap 64, score_len.
+    /// Index replay with hash length 6, bits 14, step 16, maxc 4, lcap 64, score_len.
     #[inline(always)]
     pub(crate) unsafe fn build_impl<S: Simd>(dict: &[u8], prefix: &[u8]) -> DictIndex {
         let n = dict.len();
@@ -192,7 +188,7 @@ impl DictIndex {
         DictIndex { d, n, tab }
     }
 
-    /// x86-tune E1: the tag half of [`DictIndex::probe`]: (tag equal, slot position).
+    /// The tag half of [`DictIndex::probe`]: (tag equal, slot position).
     #[inline(always)]
     unsafe fn probe_tag(&self, x: u64) -> (bool, usize) {
         let h = hmul(x, IX_HSH);
@@ -201,7 +197,7 @@ impl DictIndex {
         let tag = ((h >> (64 - IX_BITS - 16)) & 0xFFFF) as u32;
         ((slot >> 16) == tag, (slot & 0xFFFF) as usize)
     }
-    /// x86-tune E1: the range half of [`DictIndex::probe`].
+    /// The range half of [`DictIndex::probe`].
     #[inline(always)]
     fn probe_rest(&self, pos: usize, ip: usize) -> bool {
         let n = self.n;
@@ -267,7 +263,7 @@ impl Encoder {
     pub fn with_kernels(k: &'static Kernels, page_max: usize) -> Self {
         Encoder { k, f: k.encode, s: EncScratch::for_page(page_max) }
     }
-    /// x86-tune POC: encoder variant `v` (0 = the default entry) of a level.
+    /// Encoder variant `v` (0 = the default entry) of a level.
     #[doc(hidden)]
     pub fn with_variant(level: SimdLevel, page_max: usize, v: u32) -> Result<Self, SimdError> {
         let k = Kernels::for_level(level)?;
@@ -317,8 +313,8 @@ unsafe fn put_varint(e: *mut u8, v: usize) -> *mut u8 {
     }
 }
 
-/// Copy `n` literal bytes; 16-byte vector copies when the source can be over-read safely
-/// (`senc::copy_lits` with D_COPY). The destination has >= 16 bytes of slack (out reserve).
+/// Copy `n` literal bytes; 16-byte vector copies when the source can be over-read safely.
+/// The destination has >= 16 bytes of slack (out reserve).
 #[inline(always)]
 unsafe fn copy_lits<S: Simd>(dst: *mut u8, s: *const u8, n: usize, src_room: usize) {
     // SAFETY: n + 16 <= src_room bounds the over-read; the out buffer holds len + 128.
@@ -392,7 +388,7 @@ struct Probe {
     pos: usize,
 }
 
-/// x86-tune E1: page probe + dictionary tag only; `okd` here is the tag test, completed by
+/// Page probe + dictionary tag only; `okd` here is the tag test, completed by
 /// `DictIndex::probe_rest` only when `okp | tag` (same decisions as `probe_at`).
 #[inline(always)]
 unsafe fn probe_at_lazy(s: &St, ix: &DictIndex, ip: usize) -> Probe {
@@ -457,7 +453,7 @@ unsafe fn ext_dict<S: Simd>(dp: *const u8, sp: *const u8, n: usize, r: usize, p:
 
 #[inline(always)]
 unsafe fn extend_emit<S: Simd>(s: &mut St, ix: &DictIndex, em: &mut Em, ip: usize, pr: &Probe) -> bool {
-    // SAFETY: as s3enc::extend_emit; p < limit so lim = len - p >= 9.
+    // SAFETY: p < limit so lim = len - p >= 9.
     unsafe {
         let n = ix.n;
         let dp = ix.d.as_ptr();
@@ -509,7 +505,7 @@ unsafe fn extend_emit<S: Simd>(s: &mut St, ix: &DictIndex, em: &mut Em, ip: usiz
     }
 }
 
-/// x86-tune E16: the candidate path out of line, so the search loop keeps its registers.
+/// The candidate path out of line, so the search loop keeps its registers.
 #[inline(never)]
 unsafe fn extend_emit_ool<S: Simd>(s: &mut St, ix: &DictIndex, em: &mut Em, ip: usize, pr: &Probe) -> bool {
     // SAFETY: forwarded (extend_emit's contract).
@@ -528,7 +524,7 @@ unsafe fn parse1<S: Simd, const V: u32>(sc: &mut EncScratch, src: &[u8], ix: &Di
     sc.gen += 1 << 17;
     let mut s = St { sp: src.as_ptr(), len, limit: len.saturating_sub(8), ip: 0, anchor: 0, run: 0, pt: sc.pt.as_mut_ptr(), base, done: len < 16 };
     if V & 8 != 0 {
-        // x86-tune E8: a tight search loop over locals (page probe with `rel + MIN_OFF <= ip`,
+        // A tight search loop over locals (page probe with `rel + MIN_OFF <= ip`,
         // dictionary tag only), leaving it only for a candidate; same decisions as below.
         if s.done {
             return s.anchor;
@@ -655,7 +651,7 @@ unsafe fn parse1<S: Simd, const V: u32>(sc: &mut EncScratch, src: &[u8], ix: &Di
             }
         }
         if V & 2 != 0 {
-            // x86-tune E2: the every-4th-miss skip as a (periodic, predictable) branch.
+            // The every-4th-miss skip as a (periodic, predictable) branch.
             let ip1 = ip + 1;
             let r1 = s.run + 1;
             if r1 == 4 {
@@ -750,7 +746,7 @@ pub(crate) unsafe fn encode_impl<S: Simd, const V: u32>(sc: &mut EncScratch, src
     out.reserve(len + 128);
     // SAFETY: `out` holds len + 128 bytes: literals (<= len, 16 B over-copy) start at 20; the
     // token/offset/extra scratch is sized for any page <= max (EncScratch::for_page); the parse
-    // reads src and the padded dictionary within bounds (s3enc::encode).
+    // reads src and the padded dictionary within bounds.
     unsafe {
         let lit0 = out.as_mut_ptr().add(20);
         let mut em = Em { lit: lit0, tok: sc.toks.as_mut_ptr(), off: sc.offs.as_mut_ptr(), ext: sc.ext.as_mut_ptr(), max_off: 0 };
@@ -788,7 +784,7 @@ pub(crate) unsafe fn encode_impl<S: Simd, const V: u32>(sc: &mut EncScratch, src
             S::narrow_u16(out.as_mut_ptr().add(o), sc.offs.as_ptr(), n_seq);
             out.set_len(o + n_seq);
         } else if V & 4 != 0 && cfg!(target_endian = "little") {
-            // x86-tune E4: the u16 offsets are already little-endian: one copy.
+            // The u16 offsets are already little-endian: one copy.
             let o = out.len();
             out.reserve(2 * n_seq);
             core::ptr::copy_nonoverlapping(sc.offs.as_ptr() as *const u8, out.as_mut_ptr().add(o), 2 * n_seq);

@@ -1,7 +1,6 @@
-//! TEST ORACLE ONLY (the crate's decoder is `zdec`). Previous decoder: POC S3d `vdec` with F = PAD ("v+pad": sd-serial's 4x batch loop, output pad
-//! >= 192 B so batches run up to `cap` with one overrun check per batch), specialised: the
-//! INL / DICTG / FAST / TAB / SWAR / TBL2 / TWOP branches (all off in v+pad) are removed and
-//! DICT is always on (DICTG off), exactly as the v+pad instantiation compiles.
+//! TEST ORACLE ONLY (the crate's decoder is `zdec`). An earlier decoder: a 4x
+//! batch loop with an output pad of >= 192 B, so batches run up to `cap` with one overrun check
+//! per batch.
 //!
 //! Plain Rust, generic over the level's [`Simd`] primitives, used for: literal copies
 //! (`copy16`, `copy32`), match copies (`copy32`, `copy16`), short in-output offsets
@@ -650,7 +649,7 @@ pub(crate) unsafe fn decode_impl<S: Simd>(sc: &mut DecScratch, src: &[u8], dict:
     }
 }
 
-/// The previous decoder (POC S3d `vdec::<PAD>`), kept as a differential test oracle for
+/// The previous decoder (4x batch loop, padded output), kept as a differential test oracle for
 /// [`crate::Decoder`]. Not for production use.
 #[doc(hidden)]
 pub struct OracleDecoder {

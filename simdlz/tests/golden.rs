@@ -7,8 +7,8 @@
 //!   (`EncoderDict::new`) / replay index (`train_encoder_dictionary`), fresh and reloaded
 //!   (`to_bytes`/`from_bytes`). Pins G4 (DESIGN.md §3) and the two index build paths of DESIGN.md §7.
 //! - T1 trainer digests (`train_dictionary`, `train_dictionary_with`).
-//! - Review round 2: R5 (a `max_size` below the segment size trains: the segment is clamped to
-//!   `max_size`), R6 (`train_encoder_dictionary_with`, `Compressor::with_level`).
+//! - Trainer and level settings: a `max_size` below the segment size trains (the segment is clamped to
+//!   `max_size`), `train_encoder_dictionary_with`, `Compressor::with_level`.
 
 mod common;
 
@@ -142,7 +142,7 @@ fn d2_rejects_on_every_entry_and_isa_with_the_named_class() {
 /// The E1 blocks kept as bytes (inputs <= 4 KiB): decode with every entry and ISA, without
 /// depending on the encoder.
 #[test]
-fn d3_poc_blocks_decode_on_every_entry_and_isa() {
+fn d3_reference_blocks_decode_on_every_entry_and_isa() {
     let bin = golden::read("blocks.bin");
     let lines: Vec<golden::Line> = golden::set("E1")
         .into_iter()
@@ -214,7 +214,7 @@ fn e1_encoder_digests_on_every_isa() {
             assert_eq!(
                 xxh3(&b),
                 l.block.1,
-                "{ctx}: encoder output differs from the POC's (G4)"
+                "{ctx}: encoder output differs from the reference's (G4)"
             );
         }
     }
@@ -257,7 +257,7 @@ fn t1_trainer_digests() {
     let t64 = simdlz::train_dictionary(&refs, 65_535).expect("train_dictionary");
     assert!(
         t64 == golden::train64k(),
-        "train_dictionary(samples, 65535) differs from the POC trainer"
+        "train_dictionary(samples, 65535) differs from the reference trainer"
     );
     for l in golden::set("T1") {
         let size = l.raw_len;
@@ -284,7 +284,7 @@ fn t1_trainer_digests() {
         assert_eq!(
             xxh3(&got),
             l.block.1,
-            "{}: trained dictionary differs from the POC trainer",
+            "{}: trained dictionary differs from the reference trainer",
             l.name
         );
     }
@@ -303,7 +303,7 @@ fn replay_encoder_dict_has_the_trained_bytes() {
     let refs: Vec<&[u8]> = s.iter().map(|v| &v[..]).collect();
     let ed = simdlz::train_encoder_dictionary(&refs, 65_535).unwrap();
     assert!(ed.as_bytes() == &golden::train64k()[..]);
-    // The POC trains on one contiguous prefix: the samples concatenated in order.
+    // The reference trains on one contiguous prefix: the samples concatenated in order.
     assert_eq!(
         concat(&s).len(),
         refs.iter().map(|r| r.len()).sum::<usize>()

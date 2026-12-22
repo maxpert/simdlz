@@ -1,4 +1,4 @@
-//! Packaging for crates.io (review round 2, R12), by a scan of `simdlz/Cargo.toml` (running
+//! Packaging for crates.io, by a scan of `simdlz/Cargo.toml` (running
 //! `cargo package --list` from a test would spawn cargo inside the test run; the scan checks the
 //! same inputs):
 //! - `readme`, `repository` and `documentation` are set (in `[package]` or inherited from

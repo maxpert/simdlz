@@ -1,11 +1,8 @@
-//! Level detection and dispatch for simdlz, mirroring `gluon-simd`.
-//!
-//! Same shape as `gluon-simd`: a [`SimdLevel`] enum with the same names, detection and
+//! Level detection and dispatch: a [`SimdLevel`] enum with CPU detection and a
 //! `SIMDLZ_SIMD` override; one static [`Kernels`] table per level, chosen once (per encoder /
 //! decoder construction) and handed out only for levels the CPU supports.
 //!
-//! The difference is granularity. `gluon-simd` kernels are leaf functions (a call per kernel).
-//! the codec's leaf operations (a 16-byte compare, a 16-byte copy) run once per sequence, so a call
+//! The codec's leaf operations (a 16-byte compare, a 16-byte copy) run once per sequence, so a call
 //! per leaf would cost more than the leaf. Here the table holds whole-page entry points
 //! (`encode`, `decode_into`, `decode_ref`, `build_index`): each is one `#[target_feature]` function per level in
 //! which the generic, plain-Rust codec body (`enc.rs`, `dec.rs`) is monomorphised over that
@@ -31,7 +28,7 @@ pub mod neon;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
 
-/// A SIMD instruction-set level (same names and order as `gluon_simd::SimdLevel`).
+/// A SIMD instruction-set level, from the most portable to the widest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SimdLevel {
     /// Portable reference code. Defines every primitive's semantics.
@@ -42,8 +39,7 @@ pub enum SimdLevel {
     Sse42,
     /// x86-64-v3: AVX2, BMI1, BMI2, LZCNT.
     Avx2,
-    /// AVX-512: no primitive of its own yet; uses the AVX2 table (as `gluon-simd`'s page
-    /// kernels do).
+    /// AVX-512: no primitive of its own yet; uses the AVX2 table.
     Avx512,
 }
 
@@ -65,7 +61,7 @@ impl SimdLevel {
         SimdLevel::ALL.into_iter().find(|l| l.name().eq_ignore_ascii_case(s.trim()))
     }
 
-    /// Whether this CPU supports the level (same feature sets as `gluon-simd`).
+    /// Whether this CPU supports the level.
     pub fn is_available(self) -> bool {
         match self {
             SimdLevel::Scalar => true,
@@ -116,28 +112,28 @@ impl std::error::Error for SimdError {}
 
 /// Whole-page entry points for one level.
 ///
-/// Safety invariant (as `gluon_simd::Kernels`): a table whose level is not available on the
+/// Safety invariant: a table whose level is not available on the
 /// running CPU is never handed out; only [`Kernels::for_level`] returns tables and it checks
 /// availability first. That makes the safe wrappers sound although the pointers name
 /// `#[target_feature]` code.
 pub struct Kernels {
     pub(crate) level: SimdLevel,
     pub(crate) encode: unsafe fn(&mut EncScratch, &[u8], &DictIndex, &mut Vec<u8>),
-    /// The decoder (zport, pad variant): decode into the caller's buffer.
+    /// The decoder (padded output): decode into the caller's buffer.
     pub(crate) decode_into: unsafe fn(&mut ZScratch, &[u8], &ZDict, &mut [u8], usize) -> Result<usize, E>,
-    /// The decoder (zport, pad variant): decode into the scratch's `[dict | page]` buffer.
+    /// The decoder (padded output): decode into the scratch's `[dict | page]` buffer.
     pub(crate) decode_ref: unsafe fn(&mut ZScratch, &[u8], &ZDict, usize) -> Result<(), E>,
-    /// The previous decoder (POC S3d `vdec::<PAD>`), kept as a test oracle only.
+    /// The previous decoder (see `dec.rs`), kept as a test oracle only.
     pub(crate) oracle_decode: unsafe fn(&mut DecScratch, &[u8], &PadDict, &mut [u8], usize) -> Result<usize, E>,
     pub(crate) build_index: unsafe fn(&[u8], &[u8]) -> DictIndex,
     pub(crate) selftest: unsafe fn() -> Result<u64, String>,
-    /// x86-tune POC: encoder / decoder variants (index 0 = the entries above).
+    /// Encoder / decoder variants (index 0 = the entries above).
     pub(crate) enc_v: &'static [EncFn; NEVAR],
     pub(crate) into_v: &'static [IntoFn; NVAR],
     pub(crate) ref_v: &'static [RefFn; NVAR],
 }
 
-/// x86-tune: the variants the default entries use (bytes identical to variant 0 everywhere).
+/// The variants the default entries use (bytes identical to variant 0 everywhere).
 /// Encoder: 14 = E8 tight search loop + shared page/index hash + E4 offsets copy; aarch64 adds E9
 /// (one 4-probe streak unrolled) = 15. Decoder: aarch64 5 = D1 NEON copy-out + D4 plain cap;
 /// x86 keeps 0 (libc `rep movsb` copy-out measured faster on Ivy Bridge).
@@ -149,9 +145,9 @@ pub(crate) const EV_DEFAULT: u32 = 14;
 pub(crate) const DV_DEFAULT: u32 = 5;
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const DV_DEFAULT: u32 = 0;
-/// Number of encoder / decoder variant slots (x86-tune POC switches).
+/// Number of encoder / decoder variant slots (experiment switches).
 pub const NVAR: usize = 16;
-/// Number of encoder variant slots (x86-tune POC switches).
+/// Number of encoder variant slots (experiment switches).
 pub const NEVAR: usize = 32;
 pub(crate) type EncFn = unsafe fn(&mut EncScratch, &[u8], &DictIndex, &mut Vec<u8>);
 pub(crate) type IntoFn = unsafe fn(&mut ZScratch, &[u8], &ZDict, &mut [u8], usize) -> Result<usize, E>;
@@ -237,7 +233,7 @@ pub(crate) trait Simd: Copy + 'static {
     unsafe fn rep_pattern(dst: *mut u8, off: usize, len: usize);
     /// `dst[i] = src[i] as u8` (truncation) for i < n.
     unsafe fn narrow_u16(dst: *mut u8, src: *const u16, n: usize);
-    /// x86-tune D2: a cache hint for a line about to be written (no effect on any byte). The
+    /// A cache hint for a line about to be written (no effect on any byte). The
     /// default (scalar) does nothing.
     #[inline(always)]
     unsafe fn prefetch_w(_p: *const u8) {}

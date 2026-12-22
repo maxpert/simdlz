@@ -3,7 +3,7 @@
 //! The SSE4.2 level uses SSE2 compares/moves, SSE2 `sad`/`packus`, and SSSE3 `pshufb`.
 //! AVX2 widens the match compare (32 B), the 32 B copy, the offset narrowing and the RLE
 //! prefilter; the rest is the SSE4.2 code (VEX-encoded inside the AVX2 entry points).
-//! Detection is `gluon-simd`'s.
+//! Detection uses `is_x86_feature_detected!`.
 
 use core::arch::x86_64::*;
 

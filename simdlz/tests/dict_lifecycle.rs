@@ -1,4 +1,4 @@
-//! DESIGN.md §7 dictionary lifecycle, option A (both index paths):
+//! DESIGN.md §7 dictionary lifecycle (both index paths):
 //! - `EncoderDict::to_bytes` / `from_bytes` round trip; a reloaded index gives the encoder
 //!   bytes of the fresh one (replay and freq3);
 //! - a damaged blob (every single-byte change, every truncation, appended bytes, other blobs'
@@ -7,8 +7,7 @@
 //! - `Dict` / `EncoderDict` are `Send + Sync` and shareable across threads; contexts are `Send`;
 //! - `DictDecompressor::rebind`.
 //!
-//! Not testable through the public API (no blob layout is specified): a blob with a *valid*
-//! checksum but a hostile index (out-of-range positions). See the report of slice S1.
+//! A blob with a *valid* checksum but a hostile index is covered by `encoder_dict_blob.rs`.
 
 mod common;
 

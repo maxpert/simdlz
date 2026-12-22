@@ -1,6 +1,6 @@
 //! The decoder: a port of zxc-C 1.1.0's SPL decode loop (`zxc_decode_block_spl_impl`,
-//! `DECODE_SPL_BATCH_4X` / `DECODE_SPL_SEQ`, the 1x wild-copy tail, the exact tail), from POC
-//! S4d `zport.rs`, variant `zport+pad` (`d_end = dst + n + 192`: the 4x and 1x loops may use the
+//! `DECODE_SPL_BATCH_4X` / `DECODE_SPL_SEQ`, the 1x wild-copy tail, the exact tail), with
+//! a padded output (`d_end = dst + n + 192`: the 4x and 1x loops may use the
 //! caller's 192-byte pad; a failed batch reserve is `Overflow`, as C's fast variant).
 //!
 //! Generic over the level's [`Simd`] primitives: `copy16`, `copy32`, `fill16` (fill runs),
@@ -12,8 +12,8 @@
 //! Dictionary: as `zxc_decompress_block` with a dictionary, the decoder owns a contiguous
 //! `[dict | page]` buffer (the dictionary is copied in once per [`ZDict`] id), so a match source
 //! is always `d_ptr - off` and the only offset check is `d_ptr - d_floor < off`.
-//! - [`Decoder::decode_into`] copies the page out (zport+pad);
-//! - [`Decoder::decode_ref`] returns the page in place from that buffer (zport+pad+ref; not a
+//! - [`Decoder::decode_into`] copies the page out;
+//! - [`Decoder::decode_ref`] returns the page in place from that buffer (not a
 //!   zxc-C API).
 //!
 //! With an empty dictionary `decode_into` decodes straight into the caller's buffer.
@@ -46,10 +46,10 @@ const BTAIL: usize = 256;
 /// then never straddles a cache line between dictionary and page: on Apple M3 such a straddle
 /// with output bytes in the second line costs ~30 cycles per read (measured: one samba page,
 /// 329 sequences reading 7 bytes before the page start, 8.6x slower when the page started at
-/// offsets 63, 0..6 of a line, normal at 7..62; README in the regression notes).
+/// offsets 63, 0..6 of a line, normal at 7..62).
 const LINE: usize = 64;
 const PAGE_PHASE: usize = 32;
-/// x86-tune POC probe: overrides PAGE_PHASE when < 64 (set by the harness only).
+/// Overrides PAGE_PHASE when < 64 (set by the harness only).
 static PHASE_PROBE: AtomicU64 = AtomicU64::new(u64::MAX);
 #[doc(hidden)]
 pub fn set_page_phase_for_tests(p: u64) {
@@ -530,7 +530,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const V: u32, const PAD: bool, const DICT
     }
 }
 
-/// x86-tune D1: copies exactly `n` bytes from s to d (non-overlapping), 64 bytes per step with
+/// Copies exactly `n` bytes from s to d (non-overlapping), 64 bytes per step with
 /// the level's copies, then 16-byte steps, then a byte tail.
 #[inline(always)]
 unsafe fn copy_out<S: Simd>(d: *mut u8, s: *const u8, n: usize) {
@@ -554,7 +554,7 @@ unsafe fn copy_out<S: Simd>(d: *mut u8, s: *const u8, n: usize) {
     }
 }
 
-/// `decode_into` body (zport+pad `decode::<true>`). Called only through a level's entry point.
+/// `decode_into` body. Called only through a level's entry point.
 #[inline(always)]
 pub(crate) unsafe fn into_impl<S: Simd, const V: u32>(z: &mut ZScratch, src: &[u8], dict: &ZDict, out: &mut [u8], n: usize) -> Result<usize, E> {
     let need = n + ZPAD;
@@ -580,7 +580,7 @@ pub(crate) unsafe fn into_impl<S: Simd, const V: u32>(z: &mut ZScratch, src: &[u
     }
     let s = parse_spl::<S>(p, &mut z.rle, n)?;
     if V & 2 != 0 && dn != 0 {
-        // x86-tune D2: ask for the copy-out destination's lines before decoding, so their
+        // Ask for the copy-out destination's lines before decoding, so their
         // fills overlap the decode instead of stalling the copy.
         let o = out.as_ptr();
         let mut k = 0;
@@ -612,7 +612,7 @@ pub(crate) unsafe fn into_impl<S: Simd, const V: u32>(z: &mut ZScratch, src: &[u
         }?;
         if k == n {
             if V & 1 != 0 {
-                // x86-tune D1: copy out with the level's 32-byte copies (no libc memcpy).
+                // Copy out with the level's 32-byte copies (no libc memcpy).
                 copy_out::<S>(out.as_mut_ptr(), z.buf()[dn..dn + n].as_ptr(), n);
             } else {
                 out[..n].copy_from_slice(&z.buf()[dn..dn + n]);
@@ -626,7 +626,7 @@ pub(crate) unsafe fn into_impl<S: Simd, const V: u32>(z: &mut ZScratch, src: &[u
     Ok(n)
 }
 
-/// `decode_ref` body (zport+pad+ref): the page is left at `bounce[dn .. dn + n]`.
+/// `decode_ref` body: the page is left at `bounce[dn .. dn + n]`.
 #[inline(always)]
 pub(crate) unsafe fn ref_impl<S: Simd, const V: u32>(z: &mut ZScratch, src: &[u8], dict: &ZDict, n: usize) -> Result<(), E> {
     let need = n + ZPAD;
@@ -683,7 +683,7 @@ impl Decoder {
     pub fn with_kernels(k: &'static Kernels) -> Self {
         Decoder { k, fi: k.decode_into, fr: k.decode_ref, z: ZScratch::default() }
     }
-    /// x86-tune POC: decoder variant `v` (0 = the default entries) of a level.
+    /// Decoder variant `v` (0 = the default entries) of a level.
     #[doc(hidden)]
     pub fn with_variant(level: SimdLevel, v: u32) -> Result<Self, SimdError> {
         let k = Kernels::for_level(level)?;

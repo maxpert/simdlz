@@ -1,4 +1,4 @@
-//! Hand-assembled sequence blocks for the read-bound tests (review round 2, R1): blocks whose
+//! Hand-assembled sequence blocks for the read-bound tests: blocks whose
 //! literal lengths run past `n_lit` inside a 4x batch and then ask for a long literal copy, the
 //! shape that made the exact-slice decoder read past the end of `src`. Built field by field,
 //! with no validity checks, so any combination of counts can be expressed.
@@ -60,7 +60,7 @@ impl SeqFields {
     }
 }
 
-/// The reviewer's repro A: `raw_len` 4096, 4 sequences, `n_lit` 0, raw literals, u8 offsets,
+/// Over-read block A: `raw_len` 4096, 4 sequences, `n_lit` 0, raw literals, u8 offsets,
 /// tokens `E0 F0 00 00` (ll 14, then ll 15 + 3985 = 4000), offsets 0, extras `91 3E`, payload of
 /// 100 bytes. Sequence 0 copies 14 literals past `n_lit` inside the batch; sequence 1's literal
 /// reserve then fails with the literal cursor past the end of the literals.
@@ -82,7 +82,7 @@ pub fn repro_a() -> (Vec<u8>, usize) {
     (b, 4096)
 }
 
-/// The reviewer's repro B: as A with extras `D1 52 07` (ll = 15 + 59,985 = 60,000) and
+/// Over-read block B: as A with extras `D1 52 07` (ll = 15 + 59,985 = 60,000) and
 /// `raw_len` 65,536: a 60,000-byte literal copy from past the literal section.
 pub fn repro_b() -> (Vec<u8>, usize) {
     let f = SeqFields {

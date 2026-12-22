@@ -5,7 +5,7 @@
 //! - Bytes: random and hostile blocks into every decode entry on every ISA, compared with the
 //!   FORMAT.md §1 model (`Ok` exactly when the model accepts, with its bytes), and mutants of
 //!   valid blocks (hand-built, reference encoder blocks, random programs).
-//! - Read bounds (review round 2, R1): every block is decoded from the start of a buffer
+//! - Read bounds: every block is decoded from the start of a buffer
 //!   followed by sentinel bytes, twice with two different sentinels; no result and no `dst`
 //!   (on `Ok` or `Err`) may differ between the two (`common::api::SentinelDecoders`).
 //!

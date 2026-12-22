@@ -1,11 +1,11 @@
-//! Own dictionary builder (FastCover-style), lean variant: pocmem `dtrain::train2_lean`, verbatim.
+//! Own dictionary builder (FastCover-style), low-memory variant.
 //! Plain Rust on every level (no SIMD: the build is not a hot loop).
 
 use crate::orig::enc::hmul;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Order {
-    /// segments sorted by score, best last (POC S2)
+    /// segments sorted by score, best last
     Score,
     /// ZDICT: filled from the tail in selection order (first chosen = last bytes)
     Tail,

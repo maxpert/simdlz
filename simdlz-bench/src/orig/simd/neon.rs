@@ -1,4 +1,4 @@
-//! AArch64 NEON primitives (the POC's measured code, moved behind the trait).
+//! AArch64 NEON primitives (behind the [`Simd`] trait).
 
 use core::arch::aarch64::*;
 
@@ -9,7 +9,7 @@ use crate::orig::dec::{Cx, Spl, St};
 #[derive(Clone, Copy)]
 pub(crate) struct Neon;
 
-// NEON is baseline on AArch64: no target_feature attribute needed (as in the POC).
+// NEON is baseline on AArch64: no target_feature attribute needed.
 super::level_entries!(Neon);
 
 pub(crate) static KERNELS: Kernels = Kernels { level: SimdLevel::Neon, encode, decode_into, decode_ref, oracle_decode, build_index, selftest, enc_v: &ENC_V, into_v: &INTO_V, ref_v: &REF_V };

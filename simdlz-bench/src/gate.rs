@@ -1,18 +1,18 @@
-//! `simdlz-gate`: the speed gates of DESIGN.md §4, paired against the frozen POC crate (`orig/`)
+//! `simdlz-gate`: the speed gates of DESIGN.md §4, paired against the frozen baseline crate (`orig/`)
 //! in one binary, with C references (zxc-C, LZ4 + ZDICT).
 //!
 //! ```text
-//! simdlz-gate check   untimed: byte identity of every encode entry with the POC encoder (P6, P7),
-//!                     replay dictionary and index identical to the POC's (P8), every decode entry
+//! simdlz-gate check   untimed: byte identity of every encode entry with the baseline encoder (P6, P7),
+//!                     replay dictionary and index identical to the baseline's (P8), every decode entry
 //!                     decodes every block of every cell, zxc-C decodes our blocks; then every gate
 //!                     loop runs once (no timing printed)
 //! simdlz-gate counters  untimed diagnosis: as `gates`, but PASSES defaults to 5 and only the
 //!                     medians of instructions and cycles per block of both sides are printed
 //!                     (Mac: rusage of the process; Linux: perf_event_open of the thread)
-//! simdlz-gate gates   timed (needs approval): PASSES passes (default 31), the first dropped; per
-//!                     pass and cell, each gate entry runs its two sides (POC, crate) over every
+//! simdlz-gate gates   timed: PASSES passes (default 31), the first dropped; per
+//!                     pass and cell, each gate entry runs its two sides (baseline, crate) over every
 //!                     block, the order alternating per pass; reports the median of the per-pass
-//!                     ratios crate / POC (time; <= 1.00 passes), the interquartile range, ns per
+//!                     ratios crate / baseline (time; <= 1.00 passes), the interquartile range, ns per
 //!                     block and instructions per block of both sides
 //! ```
 //!
@@ -23,9 +23,9 @@
 //! detected one: both sides run on it; the one-call `block::*` gates P5 and P7-block run only on
 //! the detected ISA).
 //!
-//! Cells as the POC matrix: per corpus the first 8 MiB, the first 4 MiB the training prefix, the
+//! Cells: per corpus the first 8 MiB, the first 4 MiB the training prefix, the
 //! rest (a multiple of 16 KiB) cut into 4 KiB blocks. Dictionaries: the crate's trainer and replay
-//! index (`train_encoder_dictionary` over the prefix as one sample) against the POC's
+//! index (`train_encoder_dictionary` over the prefix as one sample) against the baseline's
 //! `train2_lean(adopted)` + `DictIndex::build` (the same bytes, checked).
 
 use crate::orig;
@@ -262,7 +262,7 @@ struct Cell {
     ds: usize,
     prefix: Vec<u8>,
     test: Vec<u8>,
-    /// Our blocks (identical to the POC's), arena + (offset, len).
+    /// Our blocks (identical to the baseline's), arena + (offset, len).
     arena: Vec<u8>,
     offs: Vec<(usize, usize)>,
     own: Vec<u8>,
@@ -312,7 +312,7 @@ fn okern() -> &'static orig::Kernels {
 }
 
 /// The ISA under test: `ISA` (scalar, neon, sse4.2, avx2: the crate's names) or the detected one. Both sides run on
-/// it: the crate through `__internal`, the POC through `with_level`.
+/// it: the crate through `__internal`, the baseline through `with_level`.
 fn isa() -> Isa {
     match std::env::var("ISA").ok().as_deref() {
         None | Some("") => Isa::detect(),
@@ -330,7 +330,7 @@ fn olevel() -> orig::SimdLevel {
         Isa::Neon => orig::SimdLevel::Neon,
         Isa::Sse42 => orig::SimdLevel::Sse42,
         Isa::Avx2 => orig::SimdLevel::Avx2,
-        i => panic!("ISA {}: no POC level", i.name()),
+        i => panic!("ISA {}: no baseline level", i.name()),
     }
 }
 
@@ -373,11 +373,11 @@ fn cells(dir: &str, fail: &mut Vec<String>) -> Vec<Cell> {
             let own = orig_train(&prefix, ds);
             let oix = orig::DictIndex::build(okern(), &own, &prefix);
             let ed = (ds > 0).then(|| train(&prefix, ds));
-            // P8: the replay path gives the POC's dictionary bytes and index.
+            // P8: the replay path gives the baseline's dictionary bytes and index.
             if let Some(e) = &ed {
                 if e.as_bytes() != &own[..] {
                     fail.push(format!(
-                        "P8 {name}/d{ds}: trained dictionary bytes differ from the POC's"
+                        "P8 {name}/d{ds}: trained dictionary bytes differ from the baseline's"
                     ));
                 }
                 let blob = e.to_bytes();
@@ -388,7 +388,7 @@ fn cells(dir: &str, fail: &mut Vec<String>) -> Vec<Cell> {
                     .collect();
                 if tab != oix.table() {
                     fail.push(format!(
-                        "P8 {name}/d{ds}: replay index differs from the POC's"
+                        "P8 {name}/d{ds}: replay index differs from the baseline's"
                     ));
                 }
             }
@@ -413,7 +413,7 @@ fn cells(dir: &str, fail: &mut Vec<String>) -> Vec<Cell> {
                 lz4,
                 zxc,
             };
-            // Blocks: the POC encoder's; and P6/P7 byte identity of every encode entry.
+            // Blocks: the baseline encoder's; and P6/P7 byte identity of every encode entry.
             let mut oe = oencoder();
             let mut ob = Vec::new();
             let mut cc = compressor();
@@ -440,7 +440,7 @@ fn cells(dir: &str, fail: &mut Vec<String>) -> Vec<Cell> {
             }
             if bad > 0 {
                 fail.push(format!(
-                    "P6/P7 {name}/d{ds}: {bad} blocks differ from the POC encoder's"
+                    "P6/P7 {name}/d{ds}: {bad} blocks differ from the baseline encoder's"
                 ));
             }
             c.arena = arena;
@@ -507,7 +507,7 @@ fn check_decode(c: &mut Cell, fail: &mut Vec<String>) {
         }
     }
     let names = [
-        "POC decode_into",
+        "baseline decode_into",
         "DictDecompressor::into",
         "DictDecompressor::ref",
         "zxc-C",
@@ -533,26 +533,26 @@ fn check_decode(c: &mut Cell, fail: &mut Vec<String>) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum G {
-    /// DictDecompressor::decompress_block_into vs POC decode_into (dictionary cells); hot, fresh.
+    /// DictDecompressor::decompress_block_into vs baseline decode_into (dictionary cells); hot, fresh.
     P1Hot,
     P1Fresh,
-    /// decompress_block_ref vs POC decode_ref.
+    /// decompress_block_ref vs baseline decode_ref.
     P2,
-    /// Decompressor::decompress_block_append vs POC decode_into at d0; hot (cleared Vec), fresh.
+    /// Decompressor::decompress_block_append vs baseline decode_into at d0; hot (cleared Vec), fresh.
     P3Hot,
     P3Fresh,
     /// Decompressor::decompress_block_into with a decompressed_buffer_len dst (the padded fast
-    /// path) vs POC decode_into at d0 (its padded buffer); hot, fresh.
+    /// path) vs baseline decode_into at d0 (its padded buffer); hot, fresh.
     P4Hot,
     P4Fresh,
-    /// The same with an exact (raw_len) dst, hot: the safe exact path. Not a POC parity gate
-    /// (the POC has no exact entry); compared with its own earlier numbers.
+    /// The same with an exact (raw_len) dst, hot: the safe exact path. Not a baseline parity gate
+    /// (the baseline has no exact entry); compared with its own earlier numbers.
     P4Exact,
-    /// block::decompress, block::decompress_into (decompressed_buffer_len dst) vs POC
+    /// block::decompress, block::decompress_into (decompressed_buffer_len dst) vs baseline
     /// decode_into at d0 (hot).
     P5Vec,
     P5Into,
-    /// compress_block_into (compressed_buffer_len dst) and compress_block_append vs POC encode.
+    /// compress_block_into (compressed_buffer_len dst) and compress_block_append vs baseline encode.
     P6Into,
     P6Append,
     /// The same at d0, and block::compress, block::compress_into.
@@ -560,7 +560,7 @@ enum G {
     P7Append,
     P7Block,
     P7BlockInto,
-    /// train_encoder_dictionary vs POC train2_lean + DictIndex::build.
+    /// train_encoder_dictionary vs baseline train2_lean + DictIndex::build.
     P8,
 }
 
@@ -652,7 +652,7 @@ impl Ctx {
     }
 }
 
-/// Room past a block in the decode buffers: the POC's pad, and the crate's
+/// Room past a block in the decode buffers: the baseline's pad, and the crate's
 /// `decompressed_buffer_len` room.
 fn room() -> usize {
     ZPAD.max(simdlz::decompressed_buffer_len(PAGE) - PAGE)
@@ -668,8 +668,8 @@ fn side(g: G, crate_side: bool, c: &Cell, x: &mut Ctx) -> usize {
     let mut bad = 0usize;
     let ozd = &c.ozd;
     match (g, crate_side) {
-        // The one-call entries build a context per call; so does their POC side (ruling S1
-        // round 2): a fresh decoder, and for block::decompress a fresh output buffer.
+        // The one-call entries build a context per call; so does their baseline
+        // side: a fresh decoder, and for block::decompress a fresh output buffer.
         (G::P5Vec, false) => {
             for (b, p) in c.blocks().zip(c.pages()) {
                 let mut od = odecoder();
@@ -890,7 +890,7 @@ pub(crate) fn main() {
     };
     let dir = env("SIMDLZ_DATA", "data");
     println!(
-        "simdlz-gate {cmd}: crate isa {}, POC level {}",
+        "simdlz-gate {cmd}: crate isa {}, baseline level {}",
         isa().name(),
         olevel()
     );
@@ -949,7 +949,7 @@ pub(crate) fn main() {
                             g.id(),
                             c.name,
                             c.ds,
-                            if s { "crate" } else { "POC" }
+                            if s { "crate" } else { "baseline" }
                         ));
                     }
                     ns[s as usize] = e / per;
@@ -982,11 +982,11 @@ pub(crate) fn main() {
     let mut lines = Vec::new();
     {
         lines.push(format!(
-            "# simdlz-gate gates: {passes} passes (first dropped), crate {} vs POC {}; ratio = crate time / POC time (<= 1.00 passes); ref = crate time / C reference (zxc-C decode for P1/P4 hot, LZ4+ZDICT encode for P6/P7 into)",
+            "# simdlz-gate gates: {passes} passes (first dropped), crate {} vs baseline {}; ratio = crate time / baseline time (<= 1.00 passes); ref = crate time / C reference (zxc-C decode for P1/P4 hot, LZ4+ZDICT encode for P6/P7 into)",
             isa().name(),
             olevel()
         ));
-        lines.push("gate cell median q1 q3 ns_crate ns_poc instr_crate instr_poc ref".into());
+        lines.push("gate cell median q1 q3 ns_crate ns_base instr_crate instr_base ref".into());
         for (gi, &g) in gates.iter().enumerate() {
             let mut worst = 0f64;
             for (ci, c) in cs.iter().enumerate() {
@@ -1007,7 +1007,7 @@ pub(crate) fn main() {
                 };
                 worst = worst.max(med);
                 let flag = if g == G::P4Exact {
-                    " (no POC bar: compare with the crate's earlier numbers)"
+                    " (no baseline bar: compare with the crate's earlier numbers)"
                 } else if med <= 1.0 {
                     ""
                 } else if q1 <= 1.0 {
@@ -1046,12 +1046,12 @@ pub(crate) fn main() {
     }
     if counters {
         println!(
-            "# simdlz-gate counters: {passes} passes (first dropped), crate {} vs POC {}; medians per block (P8: per call); ratio = crate / POC",
+            "# simdlz-gate counters: {passes} passes (first dropped), crate {} vs baseline {}; medians per block (P8: per call); ratio = crate / baseline",
             isa().name(),
             olevel()
         );
         println!(
-            "gate cell instr_crate instr_poc instr_ratio cyc_crate cyc_poc cyc_ratio cyc_q1 cyc_q3"
+            "gate cell instr_crate instr_base instr_ratio cyc_crate cyc_base cyc_ratio cyc_q1 cyc_q3"
         );
         for (gi, &g) in gates.iter().enumerate() {
             let (mut wi, mut wc) = (0f64, 0f64);
@@ -1105,7 +1105,7 @@ pub(crate) fn main() {
         std::fs::write(&p, lines.join("\n") + "\n").unwrap();
     }
     if fail.is_empty() {
-        println!("CHECKS OK: encoder bytes identical to the POC (P6, P7), replay dictionary and index identical (P8), every decode entry correct, zxc-C decodes every block");
+        println!("CHECKS OK: encoder bytes identical to the baseline (P6, P7), replay dictionary and index identical (P8), every decode entry correct, zxc-C decodes every block");
     } else {
         for f in &fail {
             println!("CHECK FAILED: {f}");

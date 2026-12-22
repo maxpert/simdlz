@@ -11,29 +11,29 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-poc=${1:-${SIMDLZ_REFERENCE_SRC:-}}
-[ -n "$poc" ] || { echo "run.sh: pass the reference crate directory as \$1 or set SIMDLZ_REFERENCE_SRC" >&2; exit 2; }
-[ -f "$poc/src/enc.rs" ] || { echo "run.sh: no reference sources at $poc" >&2; exit 1; }
-trap 'rm -rf "$here/poc"' EXIT
-rm -rf "$here/poc"
-mkdir -p "$here/poc/src/simd"
+src=${1:-${SIMDLZ_REFERENCE_SRC:-}}
+[ -n "$src" ] || { echo "run.sh: pass the reference crate directory as \$1 or set SIMDLZ_REFERENCE_SRC" >&2; exit 2; }
+[ -f "$src/src/enc.rs" ] || { echo "run.sh: no reference sources at $src" >&2; exit 1; }
+trap 'rm -rf "$here/reference"' EXIT
+rm -rf "$here/reference"
+mkdir -p "$here/reference/src/simd"
 # The library modules only (the reference's bin, harness and orig/ need C libraries and corpora).
-for f in lib.rs blk.rs dec.rs dict.rs enc.rs zdec.rs; do cp "$poc/src/$f" "$here/poc/src/"; done
-cp "$poc/src/simd/"*.rs "$here/poc/src/simd/"
-(cd "$poc/src" && shasum -a 256 lib.rs blk.rs dec.rs dict.rs enc.rs zdec.rs simd/*.rs) > "$here/poc/SOURCES.sha256"
+for f in lib.rs blk.rs dec.rs dict.rs enc.rs zdec.rs; do cp "$src/src/$f" "$here/reference/src/"; done
+cp "$src/src/simd/"*.rs "$here/reference/src/simd/"
+(cd "$src/src" && shasum -a 256 lib.rs blk.rs dec.rs dict.rs enc.rs zdec.rs simd/*.rs) > "$here/reference/SOURCES.sha256"
 # The two index additions: DictIndex::from_table and the freq3 rule.
-cat "$here/poc-ext/from_table.rs" >> "$here/poc/src/enc.rs"
-cp "$here/poc-ext/freq3.rs" "$here/poc/src/freq3.rs"
-printf '\npub mod freq3;\n' >> "$here/poc/src/lib.rs"
-cat > "$here/poc/Cargo.toml" <<'TOML'
+cat "$here/reference-ext/from_table.rs" >> "$here/reference/src/enc.rs"
+cp "$here/reference-ext/freq3.rs" "$here/reference/src/freq3.rs"
+printf '\npub mod freq3;\n' >> "$here/reference/src/lib.rs"
+cat > "$here/reference/Cargo.toml" <<'TOML'
 [package]
-name = "simdlz_poc"
+name = "simdlz_reference"
 version = "0.0.0"
 edition = "2021"
 publish = false
 TOML
 out="$repo/simdlz/tests/golden"
 mkdir -p "$out"
-cp "$here/poc/SOURCES.sha256" "$out/POC-SOURCES.sha256"
+cp "$here/reference/SOURCES.sha256" "$out/REFERENCE-SOURCES.sha256"
 cd "$here"
 ${HEAVY:-} cargo run --release --offline -- "$out"

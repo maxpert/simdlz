@@ -6,7 +6,7 @@
 //! This binary counts allocations with a `GlobalAlloc` that forwards to `System`; counters are
 //! per thread, so parallel tests do not disturb each other.
 //!
-//! Review round 2, R11 (feature `frame`): decoding a frame allocates its output once; the last
+//! Feature `frame`: decoding a frame allocates its output once; the last
 //! block does not reallocate it (`--features frame`).
 
 mod common;

@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Speed gates of DESIGN.md §4 (frozen POC baseline, C oracles). Never published."
+description = "Speed gates of DESIGN.md §4 (frozen baseline, C oracles). Never published."
 
 [[bin]]
 name = "simdlz-gate"
@@ -14,7 +14,7 @@ path = "src/main.rs"
 # The hidden per-ISA entry points need RUSTFLAGS="--cfg simdlz_internal" (src/main.rs); without
 # it the binary only prints how to build it.
 simdlz = { path = "../simdlz" }
-# C baselines and oracles, the POC's versions (pocx86tune/simdlz/Cargo.lock).
+# C baselines and oracles, pinned so that results stay comparable.
 lzzzz = "=2.0.0"
 zstd = { version = "=0.14.5", features = ["zdict_builder"] }
 zxc-compress-sys = "=1.1.0"

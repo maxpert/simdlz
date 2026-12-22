@@ -1,6 +1,6 @@
 
-// ---- appended by tools/golden-gen/run.sh: `DictIndex::from_table`, verbatim from
-// research/compression-2026-12-17/pocdictidx/simdlz/src/enc.rs (POC dictidx).
+// ---- appended by tools/golden-gen/run.sh: `DictIndex::from_table`, which
+// builds an index from a finished slot table.
 impl DictIndex {
     pub fn from_table(dict: &[u8], tab: Vec<u32>) -> DictIndex {
         assert!(dict.len() <= 65535 && tab.len() == 1 << IX_BITS);

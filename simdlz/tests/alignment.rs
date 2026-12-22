@@ -1,10 +1,10 @@
-//! DESIGN.md §6 "Alignment requirement (S1, binding)": a decoder's `[dict | block | slack]`
+//! DESIGN.md §6 "Alignment": a decoder's `[dict | block | slack]`
 //! buffer places the block start at 32 mod 64, whatever the dictionary length, so a 32-byte
 //! copy that straddles the dictionary/block boundary never crosses a cache line.
 //!
 //! Observable through the public API: `DictDecompressor::decompress_block_ref` lends the block
 //! in place, so its pointer is the block start. (`decompress_block_into` and `Decompressor` keep
-//! their buffer private; their placement is left to the implementer and review.)
+//! their buffer private, so their placement is not tested here.)
 
 mod common;
 

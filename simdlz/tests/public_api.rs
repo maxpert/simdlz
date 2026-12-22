@@ -10,7 +10,7 @@
 //!    statics with interior mutability, no printing. G8: every `unsafe` block or impl carries a
 //!    `// SAFETY:` comment.
 //!
-//! 4. Review round 2: R2 (shared errors display neutral texts; `Unsupported` has no payload;
+//! 4. Source scans: R2 (shared errors display neutral texts; `Unsupported` has no payload;
 //!    `UnsupportedVersion` is unconditional), R7 (opaque `Debug` on every context and
 //!    dictionary, `Clone` on `Dict`), R8 (building without `std` is a `compile_error!`), R9
 //!    (the hidden test API is `--cfg simdlz_internal`, not a Cargo feature), R10 (rustdoc text
@@ -746,7 +746,7 @@ fn every_unsafe_block_has_a_safety_comment() {
     );
 }
 
-// ------------------------------------------------------------------ 4. review round 2 scans
+// ------------------------------------------------------------------ 4. source scans
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -937,23 +937,12 @@ fn word_at(s: &str, at: usize, len: usize) -> bool {
 }
 
 /// R10: rustdoc text describes the crate, not its history: no DESIGN.md, no FORMAT.md section
-/// labels (`§`), no "option A", "freq3", POC labels (`zport`, `S3e`, `pocfinal`, `v14`, `v15`,
-/// any `poc…` word), "page" or Gluon. One phrase is allowed: "the block format is specified in
-/// FORMAT.md" (optionally a repository-relative link).
+/// labels (`§`), no "freq3", no "page" (the crate has blocks) and no word that starts with `poc`. One
+/// phrase is allowed: "the block format is specified in FORMAT.md" (optionally a
+/// repository-relative link).
 #[test]
 fn rustdoc_has_no_design_history_labels() {
-    // (needle, whole word only)
-    const SUBSTR: &[&str] = &[
-        "design.md",
-        "format.md",
-        "§",
-        "freq3",
-        "zport",
-        "pocfinal",
-        "page",
-        "gluon",
-    ];
-    const WORDS: &[&str] = &["option a", "s3e", "v14", "v15"];
+    const SUBSTR: &[&str] = &["design.md", "format.md", "§", "freq3", "page"];
     let mut bad = Vec::new();
     let blocks = doc_blocks();
     assert!(
@@ -967,17 +956,6 @@ fn rustdoc_has_no_design_history_labels() {
         for n in SUBSTR {
             if t.contains(n) {
                 hits.push(n.to_string());
-            }
-        }
-        for n in WORDS {
-            let mut from = 0;
-            while let Some(k) = t[from..].find(n) {
-                let at = from + k;
-                if word_at(&t, at, n.len()) {
-                    hits.push(n.to_string());
-                    break;
-                }
-                from = at + n.len();
             }
         }
         for (i, _) in t.match_indices("poc") {
@@ -1116,51 +1094,47 @@ fn comments_and_strings(s: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// Leak words found in `text` (comment or string content): project and machine names, paths,
-/// host names and design-history labels. Whole-word where the word is short ("poc" must not
-/// match "epochs"); case-insensitive.
+/// Whether `text` holds something shaped like an email address (`name@host.tld`).
+fn has_email(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        let name = text[..at].chars().next_back();
+        let host: String = text[at + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            .collect();
+        let Some((domain, tld)) = host.trim_end_matches('.').rsplit_once('.') else {
+            return false;
+        };
+        name.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+            && !domain.is_empty()
+            && tld.len() >= 2
+            && tld.chars().all(|c| c.is_ascii_alphabetic())
+    })
+}
+
+/// Words that no published file may hold: home-directory paths, email addresses, `POC` as a
+/// whole word (it must not match "epochs") and `TODO(owner)`. Case-insensitive.
 fn leak_words(text: &str) -> Vec<String> {
-    // FORMAT.md itself may be named (lib.rs does, across a line break); DESIGN.md may not.
     let t = text.to_lowercase();
-    // Substrings that are never part of an innocent word.
-    const SUBSTR: &[&str] = &[
-        "gluon",
-        "pocx86",
-        "pocfinal",
-        "zport",
-        "/users/",
-        "sibte",
-        "examplehost",
-        "192.168.",
-        "design.md",
-        "§",
-    ];
-    // Whole words only.
-    const WORDS: &[&str] = &["poc", "option a", "s3e", "v14", "v15"];
     let mut hits = Vec::new();
-    for n in SUBSTR {
+    for n in ["/users/", "/home/", "todo(owner)"] {
         if t.contains(n) {
             hits.push(n.to_string());
         }
     }
-    for n in WORDS {
-        let mut from = 0;
-        while let Some(k) = t[from..].find(n) {
-            let at = from + k;
-            if word_at(&t, at, n.len()) {
-                hits.push(n.to_string());
-                break;
-            }
-            from = at + n.len();
-        }
+    if t.match_indices("poc")
+        .any(|(at, n)| word_at(&t, at, n.len()))
+    {
+        hits.push("poc".to_string());
+    }
+    if has_email(&t) {
+        hits.push("email".to_string());
     }
     hits
 }
 
-/// Review round 3: the R10 scan reads doc comments only, so plain `//` comments and string
-/// literals in the shipped sources escaped it. Every comment and string in `src/**/*.rs` is
-/// scanned for the same words (project and machine names, `/Users/`, host names, `POC` as a
-/// whole word, design-history labels).
+/// The R10 scan reads doc comments only. Every comment and string literal in `src/**/*.rs` is
+/// scanned too: no [`leak_words`], and no DESIGN.md or section labels (FORMAT.md may be named).
 #[test]
 fn shipped_sources_have_no_leak_words_in_comments_or_strings() {
     let mut bad = Vec::new();
@@ -1173,7 +1147,12 @@ fn shipped_sources_have_no_leak_words_in_comments_or_strings() {
             .to_string();
         for (line, text) in comments_and_strings(&src) {
             scanned += 1;
-            let hits = leak_words(&text);
+            let mut hits = leak_words(&text);
+            for n in ["design.md", "§"] {
+                if text.to_lowercase().contains(n) {
+                    hits.push(n.to_string());
+                }
+            }
             if !hits.is_empty() {
                 let snippet: String = text.chars().take(100).collect();
                 bad.push(format!("{file}:{line}: {hits:?} in `{snippet}`"));
@@ -1189,10 +1168,64 @@ fn shipped_sources_have_no_leak_words_in_comments_or_strings() {
     );
 }
 
+/// Every text file of the repository (documents, manifests, sources, tests, tools), line by line:
+/// no [`leak_words`]. `TODO(owner)` is allowed in a `Cargo.toml`. This file holds the words
+/// themselves and is skipped.
+#[test]
+fn repository_text_has_no_leak_words() {
+    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+        if p.is_dir() {
+            // Build output and the generator's temporary copy.
+            if p.file_name()
+                .is_some_and(|f| f == "target" || f == "reference")
+            {
+                return;
+            }
+            for e in std::fs::read_dir(p).unwrap() {
+                walk(&e.unwrap().path(), out);
+            }
+        } else if p.extension().is_none_or(|x| x != "bin")
+            && p.file_name().is_some_and(|f| f != "public_api.rs")
+        {
+            out.push(p.to_path_buf());
+        }
+    }
+    let root = crate_dir().join("..");
+    let mut files = Vec::new();
+    for f in [
+        "README.md",
+        "FORMAT.md",
+        "DESIGN.md",
+        "LICENSE",
+        "LICENSE-THIRD-PARTY",
+        "Cargo.toml",
+        "simdlz",
+        "simdlz-bench",
+        "tools",
+    ] {
+        walk(&root.join(f), &mut files);
+    }
+    assert!(files.len() > 50, "{} files: scan broken?", files.len());
+    let mut bad = Vec::new();
+    for p in files {
+        let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+        let manifest = p.file_name().is_some_and(|f| f == "Cargo.toml");
+        for (i, l) in text.lines().enumerate() {
+            let mut hits = leak_words(l);
+            hits.retain(|h| !(manifest && h == "todo(owner)"));
+            if !hits.is_empty() {
+                bad.push(format!("{}:{}: {hits:?}", p.display(), i + 1));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "leak words:\n{}", bad.join("\n"));
+}
+
 /// The leak scan's extractor and word matching work.
 #[test]
 fn leak_scan_self_check() {
-    let src = "let a = 1; // POC here\n/* gluon\n x */ let s = \"/Users/x\"; let r = r#\"carbon\"#;\n'a';";
+    let src =
+        "let a = 1; // POC here\n/* two\n x */ let s = \"/Users/x\"; let r = r#\"raw\"#;\n'a';";
     let got = comments_and_strings(src);
     assert_eq!(got.len(), 4, "{got:?}");
     assert_eq!(got[0].0, 1);
@@ -1200,10 +1233,16 @@ fn leak_scan_self_check() {
     assert_eq!(got[2].0, 3);
     assert_eq!(leak_words("// crate / POC cycles"), ["poc"]);
     assert_eq!(leak_words("// Poc."), ["poc"]);
-    assert!(leak_words("// epochs and pocket").is_empty());
-    assert!(leak_words("// the block format is specified in FORMAT.md").is_empty());
-    assert_eq!(leak_words("// DESIGN.md"), ["design.md"]);
-    assert!(!leak_words("// see GLUON").is_empty());
-    assert!(!leak_words("// on host examplehost").is_empty());
-    assert!(!leak_words("// §4").is_empty());
+    assert_eq!(leak_words("built in /Users/x or /home/x").len(), 2);
+    assert_eq!(leak_words("write to first.last@example.com."), ["email"]);
+    assert_eq!(leak_words("// TODO(owner): x"), ["todo(owner)"]);
+    for ok in [
+        "// epochs and pocket",
+        "// the block format is specified in FORMAT.md",
+        "@<offset>+<len>",
+        "the `@offset+len` of a line",
+        "a@b",
+    ] {
+        assert!(leak_words(ok).is_empty(), "{ok}");
+    }
 }

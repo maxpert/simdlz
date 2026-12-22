@@ -86,7 +86,7 @@ fn f1_golden_frames_encode_and_decode() {
         assert_eq!(
             xxh3(&f),
             v.frame_digest,
-            "{}: frame bytes differ from FORMAT §2 around the POC blocks",
+            "{}: frame bytes differ from FORMAT §2 around the reference blocks",
             v.name
         );
         let back = frame::decompress(&v.stored, dd.as_ref(), usize::MAX)

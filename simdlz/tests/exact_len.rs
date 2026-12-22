@@ -3,11 +3,11 @@
 //! bytes below `out.len()`, grows `out.len()` by exactly `raw_len` on success and by nothing on
 //! error; `ref` lends exactly `raw_len` bytes. The encode entries get the same canaries.
 //!
-//! Read bounds (review round 2, R1): every decode entry reads only `src` (and the dictionary).
+//! Read bounds: every decode entry reads only `src` (and the dictionary).
 //! The sentinel harness places each block at the start of a buffer followed by sentinel bytes,
 //! twice with two different sentinels, and requires every result and every `dst` (on `Ok` and
 //! on `Err`) to be the same: a decoder that reads past the end of `src` copies sentinel bytes
-//! into `dst`. The reviewer's repros are pinned with a 0xEE sentinel and a count of 0xEE bytes.
+//! into `dst`. Two known over-read blocks are pinned with a 0xEE sentinel and a count of 0xEE bytes.
 //!
 //! `max_compressed_len` (R4) is the true bound `raw_len + 8`, and a `dst` of exactly that size
 //! always works.
@@ -303,7 +303,7 @@ fn assert_no_sentinel(name: &str, block: &[u8], raw_len: usize, prefill: bool) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Review round 2, repro A: today `Err(Corrupt)` with 3,931 0xEE bytes left in `dst`.
+/// Block A once gave `Err(Corrupt)` with 3,931 0xEE bytes left in `dst`.
 #[test]
 fn r1_repro_a_exact_slice_reads_past_src() {
     let (b, n) = repro_a();
