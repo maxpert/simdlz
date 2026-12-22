@@ -27,7 +27,8 @@ Assumptions the generator makes for the API:
 - `max_size`, `segment`, `kmer` and `step` map to the reference's `size`, `k`, `d` and `cstep`; the other
   trainer constants stay at `adopted()`.
 
-Regenerate (needs the reference crate's sources; the reference copy is made and removed by the script):
+Regenerate (needs the reference crate's original sources, which are not in this repository; `simdlz-bench/src/orig/`
+holds the same code with other module paths; the reference copy is made and removed by the script):
 
 ```sh
 SIMDLZ_REFERENCE_SRC=<reference crate dir> CARGO_TARGET_DIR=<target dir> tools/golden-gen/run.sh

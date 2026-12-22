@@ -222,7 +222,7 @@ How each default path reaches that speed without requiring padding from the call
 | Choice | Once, at context construction. No environment override; a caller that wants one maps its own setting to `with_isa` |
 | Granularity | One entry point per (operation, ISA): the generic plain-Rust codec is monomorphised over the level's primitive set inside a `#[target_feature]` function, so leaf kernels inline. One indirect call per block |
 | Primitives | `mismatch_w`, `copy16`, `copy32`, `fill16`, `narrow_u16`, `run4_count` for the encoder; `copy16`, `copy32`, `fill16`, `overlap_short`, `overlap_run32` for the decoder. Everything else is shared plain Rust |
-| Status | NEON and SSE4.2 measured on real hardware, byte-identical across levels and hosts. SIMD against scalar, same bytes: encode 1.01× / decode 1.01–1.02× on Apple M-series, 1.05× / 1.06–1.11× on Ivy Bridge. **AVX2 has not been timed**: it is compiled, reviewed and its control flow is covered by the scalar test path `scalar_w32` |
+| Status | NEON and SSE4.2 measured on real hardware, byte-identical across levels and hosts. SIMD against scalar, same bytes: encode 1.01× / decode 1.01–1.02× on Apple M-series, 1.05× / 1.06–1.11× on Ivy Bridge. **AVX2 has not been run on real hardware**: it is compiled, reviewed and its control flow is covered by the scalar test path `scalar_w32` |
 | Big-endian | Not built or tested in 0.1. The scalar path uses explicit little-endian loads wherever bytes are stored, including the index hash |
 
 ## 6. Memory
@@ -295,7 +295,7 @@ A workspace of two crates:
 | `simdlz/src/simd/{mod,scalar,neon,x86,selftest}.rs` | The private kernel tables and detection; primitives per ISA; the primitive self-test. `unsafe` |
 | `simdlz/src/frame.rs` | Feature `frame` |
 | `simdlz/tests/` | Golden vectors (FORMAT §3), round trip, hostile, API no-panic tests; public API only |
-| `simdlz-bench/` (`publish = false`) | Speed gates of §4 against the frozen baseline (`orig/`); C oracles and baselines `zxc-compress-sys`, `lzzzz` (LZ4) and `zstd`; mutation harness. The only place C code is built |
+| `simdlz-bench/` (`publish = false`) | Speed gates of §4 against the frozen baseline (`orig/`); C oracles and baselines `zxc-compress-sys`, `lzzzz` (LZ4) and `zstd`. The only place C code is built |
 | `tools/golden-gen/` | Regenerates the golden vectors from a frozen reference crate; not part of the workspace |
 | `README.md`, `FORMAT.md`, `DESIGN.md`, `LICENSE` (MIT), `LICENSE-THIRD-PARTY` | |
 
@@ -312,8 +312,8 @@ Features of `simdlz`:
 
 Tests: differential (each ISA against scalar: same bytes, same error, over valid blocks and mutants), cross-platform
 digests, an oracle (the C ZXC decoder decodes our blocks; decoded bytes compared), thousands of mutants per decode
-entry with a canary around every buffer, and debug-build runs. Miri on the scalar path and changed kernels when
-asked. `cargo-fuzz` targets are not in the tree yet.
+entry with a canary around every buffer, and debug-build runs. Miri is run by hand, on the scalar path and
+changed kernels. `cargo-fuzz` targets are not in the tree yet.
 
 ## 9. What the caller owns
 

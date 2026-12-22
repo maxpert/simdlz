@@ -174,7 +174,7 @@ encoder-dictionary blob (§4). The block format needs no hash.
 
 ## 3. Golden vectors
 
-Checked into the repository as `tests/golden/`, one `manifest.txt` line per vector: name, `raw_len`, dictionary file,
+Checked into the repository as `simdlz/tests/golden/`, one `manifest.txt` line per vector: name, `raw_len`, dictionary file,
 expected result (`ok` + XXH3-64 of the decoded bytes, or the error class), and for encode vectors the XXH3-64 of the
 block. Every decoder entry point and every ISA runs all of them.
 
