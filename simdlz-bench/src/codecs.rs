@@ -31,7 +31,7 @@ pub fn all(training: &[u8], block: usize) -> Vec<(&'static str, Box<dyn Codec>)>
         ("lz4+dict", Box::new(Lz4Dict::new(training, block))),
         ("simdlz", Box::new(Simdlz::new())),
         ("lz4", Box::new(Lz4::new())),
-        ("zstd+dict", Box::new(Zstd::with_dictionary(training))),
+        ("zstd+dict", Box::new(ZstdDict::new(training, block))),
         ("zstd", Box::new(Zstd::new())),
         ("zxc+dict", Box::new(Zxc::new(block, train_zxc(training)))),
         ("zxc", Box::new(Zxc::new(block, Vec::new()))),
@@ -60,6 +60,32 @@ pub fn versions() -> String {
         zstd::zstd_safe::version_string(),
         zxc.to_string_lossy()
     )
+}
+
+/// A copy of a dictionary with room behind it. The room starts at 32 modulo 64, the place that
+/// simdlz chooses for the blocks in its own buffer.
+struct Prefix {
+    buf: Vec<u8>,
+    dict_at: usize,
+    room_at: usize,
+}
+
+impl Prefix {
+    fn new(dict: &[u8], room: usize) -> Self {
+        let mut buf = vec![0; 64 + dict.len() + room];
+        let unaligned = buf.as_ptr() as usize + dict.len();
+        let dict_at = (32 + 64 - unaligned % 64) % 64;
+        let room_at = dict_at + dict.len();
+        buf[dict_at..room_at].copy_from_slice(dict);
+        Prefix {
+            buf,
+            dict_at,
+            room_at,
+        }
+    }
+    fn dict(&self) -> &[u8] {
+        &self.buf[self.dict_at..self.room_at]
+    }
 }
 
 // ------------------------------------------------------------------ simdlz
@@ -248,32 +274,6 @@ impl Codec for Lz4 {
     }
 }
 
-/// A copy of a dictionary with room behind it. The room starts at 32 modulo 64, the place that
-/// simdlz chooses for the blocks in its own buffer.
-struct Lz4Prefix {
-    buf: Vec<u8>,
-    dict_at: usize,
-    room_at: usize,
-}
-
-impl Lz4Prefix {
-    fn new(dict: &[u8], room: usize) -> Self {
-        let mut buf = vec![0; 64 + dict.len() + room];
-        let unaligned = buf.as_ptr() as usize + dict.len();
-        let dict_at = (32 + 64 - unaligned % 64) % 64;
-        let room_at = dict_at + dict.len();
-        buf[dict_at..room_at].copy_from_slice(dict);
-        Lz4Prefix {
-            buf,
-            dict_at,
-            room_at,
-        }
-    }
-    fn dict(&self) -> &[u8] {
-        &self.buf[self.dict_at..self.room_at]
-    }
-}
-
 /// LZ4 level 1 with a dictionary (the stream interface).
 ///
 /// Each block is copied behind the dictionary and compressed there, with a copy of a stream that
@@ -285,10 +285,10 @@ struct Lz4Dict {
     /// Holds pointers into `plain`.
     loaded: Lz4Stream,
     /// The dictionary and the block to compress.
-    plain: Lz4Prefix,
+    plain: Prefix,
     /// The dictionary and the decompressed block. Not `plain`, where a block that was just
     /// compressed would hide a decompressor that writes nothing.
-    decoded: Lz4Prefix,
+    decoded: Prefix,
 }
 
 impl Lz4Dict {
@@ -306,7 +306,7 @@ impl Lz4Dict {
         };
         let content = &trained[header..];
         let dict = &content[content.len().saturating_sub(DICT_SIZE)..];
-        let plain = Lz4Prefix::new(dict, block);
+        let plain = Prefix::new(dict, block);
         let loaded = Lz4Stream::new();
         // SAFETY: `plain` lives as long as `loaded`, its heap buffer never moves, and the
         // dictionary in it is never written again.
@@ -315,7 +315,7 @@ impl Lz4Dict {
             working: Lz4Stream::new(),
             loaded,
             plain,
-            decoded: Lz4Prefix::new(dict, output_len(block)),
+            decoded: Prefix::new(dict, output_len(block)),
         }
     }
 }
@@ -345,7 +345,7 @@ impl Codec for Lz4Dict {
         n as usize
     }
     fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, _: &'a mut [u8]) -> &'a [u8] {
-        let Lz4Prefix {
+        let Prefix {
             buf,
             dict_at,
             room_at,
@@ -377,8 +377,20 @@ fn train_zstd(training: &[u8], size: usize) -> Vec<u8> {
     zstd::dict::from_samples(&samples, size).expect("zstd training")
 }
 
-/// zstd level 1, one frame per block. The frames omit the content size and the dictionary ID,
-/// which the blocks of the other codecs do not store either.
+/// A zstd level 1 compressor that writes one frame per block. The frames omit the content size and
+/// the dictionary ID, which the blocks of the other codecs do not store either.
+fn zstd_compressor(dict: &[u8]) -> zstd::bulk::Compressor<'static> {
+    let mut c = zstd::bulk::Compressor::with_dictionary(1, dict).expect("zstd dictionary");
+    for p in [
+        CParameter::ContentSizeFlag(false),
+        CParameter::DictIdFlag(false),
+    ] {
+        c.set_parameter(p).expect("zstd parameter");
+    }
+    c
+}
+
+/// zstd without a dictionary.
 struct Zstd {
     c: zstd::bulk::Compressor<'static>,
     d: zstd::bulk::Decompressor<'static>,
@@ -386,29 +398,10 @@ struct Zstd {
 
 impl Zstd {
     fn new() -> Self {
-        Self::configure(
-            zstd::bulk::Compressor::new(1).expect("zstd"),
-            zstd::bulk::Decompressor::new().expect("zstd"),
-        )
-    }
-    fn with_dictionary(training: &[u8]) -> Self {
-        let dict = train_zstd(training, MAX_DICT_SIZE);
-        Self::configure(
-            zstd::bulk::Compressor::with_dictionary(1, &dict).expect("zstd dictionary"),
-            zstd::bulk::Decompressor::with_dictionary(&dict).expect("zstd dictionary"),
-        )
-    }
-    fn configure(
-        mut c: zstd::bulk::Compressor<'static>,
-        d: zstd::bulk::Decompressor<'static>,
-    ) -> Self {
-        for p in [
-            CParameter::ContentSizeFlag(false),
-            CParameter::DictIdFlag(false),
-        ] {
-            c.set_parameter(p).expect("zstd parameter");
+        Zstd {
+            c: zstd_compressor(&[]),
+            d: zstd::bulk::Decompressor::new().expect("zstd"),
         }
-        Zstd { c, d }
     }
 }
 
@@ -416,12 +409,89 @@ impl Codec for Zstd {
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
         self.c.compress_to_buffer(src, dst).expect("zstd")
     }
-    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
-        let n = self
-            .d
-            .decompress_to_buffer(block, &mut out[..raw_len])
-            .expect("zstd");
+    fn decompress<'a>(&'a mut self, block: &[u8], _: usize, out: &'a mut [u8]) -> &'a [u8] {
+        // Like LZ4, zstd is told the size of the whole buffer.
+        let n = self.d.decompress_to_buffer(block, out).expect("zstd");
         &out[..n]
+    }
+}
+
+extern "C" {
+    // Part of zstd's static interface, which `zstd_sys` declares only with a feature.
+    fn ZSTD_createDDict_byReference(dict: *const c_void, len: usize) -> *mut zstd_sys::ZSTD_DDict;
+}
+
+/// zstd with a dictionary.
+///
+/// The decompressor refers to the dictionary in `decoded` and writes directly behind it. zstd then
+/// treats both as one piece of memory, which is faster than a separate output buffer.
+struct ZstdDict {
+    c: zstd::bulk::Compressor<'static>,
+    d: *mut zstd_sys::ZSTD_DCtx,
+    /// Holds pointers into `decoded`.
+    prepared: *mut zstd_sys::ZSTD_DDict,
+    /// The dictionary and the decompressed block.
+    decoded: Prefix,
+}
+
+impl ZstdDict {
+    fn new(training: &[u8], block: usize) -> Self {
+        let dict = train_zstd(training, MAX_DICT_SIZE);
+        let decoded = Prefix::new(&dict, output_len(block));
+        // SAFETY: the dictionary in `decoded` is passed with its length. It lives as long as
+        // `prepared`, its heap buffer never moves, and it is never written again.
+        let (d, prepared) = unsafe {
+            (
+                zstd_sys::ZSTD_createDCtx(),
+                ZSTD_createDDict_byReference(decoded.dict().as_ptr().cast(), dict.len()),
+            )
+        };
+        assert!(!d.is_null() && !prepared.is_null(), "zstd context");
+        ZstdDict {
+            c: zstd_compressor(&dict),
+            d,
+            prepared,
+            decoded,
+        }
+    }
+}
+
+impl Codec for ZstdDict {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        self.c.compress_to_buffer(src, dst).expect("zstd")
+    }
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, _: &'a mut [u8]) -> &'a [u8] {
+        let Prefix { buf, room_at, .. } = &mut self.decoded;
+        let room = buf.len() - *room_at;
+        assert!(raw_len <= room);
+        // SAFETY: both objects are live. zstd reads `block` within its length and the dictionary
+        // in `buf`, and writes at most `room` bytes behind the dictionary, up to the end of `buf`.
+        let n = unsafe {
+            zstd_sys::ZSTD_decompress_usingDDict(
+                self.d,
+                buf.as_mut_ptr().add(*room_at).cast(),
+                room as _,
+                block.as_ptr().cast(),
+                block.len() as _,
+                self.prepared,
+            )
+        };
+        // SAFETY: a pure function of its argument.
+        assert!(
+            unsafe { zstd_sys::ZSTD_isError(n) } == 0,
+            "zstd decompression failed"
+        );
+        &buf[*room_at..][..n as usize]
+    }
+}
+
+impl Drop for ZstdDict {
+    fn drop(&mut self) {
+        // SAFETY: created in `new` and freed only here.
+        unsafe {
+            zstd_sys::ZSTD_freeDCtx(self.d);
+            zstd_sys::ZSTD_freeDDict(self.prepared);
+        }
     }
 }
 
