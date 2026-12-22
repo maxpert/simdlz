@@ -219,7 +219,7 @@ pub fn d1() -> Vec<Vector> {
         let (b, e) = seq("none", &[op(b"abcdefg", 7, 20 + extra)], b"", None, false);
         v.push(ok("D1", &format!("ml-escape-{extra}"), "none", b, e));
     }
-    // A non-shortest varint is accepted (DESIGN.md D6): ll = 15 + 5 written as [0x85, 0x00].
+    // A non-shortest varint is accepted (FORMAT.md §1.6): ll = 15 + 5 written as [0x85, 0x00].
     let lits = random(400, 20);
     let (mut p, e) = plan(&[], &[op(&lits, 20, 5)], b"", Some(true), false);
     assert_eq!(p.ext, vec![5]);

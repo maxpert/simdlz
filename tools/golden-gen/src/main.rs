@@ -357,7 +357,7 @@ fn main() {
             }
         }
     }
-    eprintln!("D1: {d1n} vectors; D2: {d2n} vectors; D2 accepted by the reference decoder (new-in-v1 rules): {d2_reference_ok:?}");
+    eprintln!("D1: {d1n} vectors; D2: {d2n} vectors; D2 accepted by the reference decoder (rules stricter than ZXC): {d2_reference_ok:?}");
 
     // ---------------------------------------------------------------- F1 frames
     let mut frames_bin: Vec<u8> = Vec::new();

@@ -1,5 +1,5 @@
 //! Verbatim excerpt of an earlier implementation's index module:
-//! the helpers and rule 3 (`freq3`), the index the DESIGN.md §7 Decision builds from dictionary
+//! the helpers and rule 3 (`freq3`), the index the DESIGN.md §7 builds from dictionary
 //! bytes alone. Only the `use` of `T2` (unused here) is dropped. Added to a copy of the
 //! reference crate by `tools/golden-gen/run.sh`. Not rustfmt-ed, to stay verbatim.
 #![allow(dead_code)]
