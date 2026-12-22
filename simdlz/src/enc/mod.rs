@@ -39,10 +39,12 @@ const P64: u64 = 0x9E37_79B1_85EB_CA87;
 pub(crate) const BITS_1K: u32 = 10;
 pub(crate) const BITS_4K: u32 = 12;
 pub(crate) const BITS_64K: u32 = 13;
-/// After four misses the step grows by the distance since the last match, shifted right by this:
-/// without a dictionary, and with one (a match is then more likely further on).
-const SKIP_PLAIN: u32 = 5;
-const SKIP_DICT: u32 = 6;
+/// After four misses the step grows by the distance since the last match, shifted right by this,
+/// in the loops with one lookup at each position ([`encode_plain`], [`encode_dict_large`]).
+const SKIP_ONE_TABLE: u32 = 5;
+/// The same for the loop with two lookups ([`encode_dict`]), which skips later: its blocks are
+/// short, and a match in the dictionary is likely further on.
+const SKIP_TWO_TABLES: u32 = 6;
 /// Blocks shorter than this are not searched for matches.
 const MIN_SEARCH: usize = 16;
 /// Dictionary index: 6-byte hash, 2^14 slots of 4 B (u16 tag << 16 | u16 position).
@@ -462,7 +464,7 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
                     at!(2);
                     at!(3);
                     ip += 4;
-                    ip += (ip - anchor) >> SKIP_PLAIN;
+                    ip += (ip - anchor) >> SKIP_ONE_TABLE;
                 }
                 while ip < limit {
                     let (r, x) = probe!(ip);
@@ -488,8 +490,9 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
     }
 }
 
-/// As [`encode_plain`], with a dictionary, for blocks of up to [`DICT_TWO_TABLES_MAX`] bytes: at each position the in-block candidate and the index
-/// slot; the longer match wins, the in-block one if they are equal.
+/// As [`encode_plain`], with a dictionary, for blocks of up to [`DICT_TWO_TABLES_MAX`] bytes: at
+/// each position the in-block candidate and the index slot; the longer match wins, the in-block
+/// one if they are equal.
 #[inline(always)]
 pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
     sc: &mut EncScratch,
@@ -555,7 +558,7 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
                     at!(2);
                     at!(3);
                     ip += 4;
-                    ip += (ip - anchor) >> SKIP_DICT;
+                    ip += (ip - anchor) >> SKIP_TWO_TABLES;
                 }
                 cold_path();
                 while ip < limit {
@@ -679,7 +682,7 @@ pub(crate) unsafe fn encode_dict_large<S: Simd>(
                     at!(2);
                     at!(3);
                     ip += 4;
-                    ip += (ip - anchor) >> SKIP_DICT;
+                    ip += (ip - anchor) >> SKIP_ONE_TABLE;
                 }
                 while ip < limit {
                     at!(0);

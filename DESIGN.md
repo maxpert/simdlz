@@ -308,7 +308,7 @@ position, and the four tokens of a group can be loaded together.
 
 Index entries hold 16 more bits of the hash, so most false candidates are rejected without reading the bytes. After
 repeated misses the encoder starts to skip positions, which keeps it fast on data that does not compress. It skips
-sooner without a dictionary.
+later in the second loop, for smaller blocks with a dictionary.
 
 **Why large blocks use a copy.** One lookup at each position is faster than two, but the copy takes time for every
 block, which only a large one makes up for. Offsets are at most 65,535, so the part of a large dictionary that is in
