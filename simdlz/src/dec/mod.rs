@@ -264,6 +264,35 @@ const OVERRUN: usize = 64;
 /// The largest `offset - 1` of any width.
 const MAX_OFFSET_VALUE: usize = 0xFFFF;
 
+/// The bytes from the address `at` to the limit `lim`; negative if `at` is past it. The two are in
+/// one allocation or just outside it, so less than `isize::MAX` apart: the difference is right even
+/// if one of them has wrapped. Totals are compared with this. Adding them to an address could wrap,
+/// as a block can claim more than there is between its output and the end of the address space.
+#[inline(always)]
+fn room(at: usize, lim: usize) -> isize {
+    lim.wrapping_sub(at) as isize
+}
+
+/// The address at or before which the literals of a batch must end, for `n_lit` literals at `l0`
+/// with `len >= n_lit` readable bytes: `OVERRUN` bytes are readable there. It can be before `l0`.
+#[inline(always)]
+fn literal_limit(l0: usize, n_lit: usize, len: usize) -> usize {
+    let missing = OVERRUN.saturating_sub(len - n_lit);
+    l0.wrapping_add(n_lit).wrapping_sub(missing)
+}
+
+/// The address at or before which the output of a batch must end, for `cap` writable bytes at
+/// `dst`: `OVERRUN` bytes are writable there. It can be before `dst`. An output in the first 64 KiB
+/// of the address space, where `copy_seq` could not check an offset, gets no batches at all.
+#[inline(always)]
+fn output_limit(dst: usize, cap: usize) -> usize {
+    if dst > MAX_OFFSET_VALUE {
+        dst.wrapping_add(cap).wrapping_sub(OVERRUN)
+    } else {
+        0
+    }
+}
+
 /// The four values `offset - 1` = 15.
 const fn far_offsets(bits: usize) -> u64 {
     15 | 15 << bits | 15 << (2 * bits) | 15 << (3 * bits)
@@ -360,8 +389,7 @@ fn groups_that_fit(
 ///
 /// The last 1 to 3 sequences are decoded as a full group whose other sequences are empty. A group
 /// with a longer extra, or with less than `OVERRUN` bytes behind its literals or its output, goes
-/// to
-/// `exact_seqs`.
+/// to `exact_seqs`.
 ///
 /// # Safety
 /// `s` as `sections` returns it for a block of `n` bytes, with offsets of width `W`; `cap >= n`
@@ -395,15 +423,8 @@ pub(crate) unsafe fn seqs_plain<S: Simd, const W: u8>(
         };
         let d_end = dst.add(cap);
         let floor = dst as usize;
-        // Addresses at or before which the literals and the output of a batch must end.
-        let l_lim = (c.l as usize + s.n_lit).min((c.l as usize + s.lits.len()) - OVERRUN);
-        // An output in the first 64 KiB of the address space, where copy_seq could not check an
-        // offset, gets no batches at all.
-        let d_lim = if floor > MAX_OFFSET_VALUE {
-            (d_end as usize).saturating_sub(OVERRUN)
-        } else {
-            0
-        };
+        let l_lim = literal_limit(c.l as usize, s.n_lit, s.lits.len());
+        let d_lim = output_limit(floor, cap);
 
         // The partial group, filled up with sequences without literals or match. The offsets of
         // those are 16 (the common path of copy_seq) if there is a full group, which writes 20
@@ -455,7 +476,10 @@ pub(crate) unsafe fn seqs_plain<S: Simd, const W: u8>(
             }
             // The groups to copy: `n_copy` full ones, then the partial one if `with_partial`.
             let mut n_copy = g.groups;
-            if c.l as usize + g.lits > l_lim || c.d as usize + g.lits + g.matches > d_lim {
+            let lit_room = room(c.l as usize, l_lim);
+            let out_room = room(c.d as usize, d_lim);
+            // The totals are sums of at most 4 * (BATCH + 1) lengths below 256.
+            if g.lits as isize > lit_room || (g.lits + g.matches) as isize > out_room {
                 cold_path();
                 let parsed = g.groups + with_partial as usize;
                 let (k, used) = groups_that_fit(
@@ -468,8 +492,8 @@ pub(crate) unsafe fn seqs_plain<S: Simd, const W: u8>(
                             u32::from_le_bytes(last_tokens)
                         }
                     },
-                    l_lim as isize - c.l as isize,
-                    d_lim as isize - c.d as isize,
+                    lit_room,
+                    out_room,
                 );
                 with_partial &= k == parsed;
                 n_copy = k - with_partial as usize;
@@ -886,8 +910,7 @@ unsafe fn plain_seqs<S: Simd>(
 /// Decodes a block of `n` bytes without a dictionary into `dst`, which has `cap >= n` writable,
 /// possibly uninitialised bytes; `cap = n + ZPAD` gives the fast loop room up to the end of the
 /// block. On `Ok`, `dst[..n]` holds the block and the rest is working room, written only with bytes
-/// of
-/// `src`, of the RLE literals or of the output itself. Called only through a level's entry point.
+/// of `src`, of the RLE literals or of the output itself. Called only through a level's entry point.
 #[inline(always)]
 pub(crate) unsafe fn plain_impl<S: Simd>(
     rle: &mut Vec<u8>,
@@ -985,5 +1008,101 @@ pub(crate) unsafe fn own_ref_impl<S: Simd>(
             // SAFETY: forwarded caller contract.
             unsafe { own_seqs::<S>(&s, buf, dn, n) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOP: i128 = 1 << usize::BITS;
+
+    /// The most that a batch can add up to.
+    const MOST_LITS: usize = 4 * (BATCH + 1) * 142;
+    const MOST_OUT: usize = 4 * (BATCH + 1) * (142 + 147);
+
+    /// The check of `seqs_plain`, for one of the two totals.
+    fn fits(total: usize, at: usize, lim: usize) -> bool {
+        total as isize <= room(at, lim)
+    }
+
+    /// Start addresses for a buffer of `len` bytes: next to both ends of the address space, and
+    /// around the address where an `isize` changes sign.
+    fn starts(len: usize) -> Vec<usize> {
+        let top = usize::MAX - len;
+        let half = isize::MAX as usize;
+        let mut v = vec![MAX_OFFSET_VALUE + 1, MAX_OFFSET_VALUE + 1000];
+        v.extend([top, top - 1, top - 63, top - 64, top - 1000]);
+        v.extend([half - len, half - len / 2, half - 1, half, half + 1]);
+        v
+    }
+
+    /// `room` compares like the exact sums, wherever the buffer is. The sum of an address and a
+    /// total can be past the end of the address space, and the cursor past the limit.
+    #[test]
+    fn room_is_exact_at_the_ends_of_the_address_space() {
+        for cap in [1usize, 63, 64, 65, 2560, 65_536 + ZPAD] {
+            for dst in starts(cap) {
+                let lim = output_limit(dst, cap);
+                let exact_lim = dst as i128 + cap as i128 - OVERRUN as i128;
+                for used in [0, 1, cap / 2, cap.saturating_sub(64), cap - 1, cap] {
+                    let at = dst + used;
+                    for total in [0, 1, 63, 64, cap, 65_536, MOST_OUT] {
+                        let want = at as i128 + total as i128 <= exact_lim;
+                        let ctx = format!("cap {cap} at {dst:#x} + {used}, total {total}");
+                        assert_eq!(fits(total, at, lim), want, "{ctx}");
+                    }
+                }
+            }
+        }
+        // The case is covered: an address plus a batch's total can be past the end.
+        assert!(starts(2560)
+            .iter()
+            .any(|&a| a as i128 + MOST_OUT as i128 >= TOP));
+    }
+
+    /// The same for the literals, whose limit also depends on what can be read behind them.
+    #[test]
+    fn literal_limit_leaves_the_overrun_readable() {
+        for n_lit in [0usize, 1, 40, 63, 64, 65, 65_536] {
+            for behind in [1usize, 2, 63, 64, 65, 40_000] {
+                let len = n_lit + behind;
+                // A block can also start right behind the null address.
+                for l0 in starts(len).into_iter().chain([1, 8, 60, 100]) {
+                    let lim = literal_limit(l0, n_lit, len);
+                    let exact_lim = l0 as i128 + n_lit.min(len) as i128;
+                    let exact_lim = exact_lim.min(l0 as i128 + len as i128 - OVERRUN as i128);
+                    for used in [0, n_lit / 2, n_lit] {
+                        for total in [0, 1, n_lit - used, n_lit - used + 1, MOST_LITS] {
+                            let want = (l0 + used) as i128 + total as i128 <= exact_lim;
+                            let ctx = format!("{n_lit} + {behind} at {l0:#x} + {used}, {total}");
+                            assert_eq!(fits(total, l0 + used, lim), want, "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An output that starts in the first 64 KiB of the address space gets no batch, not even an
+    /// empty one, although the block may reach past them.
+    #[test]
+    fn no_batches_in_the_first_64_kib() {
+        for dst in [1usize, 16, 4096, MAX_OFFSET_VALUE - 1, MAX_OFFSET_VALUE] {
+            let cap = 65_536 + ZPAD;
+            let lim = output_limit(dst, cap);
+            for used in [0, 1, 4096, 65_536, cap] {
+                for total in [0, 20, MOST_OUT] {
+                    assert!(!fits(total, dst + used, lim), "{dst} + {used}, {total}");
+                }
+                let lens = [0x0500_0500_0500_0500u64; 2];
+                let r = groups_that_fit(&lens, |_| 0, isize::MAX, room(dst + used, lim));
+                assert_eq!(r, (0, 0), "{dst} + {used}");
+            }
+        }
+        // The first address above has them.
+        let dst = MAX_OFFSET_VALUE + 1;
+        assert!(fits(2560, dst, output_limit(dst, 2560 + OVERRUN)));
+        assert!(!fits(2561, dst, output_limit(dst, 2560 + OVERRUN)));
     }
 }
