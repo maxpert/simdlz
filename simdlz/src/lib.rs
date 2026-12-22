@@ -448,8 +448,8 @@ impl Compressor {
             level: Level::Default,
         }
     }
-    /// Allocates the working memory for blocks of up to `max_raw_len` bytes of input. Later calls
-    /// for such blocks allocate nothing, except to grow the output of
+    /// Allocates the working memory for blocks of up to `max_raw_len` bytes of input, with or without
+    /// a dictionary. Later calls for such blocks allocate nothing, except to grow the output of
     /// [`Compressor::compress_block_append`].
     ///
     /// # Errors
@@ -460,6 +460,8 @@ impl Compressor {
             return Err(Error::InputTooLarge);
         }
         self.s.reserve(max_raw_len);
+        // Whether these blocks will have a dictionary is not known here.
+        self.s.reserve_index_copy(max_raw_len);
         Ok(())
     }
     /// Compresses `src` into one block at the start of `dst`, and returns the length of the block.
@@ -514,6 +516,7 @@ impl Compressor {
             match dict {
                 // An empty dictionary has no matches: the loop without one is the faster way.
                 Some(d) if !d.as_bytes().is_empty() => {
+                    self.s.reserve_index_copy(src.len());
                     (self.k.encode_dict)(&mut self.s, src, &d.index(), dst, cap)
                 }
                 _ => (self.k.encode_plain)(&mut self.s, src, dst, cap),

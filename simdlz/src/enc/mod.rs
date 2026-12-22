@@ -6,12 +6,18 @@
 //! prefilter (`run4_count`). Everything else (hashing, probing, parsing, varints, the block
 //! assembly, RLE encoding) is shared scalar code, so every level writes the same bytes.
 //!
-//! There are two loops, [`encode_plain`] and [`encode_dict`]. Both use minimum match 5 and in-block
-//! candidates at any distance from 1, from a table that holds the last position per hash of 5
-//! bytes. The table is cleared for each block; its size depends on the block's ([`table_bits`]).
-//! Dictionary candidates come from an index of 2^14 slots (u16 tag + u16 position each) by a hash
-//! of 6 bytes; the two hashes share one multiply. The longer candidate wins. After every four
-//! misses in a row the step grows by a fraction of the distance since the last match.
+//! There are three loops, all with minimum match 5 and candidates at any distance from 1:
+//!
+//! - [`encode_plain`], without a dictionary: a table holds the last position in the block per hash
+//!   of 5 bytes. It is cleared for each block; its size depends on the block's ([`table_bits`]).
+//! - [`encode_dict`], for blocks of up to [`DICT_TWO_TABLES_MAX`] bytes with a dictionary: the same
+//!   table, and the dictionary's index of 2^14 slots (u16 tag + u16 position each) by a hash of 6
+//!   bytes. The two hashes share one multiply. The longer candidate wins.
+//! - [`encode_dict_large`], for longer ones: one table, which starts as a copy of the index and
+//!   takes the positions in the block as well.
+//!
+//! After every four misses in a row the step grows by a fraction of the distance since the last
+//! match.
 
 use core::hint::cold_path;
 use core::ptr;
@@ -43,6 +49,11 @@ const MIN_SEARCH: usize = 16;
 pub(crate) const IX_HSH: u32 = 64 - 8 * 6;
 pub(crate) const IX_BITS: u32 = 14;
 pub(crate) const IX_SLOTS: usize = 1 << IX_BITS;
+/// Blocks of up to this many bytes are searched with the dictionary's index next to the in-block
+/// table; longer ones with a working copy of the index alone. The copy costs 64 KiB of writes per
+/// block, and one lookup per position instead of two pays for that only in a large block. The part
+/// of the dictionary in reach also shrinks along the block, so the second lookup finds less there.
+pub(crate) const DICT_TWO_TABLES_MAX: usize = 16 * 1024;
 /// Encoder working room past `raw_len` in the parse buffer (literal over-copies and the header).
 pub(crate) const ENC_ROOM: usize = 128;
 /// A destination of at least `raw_len + DIRECT_ROOM` bytes is the parse buffer itself (the
@@ -150,6 +161,9 @@ impl IndexRef<'_> {
 pub(crate) struct EncScratch {
     /// The in-block table: the last position per hash. An empty entry is position 0.
     table: Vec<u16>,
+    /// The working copy of a dictionary's index, `IX_SLOTS` slots; empty until needed
+    /// ([`EncScratch::reserve_index_copy`]). Every block overwrites it first.
+    index_copy: Vec<u32>,
     toks: Vec<u8>,
     /// `offset - 1` of each token.
     offs: Vec<u16>,
@@ -164,6 +178,7 @@ impl EncScratch {
     pub(crate) fn new() -> EncScratch {
         EncScratch {
             table: Vec::new(),
+            index_copy: Vec::new(),
             toks: Vec::new(),
             offs: Vec::new(),
             ext: Vec::new(),
@@ -190,8 +205,18 @@ impl EncScratch {
         self.max = max;
     }
 
+    /// Allocates the working copy of the index, which a block of `len` bytes with a dictionary
+    /// needs above [`DICT_TWO_TABLES_MAX`].
+    #[inline(always)]
+    pub(crate) fn reserve_index_copy(&mut self, len: usize) {
+        if len > DICT_TWO_TABLES_MAX && self.index_copy.is_empty() {
+            self.index_copy = vec![0; IX_SLOTS];
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.table.capacity() * 2
+            + self.index_copy.capacity() * 4
             + self.toks.capacity()
             + self.offs.capacity() * 2
             + self.ext.capacity()
@@ -347,7 +372,7 @@ unsafe fn extend_back(
     p
 }
 
-// ------------------------------------------------------------------ the two loops
+// ------------------------------------------------------------------ the three loops
 
 /// Where the search for matches ends: 8 bytes can be read at every position before it.
 #[inline(always)]
@@ -359,7 +384,7 @@ fn search_limit(len: usize) -> usize {
     }
 }
 
-/// What both loops share before the parse. `$len` is the block's length.
+/// What the loops share before the parse. `$len` is the block's length.
 macro_rules! start {
     ($sc:ident, $dst:ident, $cap:ident, $len:ident) => {{
         debug_assert!($len > 0 && $len <= $sc.max);
@@ -463,7 +488,7 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
     }
 }
 
-/// As [`encode_plain`], with a dictionary: at each position the in-block candidate and the index
+/// As [`encode_plain`], with a dictionary, for blocks of up to [`DICT_TWO_TABLES_MAX`] bytes: at each position the in-block candidate and the index
 /// slot; the longer match wins, the in-block one if they are equal.
 #[inline(always)]
 pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
@@ -569,6 +594,127 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
                 break;
             }
             *table.add(hash(hmul(rd64(sp.add(end - 2)), IX_HSH))) = (end - 2) as u16;
+            ip = end;
+        }
+        assemble::<S>(sc, src, dst, cap, lits, out, anchor)
+    }
+}
+
+/// As [`encode_dict`], for blocks above [`DICT_TWO_TABLES_MAX`] bytes, with one lookup at each
+/// position instead of two. The table starts as a copy of the index, and positions in the block
+/// replace its slots as the parse goes on.
+///
+/// Positions count from the start of the dictionary (`n` bytes): `q` in the block is `n + q`. A
+/// slot keeps the low 16 bits, so subtracting them from the current position mod 2^16 gives a
+/// distance of at most `MAX_OFF`. It is the distance of the position that was entered if that is
+/// in reach, and otherwise an arbitrary one. Either way it is only a candidate: what counts is
+/// whether the bytes at that distance match.
+///
+/// `sc.index_copy` must be allocated ([`EncScratch::reserve_index_copy`]).
+#[inline(always)]
+pub(crate) unsafe fn encode_dict_large<S: Simd>(
+    sc: &mut EncScratch,
+    src: &[u8],
+    ix: &IndexRef<'_>,
+    dst: *mut u8,
+    cap: usize,
+) -> Result<usize, Error> {
+    let len = src.len();
+    let limit = search_limit(len);
+    let sp = src.as_ptr();
+    let mut anchor = 0usize;
+    debug_assert!(len > DICT_TWO_TABLES_MAX);
+    debug_assert!(sc.index_copy.len() == IX_SLOTS);
+    // Nothing is assumed about the contents of a slot. An empty one (u32::MAX), one whose position is
+    // out of reach and one that aliases another position after the 16 bits wrapped all give some
+    // dist <= MAX_OFF, and the bounds of the reads follow from its range alone:
+    //  - 0: not a candidate.
+    //  - 1..=ip: the candidate is at r = ip - dist < ip in the block, and lim = len - ip bytes are
+    //    readable from there.
+    //  - ip + 1..=n + ip: it is at pos = n + ip - dist in the dictionary, and pos < n (it is 0 for
+    //    the largest, n + ip). ext_dict reads the dictionary to at most n + DPAD, the length of the
+    //    padded copy, and goes on at the start of the block if the match reaches the end of the
+    //    dictionary: at most lim - (n - pos) bytes from there, which end before len.
+    //  - above n + ip, with a dictionary shorter than 64 KiB: before its first byte, not a
+    //    candidate.
+    //
+    // SAFETY: slot numbers are the top IX_BITS bits of a hash, so below IX_SLOTS, the length of
+    // both tables. Positions are hashed at q < limit = len - 8 and at end - 2, where MM <= end <
+    // limit, so 8 bytes are readable there; the last 8 bytes of the block are only read as part of
+    // a match, up to len. Candidates are read within the bounds above, and extend_back reads at
+    // most r or pos bytes before them.
+    unsafe {
+        let (lits, mut out) = start!(sc, dst, cap, len);
+        let (dp, n) = (ix.d.as_ptr(), ix.n);
+        let table = sc.index_copy.as_mut_ptr();
+        ptr::copy_nonoverlapping(ix.tab.as_ptr(), table, IX_SLOTS);
+        // The slot of the 8 bytes at q, and what to enter there for q.
+        macro_rules! slot_of {
+            ($q:expr) => {{
+                let q: usize = $q;
+                let h = hmul(rd64(sp.add(q)), IX_HSH);
+                let tag = (h >> (64 - IX_BITS - 16)) as u32 & 0xFFFF;
+                let entry = tag << 16 | ((n + q) & 0xFFFF) as u32;
+                (table.add((h >> (64 - IX_BITS)) as usize), tag, entry)
+            }};
+        }
+        let mut ip = 0usize;
+        'outer: loop {
+            let dist = 'search: {
+                macro_rules! at {
+                    ($k:literal) => {
+                        let q = ip + $k;
+                        let (slot, tag, entry) = slot_of!(q);
+                        let s = *slot;
+                        *slot = entry;
+                        if s >> 16 == tag {
+                            ip = q;
+                            break 'search (n + q).wrapping_sub((s & 0xFFFF) as usize) & 0xFFFF;
+                        }
+                    };
+                }
+                while ip + 3 < limit {
+                    at!(0);
+                    at!(1);
+                    at!(2);
+                    at!(3);
+                    ip += 4;
+                    ip += (ip - anchor) >> SKIP_DICT;
+                }
+                while ip < limit {
+                    at!(0);
+                    ip += 1;
+                }
+                break 'outer;
+            };
+            let lim = len - ip;
+            let (mut ml, mut cand, mut behind) = (0, sp, 0);
+            if dist != 0 && dist <= ip {
+                let r = ip - dist;
+                ml = common::<S>(sp.add(r), sp.add(ip), lim, lim);
+                (cand, behind) = (sp.add(r), r);
+            } else if dist != 0 && dist <= n + ip {
+                let pos = n + ip - dist;
+                ml = ext_dict::<S>(dp, sp, n, pos, ip, lim, lim);
+                (cand, behind) = (dp.add(pos), pos);
+            }
+            if ml < MM {
+                cold_path();
+                ip += 1;
+                if ip >= limit {
+                    break;
+                }
+                continue;
+            }
+            let end = ip + ml;
+            let p = extend_back(sp, ip, cand, behind, anchor);
+            out.put_seq::<S>(sp, len, anchor, p, end - p, dist);
+            anchor = end;
+            if end >= limit {
+                break;
+            }
+            let (slot, _, entry) = slot_of!(end - 2);
+            *slot = entry;
             ip = end;
         }
         assemble::<S>(sc, src, dst, cap, lits, out, anchor)

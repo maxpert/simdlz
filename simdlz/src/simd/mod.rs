@@ -35,7 +35,7 @@ pub(crate) struct Kernels {
     pub(crate) isa: Isa,
     /// Encodes a block without a dictionary into `dst` (`cap` bytes); see `enc::encode_plain`.
     pub(crate) encode_plain: EncodePlainFn,
-    /// Encodes a block with a dictionary; see `enc::encode_dict`.
+    /// Encodes a block with a dictionary; see `enc::encode_dict` and `enc::encode_dict_large`.
     pub(crate) encode_dict: EncodeDictFn,
     /// Decodes a block without a dictionary; see `dec::plain_impl`.
     pub(crate) dec_plain: PlainFn,
@@ -303,9 +303,18 @@ macro_rules! level_entries {
             // SAFETY: forwarded caller contract.
             unsafe { $crate::enc::encode_dict::<$S, BITS>(e, src, ix, dst, cap) }
         }
+        #[inline(never)]
+        $(#[target_feature(enable = $feat)])?
+        unsafe fn dict_large_loop(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
+            // SAFETY: forwarded caller contract.
+            unsafe { $crate::enc::encode_dict_large::<$S>(e, src, ix, dst, cap) }
+        }
         pub(crate) unsafe fn encode_dict(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
-            // SAFETY: as encode_plain.
+            // SAFETY: as encode_plain; the caller allocated the index copy for a large block.
             unsafe {
+                if src.len() > $crate::enc::DICT_TWO_TABLES_MAX {
+                    return dict_large_loop(e, src, ix, dst, cap);
+                }
                 match $crate::enc::table_bits(src.len()) {
                     $crate::enc::BITS_1K => dict_loop::<{ $crate::enc::BITS_1K }>(e, src, ix, dst, cap),
                     $crate::enc::BITS_4K => dict_loop::<{ $crate::enc::BITS_4K }>(e, src, ix, dst, cap),

@@ -105,7 +105,6 @@ pub fn compress(
     }
     f.push(xxh3_64(&f) as u8);
     let mut c = Compressor::new();
-    c.reserve(bs.min(src.len()))?;
     for chunk in src.chunks(bs) {
         let at = f.len();
         f.extend_from_slice(&[0; LEN_BYTES]);
