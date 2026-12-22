@@ -92,17 +92,25 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 `simdlz-bench` compares simdlz with three C libraries: LZ4 1.10 at level 1, zstd 1.6 at level 1 and ZXC 1.1 at level 3,
 each writing its own format. It uses only the public API of simdlz. Building it needs a C compiler.
 
-**Data.** It reads six files from the directory named by `SIMDLZ_DATA`:
+**Data.** It reads thirteen files from the directory named by `SIMDLZ_DATA`, in two groups that each have their own
+geometric means. The first group, also used while choosing the compressor's settings:
 
 - `silesia/dickens`, `silesia/xml`, `silesia/nci`, `silesia/osdb` and `silesia/samba`, from the
   [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia);
 - `gh.jsonl`, the first 8 MiB of the uncompressed [GH Archive](https://www.gharchive.org/) file for the hour
   `2024-01-01-12`.
 
+The second group, not used for that, apart from confirming the block size at which the dictionary search changes:
+
+- `silesia/mozilla`, `silesia/mr`, `silesia/ooffice`, `silesia/reymont`, `silesia/sao`, `silesia/webster` and
+  `silesia/x-ray`, from the same corpus.
+
+At most the first 8 MiB of each file are read; some files are shorter.
+
 ```sh
 mkdir -p data/silesia
 curl -fL -o silesia.zip https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
-unzip silesia.zip dickens nci osdb samba xml -d data/silesia
+unzip silesia.zip -d data/silesia
 curl -fL https://data.gharchive.org/2024-01-01-12.json.gz | gunzip | head -c 8388608 > data/gh.jsonl
 ```
 
@@ -113,13 +121,13 @@ SIMDLZ_DATA=data cargo run -p simdlz-bench --release                  # 4 KiB bl
 SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block size, passes
 ```
 
-For each data set and codec, and then as a geometric mean over the data sets, the benchmark prints the compressed size
-as a fraction of the input and the speed of compression and decompression in MB/s. The workspace's release profile uses
-fat LTO and one codegen unit. The figures in [BENCHMARKS.md](BENCHMARKS.md) come from one run of each block size on each
-machine, with 31 passes for 4 KiB blocks and 11 for 1, 16 and 64 KiB.
+For each data set and codec, and then as a geometric mean over each group (`MEAN-6` and `MEAN-7`), the benchmark prints
+the compressed size as a fraction of the input and the speed of compression and decompression in MB/s. The workspace's
+release profile uses fat LTO and one codegen unit. The figures in [BENCHMARKS.md](BENCHMARKS.md) come from one run of
+each block size on each machine, with 15 passes for 4 KiB blocks and 7 for 1, 16 and 64 KiB.
 
-**Method.** Of the first 8 MiB of each file, 4 MiB train the dictionaries and the rest is the test data, cut into
-independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
+**Method.** Of the bytes read from each file, the first 4 MiB train the dictionaries and the rest is the test data, cut
+into independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
 passes. Each one compresses and then decompresses all blocks with each codec in turn, starting with a different codec
 every time. One extra pass comes first and is discarded, and each figure is the median of the others. Everything runs on
 one thread.

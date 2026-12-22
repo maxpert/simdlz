@@ -20,14 +20,39 @@ use codecs::Codec;
 const PER_FILE: usize = 8 << 20;
 const TRAINING: usize = 4 << 20;
 
-/// Name and path under `SIMDLZ_DATA` of each data set.
-const DATA_SETS: [(&str, &str); 6] = [
-    ("dickens", "silesia/dickens"),
-    ("xml", "silesia/xml"),
-    ("nci", "silesia/nci"),
-    ("osdb", "silesia/osdb"),
-    ("samba", "silesia/samba"),
-    ("gh", "gh.jsonl"),
+/// Data sets that share one geometric mean.
+struct Group {
+    mean: &'static str,
+    /// Name and path under `SIMDLZ_DATA` of each data set.
+    data_sets: &'static [(&'static str, &'static str)],
+}
+
+/// The first group was also used to choose the compressor's settings. The second was not, apart
+/// from confirming the block size at which the dictionary search changes.
+const GROUPS: [Group; 2] = [
+    Group {
+        mean: "MEAN-6",
+        data_sets: &[
+            ("dickens", "silesia/dickens"),
+            ("xml", "silesia/xml"),
+            ("nci", "silesia/nci"),
+            ("osdb", "silesia/osdb"),
+            ("samba", "silesia/samba"),
+            ("gh", "gh.jsonl"),
+        ],
+    },
+    Group {
+        mean: "MEAN-7",
+        data_sets: &[
+            ("mozilla", "silesia/mozilla"),
+            ("mr", "silesia/mr"),
+            ("ooffice", "silesia/ooffice"),
+            ("reymont", "silesia/reymont"),
+            ("sao", "silesia/sao"),
+            ("webster", "silesia/webster"),
+            ("x-ray", "silesia/x-ray"),
+        ],
+    },
 ];
 
 /// Compressed size as a fraction of the input, and nanoseconds per block in each direction.
@@ -63,9 +88,16 @@ fn run() -> Result<(), String> {
     let dir = std::env::var_os("SIMDLZ_DATA")
         .ok_or("set SIMDLZ_DATA to the data directory (DESIGN.md, section 4)")?;
     // Every file is read before the first measurement, so a missing one fails at once.
-    let data = DATA_SETS
+    let groups = GROUPS
         .iter()
-        .map(|&(name, file)| Ok((name, read(&Path::new(&dir).join(file), block)?)))
+        .map(|group| {
+            let data = group
+                .data_sets
+                .iter()
+                .map(|&(name, file)| Ok((name, read(&Path::new(&dir).join(file), block)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok((group.mean, data))
+        })
         .collect::<Result<Vec<_>, String>>()?;
 
     println!(
@@ -73,9 +105,28 @@ fn run() -> Result<(), String> {
         simdlz::Isa::detect().name(),
         codecs::versions()
     );
-    // Per codec, the sums of the logarithms of its figures, for the geometric means.
+    // The means are printed after every data set has been measured.
+    let means: Vec<_> = groups
+        .iter()
+        .map(|(mean, data)| (*mean, run_group(data, block, passes)))
+        .collect();
+    for (name, rows) in means {
+        for (label, f) in rows {
+            print_row(name, label, block, &f);
+        }
+    }
+    Ok(())
+}
+
+/// Measures and prints each data set, and returns the geometric means over them.
+fn run_group(
+    data: &[(&str, Vec<u8>)],
+    block: usize,
+    passes: usize,
+) -> Vec<(&'static str, Figures)> {
+    // Per codec, the sums of the logarithms of its figures.
     let mut sums: Vec<(&str, [f64; 3])> = Vec::new();
-    for (name, bytes) in &data {
+    for (name, bytes) in data {
         let (training, test) = bytes.split_at(TRAINING);
         let rows = measure(codecs::all(training, block), test, block, passes);
         sums.resize(rows.len(), ("", [0.0; 3]));
@@ -90,16 +141,17 @@ fn run() -> Result<(), String> {
             }
         }
     }
-    for (label, sum) in sums {
-        let [ratio, compress_ns, decompress_ns] = sum.map(|s| (s / data.len() as f64).exp());
-        let mean = Figures {
-            ratio,
-            compress_ns,
-            decompress_ns,
-        };
-        print_row("MEAN", label, block, &mean);
-    }
-    Ok(())
+    sums.into_iter()
+        .map(|(label, sum)| {
+            let [ratio, compress_ns, decompress_ns] = sum.map(|s| (s / data.len() as f64).exp());
+            let mean = Figures {
+                ratio,
+                compress_ns,
+                decompress_ns,
+            };
+            (label, mean)
+        })
+        .collect()
 }
 
 fn argument(args: &[String], at: usize, what: &str, default: usize) -> Result<usize, String> {
