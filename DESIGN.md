@@ -116,8 +116,8 @@ SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block si
 
 The workspace's release profile uses fat LTO and one codegen unit. For each data set and codec, and then as a geometric
 mean over the data sets, it prints the compressed size as a fraction of the input and the speed of compression and
-decompression in MB/s. The README's figures come from one run of each block size on each machine, with 31 passes
-for 4 KiB blocks and 11 for 1, 16 and 64 KiB.
+decompression in MB/s. The figures in [BENCHMARKS.md](BENCHMARKS.md) come from one run of each block size on each
+machine, with 31 passes for 4 KiB blocks and 11 for 1, 16 and 64 KiB.
 
 **Method.** Of the first 8 MiB of each file, 4 MiB train the dictionaries and the rest is the test data, cut into
 independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
@@ -164,7 +164,7 @@ not affect the output either.
 x86 Linux, which uses the scalar code. The tests compare every level that the CPU supports with the scalar code.
 
 **Measured speed.** NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy Bridge) have been measured against LZ4; the
-[README](README.md#performance) has the results. The speed of the AVX2 kernels has not been measured.
+[BENCHMARKS.md](BENCHMARKS.md) has the results. The speed of the AVX2 kernels has not been measured.
 
 **What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle adds
 the extras of a group to its four tokens and so gives eight lengths (§11). Elsewhere, most of the speed comes from the
