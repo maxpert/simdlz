@@ -6,10 +6,15 @@
 back on its own. It is for programs that keep many such pieces and read them far more often than they write them:
 database pages, cache entries, log records, messages.
 
-Like LZ4, it favours speed over the smallest output. In the benchmark below, on 4 KiB blocks, it decompresses faster than
-LZ4 on average and its output is smaller, both with and without a [shared dictionary](#shared-dictionaries). The lead in
-speed is wide on the Apple M3 Pro and narrow on the older Intel laptop. That means less time spent on every read, and
-less memory or disk for the same data.
+LZ4 is the usual choice when speed matters more than the smallest output. `simdlz` aims at the same place, with a format
+and loops designed for SIMD from the start. On 4 KiB blocks, averaged over six data sets:
+
+- **Smaller output than LZ4**: by 9% with a [shared dictionary](#shared-dictionaries) and 4% without one.
+- **Faster decompression**: 1.6 to 1.7 times as fast on an Apple M3 Pro, and 5% to 11% faster on a 2012 Intel laptop.
+- **Faster compression**: by 21% to 34% on the M3 Pro. On the Intel laptop, by 20% with a dictionary and about level
+  without one.
+
+So the same data takes less memory or disk, and each read costs less CPU time.
 
 **4 KiB blocks, one thread, average of six data sets.** Speeds are MB/s of uncompressed data; higher is better. Size is
 the compressed size as a share of the original; lower is better.
@@ -207,7 +212,8 @@ The `_append` methods write to a `Vec<u8>` and handle sizing for you. The `_into
 | `raw_len` | Large enough to decompress a block of `raw_len` bytes |
 | `decompressed_buffer_len(raw_len)` | Slightly larger; selects the faster decoder when there is no dictionary |
 
-Without a dictionary, the benchmarks use the faster decoder; the other is noticeably slower. When you pass a slice longer than the output, treat the bytes after the output as overwritten.
+Without a dictionary, the benchmarks use the faster decoder; the other is noticeably slower. When you pass a slice
+longer than the output, treat the bytes after the output as overwritten.
 
 ## Platform support
 
@@ -227,12 +233,12 @@ The comparison is with the LZ4 C library 1.10 at level 1. Averages are geometric
 XML, a chemical database, database pages, source code and JSON logs. The Apple M3 Pro uses NEON. The Intel i7-3667U (Ivy
 Bridge) is a laptop CPU from 2012 and uses SSE4.2. Dictionaries are trained on data that is not part of the test: LZ4's
 with zstd's dictionary builder, as LZ4 has none, and `simdlz`'s with its own. With a dictionary both decode in place,
-directly behind it, which is the fastest way to use either.
+directly behind it, which is the fastest way to use either. zstd and ZXC write to a buffer of the caller.
 
 Every figure comes from one run of each block size on each machine. Both machines were shared with other work, which can
 move a speed by 10% or more, and by much more on a single data set. The codecs take turns within a run, so compare codecs
-with each other, not speeds across block sizes. A difference of up to 3% is called "about level". The
-raw results are not published. To measure on your own machine, see
+with each other, not speeds across block sizes. A difference of up to 3% is called "about level". The raw results are
+not published. To measure on your own machine, see
 [Benchmarks](https://github.com/maxpert/simdlz/blob/main/DESIGN.md#4-benchmarks).
 
 ### Where LZ4 is faster
@@ -336,7 +342,8 @@ makes by far the smallest output, and `simdlz` decompresses 8.0 to 9.5 times as 
 times as fast on the Intel laptop.
 
 ZXC's output is larger than that of `simdlz`. Without a dictionary ZXC decompresses faster, by 36% on the M3 Pro and 30%
-on Intel. With one `simdlz` is faster, by 4% and 24%.
+on Intel. With one, `simdlz` measures 4% and 24% faster, but part of that is because it decodes in place here and ZXC
+does not. Treat the two as about level on the M3 Pro.
 
 ## Safety
 
