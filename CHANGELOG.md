@@ -1,18 +1,23 @@
 # Changelog
 
-A release that changes the encoder's output says so here ([DESIGN.md](DESIGN.md)); the block format itself is
-fixed by [FORMAT.md](FORMAT.md).
+All notable changes to this project are documented in this file.
 
-## Unreleased (0.1.0)
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Releases that change the encoder's output say so here.
 
-First release.
+## [Unreleased]
 
-- Block compression and decompression, with an optional shared dictionary and a dictionary trainer.
-- Kernels for NEON, SSE4.2 and AVX2, chosen at run time, and a scalar path. Every level writes the same bytes.
-- An optional frame format (feature `frame`).
+### Added
 
-Known limits:
+- Compression and decompression of independent blocks of 1 to 65,536 bytes.
+- Shared dictionaries of up to 65,535 bytes, dictionary training, and saving and loading of encoder dictionaries.
+- NEON, SSE4.2 and AVX2 kernels selected at run time, with a scalar fallback. All of them produce the same output.
+- Optional `frame` feature: a self-describing container with a content length, a dictionary identifier and a checksum.
 
-- `std` is required.
-- AVX2 has run only under emulation; its speed is not measured.
-- Big-endian targets are neither built nor tested.
+### Known limitations
+
+- The `std` feature is required.
+- Big-endian targets are not supported or tested.
+- The speed of the AVX2 kernels has not been measured.
+
+[Unreleased]: https://github.com/maxpert/simdlz/commits/main
