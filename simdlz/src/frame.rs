@@ -1,5 +1,5 @@
 //! Frame v1: magic, version, content size, optional dictionary id and checksum, then the
-//! blocks.
+//! blocks, each behind its length.
 
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -9,8 +9,11 @@ const MAGIC: [u8; 4] = *b"SDLZ";
 const VERSION: u8 = 1;
 const F_DICT: u8 = 1;
 const F_CHECK: u8 = 2;
-/// Smallest block (an 8-byte header and at least one payload byte).
-const MIN_BLOCK: usize = 9;
+/// The shortest block. A frame stores each block's length less this, as a u16: the longest block
+/// has 65,538 bytes.
+const MIN_BLOCK: usize = 3;
+/// Bytes of a block's length.
+const LEN_BYTES: usize = 2;
 
 /// Frame options (builder). Defaults: content checksum on, block size 65,536.
 #[derive(Debug, Clone)]
@@ -60,7 +63,7 @@ pub fn compress(
 ) -> Result<Vec<u8>, Error> {
     let bs = 1usize << opts.block_log2;
     let flags = if dict.is_some() { F_DICT } else { 0 } | if opts.checksum { F_CHECK } else { 0 };
-    let mut f = Vec::with_capacity(32 + src.len() + src.len() / bs * 8 + 8);
+    let mut f = Vec::with_capacity(32 + src.len() + (src.len() / bs + 1) * 4 + 8);
     f.extend_from_slice(&MAGIC);
     f.extend_from_slice(&[VERSION, flags, opts.block_log2, 0]);
     f.extend_from_slice(&(src.len() as u64).to_le_bytes());
@@ -71,7 +74,11 @@ pub fn compress(
     let mut c = Compressor::new();
     c.reserve(bs.min(src.len()))?;
     for chunk in src.chunks(bs) {
-        c.compress_block_append(chunk, dict, &mut f)?;
+        let at = f.len();
+        f.extend_from_slice(&[0; LEN_BYTES]);
+        let len = c.compress_block_append(chunk, dict, &mut f)?;
+        // 3 <= len <= 65,538.
+        f[at..at + LEN_BYTES].copy_from_slice(&((len - MIN_BLOCK) as u16).to_le_bytes());
     }
     if opts.checksum {
         f.extend_from_slice(&(xxh3_64(src) as u32).to_le_bytes());
@@ -127,7 +134,7 @@ pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Ve
     let tail = if flags & F_CHECK != 0 { 4 } else { 0 };
     let body = src.len().saturating_sub(hl + 1 + tail);
     // Checked before allocating from content_size (the frame's "Limits" rule).
-    if cs > max_size as u64 || cs as u128 > (body / MIN_BLOCK) as u128 * bs as u128 {
+    if cs > max_size as u64 || cs as u128 > (body / (LEN_BYTES + MIN_BLOCK)) as u128 * bs as u128 {
         return Err(Error::LimitExceeded);
     }
     let cs = cs as usize;
@@ -137,14 +144,14 @@ pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Ve
     let end = src.len() - tail;
     while out.len() < cs {
         let n = bs.min(cs - out.len());
-        let Some(h) = src.get(p..p + 8) else {
+        let rest = &src[p..end];
+        let Some((h, rest)) = rest.split_first_chunk::<LEN_BYTES>() else {
             return Err(Error::BadHeader);
         };
-        let blen = 8 + u32::from_le_bytes([h[3], h[4], h[5], h[6]]) as usize;
-        if blen > end - p {
+        let blen = MIN_BLOCK + u16::from_le_bytes(*h) as usize;
+        let Some(b) = rest.get(..blen) else {
             return Err(Error::BadHeader);
-        }
-        let b = &src[p..p + blen];
+        };
         match &mut dec {
             Dec::Plain(d) => d.decompress_block_append(b, n, &mut out)?,
             Dec::Dict(d) => {
@@ -153,7 +160,7 @@ pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Ve
                 d.decompress_block_into(b, n, &mut out[at..])?;
             }
         }
-        p += blen;
+        p += LEN_BYTES + blen;
     }
     if p != end {
         return Err(Error::Corrupt);

@@ -10,6 +10,7 @@ mod common;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use common::api::seeds;
+use common::format::model_decode;
 use common::golden::{self, xxh3};
 use common::inputs::{gen, Rng};
 use simdlz::frame::{self, FrameOptions};
@@ -75,6 +76,26 @@ fn reseal(f: &mut [u8]) {
     f[h] = xxh3(&f[..h]) as u8;
 }
 
+/// The content of a golden frame by FORMAT.md §2 and the model decoder: behind the header, each
+/// block after a u16 of its length less 3, then the checksum.
+fn model_decode_frame(v: &F1) -> Vec<u8> {
+    let f = &v.stored;
+    let end = f.len() - if v.checksum { 4 } else { 0 };
+    let mut at = header_len(f);
+    let mut out = Vec::new();
+    for chunk in v.content.chunks(v.block_size) {
+        let len = 3 + u16::from_le_bytes([f[at], f[at + 1]]) as usize;
+        let block = &f[at + 2..at + 2 + len];
+        let dict = v.dict.as_deref().unwrap_or(&[]);
+        out.extend(
+            model_decode(block, dict, chunk.len()).unwrap_or_else(|e| panic!("{}: {e:?}", v.name)),
+        );
+        at += 2 + len;
+    }
+    assert_eq!(at, end, "{}: bytes behind the last block", v.name);
+    out
+}
+
 #[test]
 fn f1_golden_frames_encode_and_decode() {
     for v in f1() {
@@ -86,6 +107,11 @@ fn f1_golden_frames_encode_and_decode() {
             xxh3(&f),
             v.frame_digest,
             "{}: frame bytes differ from the recorded ones",
+            v.name
+        );
+        assert!(
+            model_decode_frame(&v) == v.content,
+            "{}: the model's content",
             v.name
         );
         let back = frame::decompress(&v.stored, dd.as_ref(), usize::MAX)

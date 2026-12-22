@@ -1,10 +1,10 @@
 //! Primitive-level differential test: every [`Simd`] method of a level against [`Scalar`] on
-//! random and edge inputs (all mismatch positions, every overlap offset and length, offsets
-//! above 255 for the narrowing, every RLE prefilter length up to 300). Runs inside the level's
-//! entry point so it executes that level's instructions.
+//! random and edge inputs (all mismatch positions, every overlap offset and length, groups with
+//! every pattern of extras, every RLE prefilter length up to 300). Runs inside the level's entry
+//! point so it executes that level's instructions.
 
 use super::scalar::Scalar;
-use super::Simd;
+use super::{GroupLengths, Simd};
 
 struct Rng(u64);
 impl Rng {
@@ -69,26 +69,65 @@ pub(crate) unsafe fn run<S: Simd>() -> Result<u64, String> {
             cases += 1;
         }
     }
-    // narrow_u16: values <= 255 (the encoder's case) and arbitrary (truncation)
-    for n in 0..100 {
-        for big in [false, true] {
-            let v: Vec<u16> = (0..n)
-                .map(|_| {
-                    if big {
-                        rng.next() as u16
+    // repeat16: every offset 1..=40, against the definition
+    for off in 1..=40usize {
+        let base: Vec<u8> = (0..96).map(|_| rng.next() as u8).collect();
+        let mut x = base.clone();
+        // SAFETY: 48 bytes before dst and after it.
+        unsafe { S::repeat16(x.as_mut_ptr().add(48), off) };
+        let mut y = base;
+        for i in 0..16 {
+            y[48 + i] = if off <= 16 {
+                y[48 - off + i % off]
+            } else {
+                y[48 - off + i]
+            };
+        }
+        if x != y {
+            return Err(format!("repeat16 off {off}"));
+        }
+        cases += 1;
+    }
+    // group_lengths: every set of nibbles that take an extra, in the first of up to 3 groups;
+    // extras below 0x80 or with one byte above; ends that stop the walk
+    for mask in 0..256usize {
+        for kind in 0..6 {
+            let n = 1 + (rng.next() % 3) as usize;
+            let stride = [4usize, 8, 10, 12][(rng.next() % 4) as usize];
+            let mut toks: Vec<u8> = (0..n * stride).map(|_| rng.next() as u8).collect();
+            for (k, tok) in toks[..4].iter_mut().enumerate() {
+                let nib = |rng: &mut Rng, bit: usize| {
+                    if mask >> bit & 1 == 1 {
+                        15
                     } else {
-                        rng.next() as u16 & 0xFF
+                        (rng.next() % 15) as u8
                     }
-                })
-                .collect();
-            let (mut x, mut y) = (vec![0xEEu8; n + 8], vec![0xEEu8; n + 8]);
-            // SAFETY: n elements / n bytes.
-            unsafe {
-                S::narrow_u16(x.as_mut_ptr(), v.as_ptr(), n);
-                Scalar::narrow_u16(y.as_mut_ptr(), v.as_ptr(), n);
+                };
+                *tok = nib(&mut rng, 2 * k) << 4 | nib(&mut rng, 2 * k + 1);
             }
-            if x != y {
-                return Err(format!("narrow_u16 n {n} big {big}"));
+            let mut ext: Vec<u8> = (0..40).map(|_| rng.next() as u8 & 0x7F).collect();
+            if kind % 2 == 1 {
+                ext[(rng.next() % 24) as usize] |= 0x80;
+            }
+            let end = if kind < 4 {
+                24
+            } else {
+                (rng.next() % 9) as usize
+            };
+            let (mut x, mut y) = ([0u64; 3], [0u64; 3]);
+            // SAFETY: n groups of stride bytes, n words of output, and 40 bytes of extras with
+            // end <= 24; the cursor is at most 8 past end when the walk stops.
+            let (a, b) = unsafe {
+                let (t, e) = (toks.as_ptr(), ext.as_ptr());
+                (
+                    S::group_lengths(t, stride, n, e, e.add(end), x.as_mut_ptr()),
+                    lengths_by_definition(&toks, stride, n, &ext, end, &mut y),
+                )
+            };
+            if a != b || x[..a.groups] != y[..a.groups] {
+                return Err(format!(
+                    "group_lengths: {a:?} {x:X?}, expected {b:?} {y:X?}; tokens {toks:02X?}, stride {stride}, extras {ext:02X?}, end {end}"
+                ));
             }
             cases += 1;
         }
@@ -225,4 +264,47 @@ unsafe fn run4_check<S: Simd>(p: &[u8]) -> Result<(usize, usize), String> {
         .filter(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
         .count();
     Ok((q, r))
+}
+
+/// [`Simd::group_lengths`] from its description, one nibble at a time.
+fn lengths_by_definition(
+    toks: &[u8],
+    stride: usize,
+    n: usize,
+    ext: &[u8],
+    end: usize,
+    out: &mut [u64],
+) -> GroupLengths {
+    let (mut at, mut lits, mut matches, mut groups) = (0, 0, 0, 0);
+    while groups < n && at <= end {
+        let (mut bytes, mut used, mut long) = ([0u8; 8], 0, false);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            let t = toks[groups * stride + i / 2];
+            let nibble = if i % 2 == 0 { t >> 4 } else { t & 15 };
+            *b = nibble + 5 * (i as u8 % 2);
+            if nibble == 15 {
+                long |= ext[at + used] >= 0x80;
+                *b = b.wrapping_add(ext[at + used]);
+                used += 1;
+            }
+        }
+        if long {
+            break;
+        }
+        out[groups] = u64::from_le_bytes(bytes);
+        lits += bytes.iter().step_by(2).map(|&b| b as usize).sum::<usize>();
+        matches += bytes[1..]
+            .iter()
+            .step_by(2)
+            .map(|&b| b as usize)
+            .sum::<usize>();
+        at += used;
+        groups += 1;
+    }
+    GroupLengths {
+        groups,
+        ext: ext[at..].as_ptr(),
+        lits,
+        matches,
+    }
 }

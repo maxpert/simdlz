@@ -1,265 +1,47 @@
-//! The decoder: a port of zxc-C 1.1.0's sequence decode loop (`zxc_decode_block_spl_impl`,
-//! `DECODE_SPL_BATCH_4X` / `DECODE_SPL_SEQ`, the 1x wild-copy loop, the exact tail).
+//! The decoder: two sequence loops, one for blocks without a dictionary and one for blocks with
+//! one.
 //!
-//! Generic over the level's [`Simd`] primitives: `copy16`, `copy32`, `fill16` (fill runs),
-//! `overlap_short` / `overlap_run32` (in-output offsets 2..31). Everything else (parsing,
-//! varints, every bound and offset check, the loop structure) is shared plain Rust; the loop
-//! body is one `#[inline(never)]` function per level (`Simd::spl`), compiled with the level's
-//! features.
+//! - [`seqs_plain`] works in two steps. It turns the tokens and extras of a batch of groups into
+//!   lengths, checks the batch's totals once, then copies. It never reads a byte of the output
+//!   that it has not written, so the output may be uninitialised.
+//! - [`seqs_dict`] parses and copies one sequence at a time, behind the dictionary in the
+//!   context's own initialised buffer. It is a port of the sequence decode loop of ZXC 1.1.0.
 //!
-//! Three output modes, fixed per entry point:
-//! - `MODE_PAD`: the output has `n + ZPAD` writable, initialised bytes (the decoder's own
-//!   `[dictionary | block | tail]` buffer). The 4x and 1x loops may write into the pad; a failed
-//!   batch reserve means the block is corrupt. This is zxc-C's own shape.
-//! - `MODE_UNINIT`: the same, in `n + ZPAD` bytes that need not be initialised: a `Vec`'s spare
-//!   capacity, or a caller's `dst` of `decompressed_buffer_len(n)` bytes. Never reads a byte it
-//!   has not written: in-output offsets below 32 (which the crate's own encoder never emits
-//!   without a dictionary) are copied byte by byte instead of by the 32-byte shuffles, which
-//!   read ahead of the write position. Without a dictionary it is the fastest loop (measured on
-//!   NEON at 4 KiB: 5-6% fewer instructions per block than `MODE_PAD` without a dictionary).
-//! - `MODE_EXACT`: the output is exactly the caller's `n` bytes. The 4x loop runs while a
-//!   batch's worst case fits; when an escaped sequence's reserve fails, that one sequence is
-//!   decoded with exact copies and the rest of the block goes to the 1x and exact loops. No
-//!   per-batch rollback state.
+//! Both are generic over the level's [`Simd`] primitives and the offset width, and compiled once
+//! per level. Near the end of the literals or of the output they hand over to
+//! [`exact_seqs`], which copies exactly the bytes asked for.
 //!
-//! Corrupt input is an error, never a panic or an out-of-bounds access: every check of the C
-//! safe paths is kept (the varint sentinel included).
+//! Corrupt input is an error, never a panic or an access out of bounds.
 
 use core::hint::cold_path;
+use core::ops::Range;
 use core::ptr;
 
-pub(crate) use crate::format::Spl;
-use crate::format::{block, check_tail, parse_spl, Block};
-use crate::simd::{
-    Simd, EXACT_SEQ_IN_LOOP, INLINE_OVERLAP_BYTES, PLAIN_CAP, SIMD_COPY_OUT, UNINIT_ROOM_BOUND,
+use crate::format::{
+    block, group_len, offset_bits, offsets_len, sections, Block, Sections, LIT_SLACK, W12, W16, W8,
 };
+use crate::simd::{GroupLengths, Simd, MATCH_BASE, PLAIN_CAP, SIMD_COPY_OUT};
 use crate::Error;
 
-/// Working room past `n` the pad modes write into (`decompressed_buffer_len` is `n + ZPAD`).
+/// Working room past `n` that the loops may write into (`decompressed_buffer_len` is `n + ZPAD`).
+/// A valid block never needs more than this in `seqs_dict`, so that running out of room means the
+/// block is corrupt.
 pub(crate) const ZPAD: usize = 192;
 /// Bytes past the block start of a decoder's own buffer: `ZPAD`, plus room for the 32-byte
 /// pattern reads that start below the capacity.
 pub(crate) const BTAIL: usize = 256;
 
-pub(crate) const MODE_PAD: u8 = 0;
-pub(crate) const MODE_UNINIT: u8 = 1;
-pub(crate) const MODE_EXACT: u8 = 2;
+/// The shortest match.
+const MIN_MATCH: usize = 5;
+/// What `read_varint` returns for a varint it cannot read: longer than any block.
+const VARINT_INVALID: usize = 1 << 22;
 
-const PAD_SIZE: usize = 32; // ZXC_PAD_SIZE
-const MAX_SEQ_OUT: usize = 33; // ZXC_SPL_MAX_INLINE_OUT_PER_SEQ
-const MARGIN_4X: usize = 4 * MAX_SEQ_OUT + PAD_SIZE + 4; // d_margin_4x = 168
-const LIT_MARGIN_4X: usize = 56; // 4 * (ZXC_TOKEN_LL_MASK - 1)
-const VARINT_INVALID: usize = 2 << 21; // 2 * ZXC_BLOCK_SIZE_MAX
-const MIN_ML: usize = 5;
-const MAX_INLINE_ML: usize = 19;
+// ------------------------------------------------------------------ parsing
 
-// ------------------------------------------------------------------ copies (plain Rust over S)
-
-/// zxc_wild_copy32: at least one chunk, overshoot <= 31.
+/// Reads the varint at `e` and moves `e` past it; `VARINT_INVALID` if it is not one or runs past
+/// `end`.
 #[inline(always)]
-unsafe fn wild_copy32<S: Simd>(mut d: *mut u8, mut s: *const u8, len: usize) {
-    // SAFETY: caller guarantees roundup32(max(len, 1)) bytes readable at s and writable at d.
-    unsafe {
-        S::copy32(d, s);
-        if len > 32 {
-            cold_path();
-            let mut rem = len - 32;
-            d = d.add(32);
-            s = s.add(32);
-            while rem > 32 {
-                S::copy32(d, s);
-                d = d.add(32);
-                s = s.add(32);
-                rem -= 32;
-            }
-            S::copy32(d, s);
-        }
-    }
-}
-
-/// A literal run's wild copy: the same 32-byte chunks as `wild_copy32` (at 0, 32, .. below
-/// `len`, at least one), so the same bytes. In `MODE_UNINIT` and `MODE_EXACT` it peels the
-/// second chunk (no pointer setup for 33..=64-byte runs, the common long run) and counts the
-/// rest down, a 4-instruction loop on aarch64 with post-incremented pointers; `MODE_PAD` uses
-/// `wild_copy32` as is.
-///
-/// On NEON `wild_copy32` compiles in `MODE_UNINIT` to an indexed loop of 8 instructions per
-/// 32 bytes, which is costly on literal-heavy blocks; this form is shorter. `MODE_PAD` keeps
-/// `wild_copy32`: there this form worsens register allocation when decoding with a
-/// dictionary. `MODE_EXACT` uses this form together with the precomputed 4x bound (see
-/// `spl_impl`); without that bound it is slower on x86 scalar.
-#[inline(always)]
-unsafe fn lit_copy32<S: Simd, const MODE: u8>(d: *mut u8, s: *const u8, len: usize) {
-    // SAFETY: caller guarantees roundup32(max(len, 1)) bytes readable at s and writable at d.
-    // Chunk i (at 32 * i) is copied for i < max(1, ceil(len / 32)): chunk 1 only when
-    // len > 32, and the loop copies chunks 2 ..= 1 + k with k = ceil(len / 32) - 2 =
-    // (len - 33) >> 5 >= 1 (len > 64), so every access is below roundup32(len).
-    unsafe {
-        if MODE == MODE_PAD {
-            wild_copy32::<S>(d, s, len);
-            return;
-        }
-        S::copy32(d, s);
-        if len > 32 {
-            cold_path();
-            S::copy32(d.add(32), s.add(32));
-            if len > 64 {
-                let mut k = (len - 33) >> 5;
-                let mut d = d.add(32);
-                let mut s = s.add(32);
-                loop {
-                    d = d.add(32);
-                    s = s.add(32);
-                    S::copy32(d, s);
-                    k -= 1;
-                    if k == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 32 bytes of `b` at d.
-#[inline(always)]
-unsafe fn splat32<S: Simd>(d: *mut u8, b: u8) {
-    // SAFETY: caller guarantees 32 writable bytes at d.
-    unsafe {
-        S::fill16(d, b);
-        S::fill16(d.add(16), b);
-    }
-}
-
-/// zxc_decode_fill_run (off == 1).
-#[inline(always)]
-unsafe fn fill_run<S: Simd>(d: *mut u8, b: u8, ml: usize) {
-    // SAFETY: caller guarantees d .. d + roundup32(ml) + 32 writable.
-    unsafe {
-        splat32::<S>(d, b);
-        if ml > 32 {
-            cold_path();
-            let mut p = d;
-            let last = d.add(ml - 32);
-            loop {
-                p = p.add(32);
-                splat32::<S>(p, b);
-                if p >= last {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// An overlapping in-output match (off 2..=31) byte by byte: reads only bytes it or the
-/// decoder wrote (`MODE_UNINIT`).
-#[cold]
-#[inline(never)]
-unsafe fn overlap_bytes(d: *mut u8, off: usize, ml: usize) {
-    // SAFETY: caller guarantees off bytes written before d and ml writable at d; byte i reads
-    // d - off + i < d + i, written before it.
-    unsafe {
-        for i in 0..ml {
-            *d.add(i) = *d.add(i).sub(off);
-        }
-    }
-}
-
-/// `MODE_UNINIT`'s overlapping match: `overlap_bytes` as a call, or with
-/// `INLINE_OVERLAP_BYTES` (x86) the same loop inlined as a cold path.
-#[inline(always)]
-unsafe fn overlap_uninit(d: *mut u8, off: usize, ml: usize) {
-    // SAFETY: as overlap_bytes.
-    unsafe {
-        if INLINE_OVERLAP_BYTES {
-            cold_path();
-            for i in 0..ml {
-                *d.add(i) = *d.add(i).sub(off);
-            }
-        } else {
-            overlap_bytes(d, off, ml);
-        }
-    }
-}
-
-/// zxc_decode_copy_match (any ml).
-#[inline(always)]
-unsafe fn copy_match<S: Simd, const MODE: u8>(d: *mut u8, off: usize, ml: usize) {
-    // SAFETY: caller contract of spl_impl (off checked against the floor; output room).
-    unsafe {
-        if off >= 32 {
-            wild_copy32::<S>(d, d.sub(off), ml);
-        } else if off == 1 {
-            fill_run::<S>(d, *d.sub(1), ml);
-        } else if MODE == MODE_UNINIT {
-            overlap_uninit(d, off, ml);
-        } else {
-            S::overlap_run32(d, off, ml);
-        }
-    }
-}
-
-/// zxc_decode_copy_match_short (ml <= 32).
-#[inline(always)]
-unsafe fn copy_match_short<S: Simd, const MODE: u8>(d: *mut u8, off: usize, ml: usize) {
-    // SAFETY: as copy_match.
-    unsafe {
-        // C: LIKELY(off >= 32)
-        if off >= 32 {
-            S::copy32(d, d.sub(off));
-        } else if off == 1 {
-            cold_path();
-            fill_run::<S>(d, *d.sub(1), ml);
-        } else if MODE == MODE_UNINIT {
-            overlap_uninit(d, off, ml);
-        } else {
-            cold_path();
-            S::overlap_short(d, off, ml);
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn copy_match_spl<S: Simd, const MODE: u8>(d: *mut u8, off: usize, ml: usize) {
-    // SAFETY: as copy_match.
-    unsafe {
-        if ml <= MAX_INLINE_ML {
-            copy_match_short::<S, MODE>(d, off, ml);
-        } else {
-            copy_match::<S, MODE>(d, off, ml);
-        }
-    }
-}
-
-/// zxc_decode_copy_match_exact: no overshoot; overlapping runs by doubling. Plain Rust.
-#[inline(never)]
-unsafe fn copy_match_exact(d: *mut u8, off: usize, ml: usize) {
-    // SAFETY: caller guarantees off <= bytes before d in the buffer and ml writable at d; every
-    // read is of a byte written before it.
-    unsafe {
-        let s = d.sub(off);
-        if off >= ml {
-            ptr::copy_nonoverlapping(s, d, ml);
-        } else if ml < 16 {
-            for i in 0..ml {
-                *d.add(i) = *s.add(i);
-            }
-        } else {
-            let mut n = off;
-            ptr::copy_nonoverlapping(s, d, n);
-            while n <= ml - n {
-                ptr::copy_nonoverlapping(d, d.add(n), n);
-                n <<= 1;
-            }
-            ptr::copy_nonoverlapping(d, d.add(n), ml - n);
-        }
-    }
-}
-
-/// zxc_read_varint: VARINT_INVALID on a short or out-of-spec varint (never reads past end).
-#[inline(always)]
-unsafe fn rvarint(e: &mut *const u8, end: *const u8) -> usize {
+unsafe fn read_varint(e: &mut *const u8, end: *const u8) -> usize {
     let p = *e;
     // SAFETY: every read is below `end`, checked before it.
     unsafe {
@@ -303,439 +85,760 @@ unsafe fn le64(p: *const u8) -> u64 {
     u64::from_le(unsafe { ptr::read_unaligned(p as *const u64) })
 }
 
-/// `MODE_EXACT`: one sequence with exact copies, after its batch reserve failed. `ll` literal
-/// bytes still to copy (0 when already copied), `ml` the full match length.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn seq_exact(
-    d: *mut u8,
-    d_end: *mut u8,
-    d_floor: *const u8,
-    l: *const u8,
-    l_end: *const u8,
-    ll: usize,
-    ml: usize,
-    off: usize,
-) -> Result<(*mut u8, *const u8), Error> {
-    // SAFETY: every copy is checked against d_end and l_end first; the offset against d_floor.
-    // A batch may have moved the literal cursor past l_end (literal lengths are checked against
-    // the literals only at the end of a batch), so l > l_end is rejected before any distance
-    // between the two is taken; d <= d_end holds (batch entry margin).
+/// Token and `offset - 1` of sequence `i` of `n`, whose groups are at `groups`.
+#[inline(always)]
+unsafe fn seq_at<const W: u8>(groups: *const u8, i: usize, n: usize) -> (usize, usize) {
+    let (g, j) = (i / 4, i % 4);
+    // SAFETY: caller guarantees i < n and the groups of n sequences. The offsets of a group start
+    // after its min(n - 4 g, 4) tokens, and each load is inside the bytes of its own offset (for
+    // 12 bits, the two bytes that hold it).
     unsafe {
-        if l > l_end || ll > l_end.offset_from(l) as usize || ll > d_end.offset_from(d) as usize {
-            return Err(Error::Corrupt);
-        }
-        ptr::copy_nonoverlapping(l, d, ll);
-        let (d, l) = (d.add(ll), l.add(ll));
-        if (d as usize - d_floor as usize) < off {
-            return Err(Error::BadOffset);
-        }
-        if ml > d_end.offset_from(d) as usize {
-            return Err(Error::Corrupt);
-        }
-        copy_match_exact(d, off, ml);
-        Ok((d.add(ml), l))
+        let tokens = groups.add(g * group_len(W));
+        let offs = tokens.add((n - 4 * g).min(4));
+        let le16 = |p: *const u8| u16::from_le(ptr::read_unaligned(p as *const u16)) as usize;
+        let v = match W {
+            W8 => *offs.add(j) as usize,
+            W12 => le16(offs.add(j * 3 / 2)) >> (4 * (j & 1)) & 0xFFF,
+            _ => le16(offs.add(2 * j)),
+        };
+        (*tokens.add(j) as usize, v)
     }
 }
 
-/// The sequence loop for a block of `n` bytes, trailing literals included. Returns the extras
-/// cursor after the last sequence (in `[ext start, ext end]`); the caller checks the extras and
-/// the tail ([`finish`]).
-///
-/// `n` is not passed: it is `cap - ZPAD` in the pad modes and `cap` in `MODE_EXACT`, so the
-/// block end is `d_end` less the pad. Values needed only at the block end are not kept across
-/// the loops (the block start, `n`, the extras start), and the result fits in two registers.
-/// Each value kept live across the 4x batch costs a register the batch needs: on NEON,
-/// keeping those three to the end adds up to 12% more instructions per block with a
-/// dictionary, from spills and rematerialised table addresses in the escape paths.
+/// The four `offset - 1` values of the full group whose tokens are at `t`: value `i` at bit
+/// `offset_bits(W) * i`. The bits above the fourth value are 0.
+#[inline(always)]
+unsafe fn offsets_of<const W: u8>(t: *const u8) -> u64 {
+    // SAFETY: caller guarantees a full group at t: 8, 10 or 12 bytes.
+    unsafe {
+        match W {
+            W8 => le32(t.add(4)) as u64,
+            // The last 8 of the 10 bytes; the first two of them are tokens.
+            W12 => le64(t.add(2)) >> 16,
+            _ => le64(t.add(4)),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ copies
+
+/// A match without over-read or over-write; an overlapping one by doubling. Plain Rust.
+#[inline(never)]
+unsafe fn copy_match_exact(d: *mut u8, off: usize, ml: usize) {
+    // SAFETY: caller guarantees off <= bytes before d in the buffer and ml writable at d; every
+    // read is of a byte written before it.
+    unsafe {
+        let s = d.sub(off);
+        if off >= ml {
+            ptr::copy_nonoverlapping(s, d, ml);
+        } else if ml < 16 {
+            for i in 0..ml {
+                *d.add(i) = *s.add(i);
+            }
+        } else {
+            let mut n = off;
+            ptr::copy_nonoverlapping(s, d, n);
+            while n <= ml - n {
+                ptr::copy_nonoverlapping(d, d.add(n), n);
+                n <<= 1;
+            }
+            ptr::copy_nonoverlapping(d, d.add(n), ml - n);
+        }
+    }
+}
+
+/// A match with an offset below 16, in chunks of 32 bytes (at least one). `written` is how much
+/// output there is before `d`.
+#[inline(always)]
+unsafe fn copy_overlapping<S: Simd>(d: *mut u8, off: usize, ml: usize, written: usize) {
+    // SAFETY: caller guarantees 1 <= off <= written, and ml + 32 writable bytes at d. A chunk reads
+    // the 16 bytes before it: output, or an earlier chunk.
+    unsafe {
+        if written < 16 {
+            cold_path();
+            return copy_match_exact(d, off, ml);
+        }
+        let mut k = 0;
+        loop {
+            S::repeat16(d.add(k), off);
+            S::repeat16(d.add(k + 16), off);
+            k += 32;
+            if k >= ml {
+                break;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ exact sequences
+
+/// The cursors of a loop: output, literals, extras.
+#[derive(Clone, Copy)]
+struct Cursor {
+    d: *mut u8,
+    l: *const u8,
+    e: *const u8,
+}
+
+/// Decodes the sequences `range` from the cursor `c` with every check and no over-read or
+/// over-write. The output ends at `d_end`, and matches reach back to the address `floor`.
 ///
 /// # Safety
-/// `cap` bytes writable at dst (`n + ZPAD` in the pad modes, `n` in `MODE_EXACT`; `n` is
-/// derived from `cap` this way, so `cap` must be exactly that), initialised
-/// except in `MODE_UNINIT`; in `MODE_PAD` 32 more readable past `cap` (the pattern reads);
-/// with DICT, `dn` initialised bytes before dst in the same allocation; `s` as `parse_spl`
-/// returns it (lits.len() >= n_lit + 32; tok n_seq bytes; off n_seq * width bytes). Called only
-/// from the level's `spl` entry.
-#[inline(always)]
-pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const MODE: u8>(
-    s: &Spl<'_>,
-    dst: *mut u8,
-    cap: usize,
-    dn: usize,
-) -> Result<*const u8, Error> {
-    let cap = if PLAIN_CAP {
-        cap
-    } else {
-        core::hint::black_box(cap)
-    };
-    let dict_size = if DICT { dn } else { 0 };
-    let exact = MODE == MODE_EXACT;
-    // SAFETY: (whole body) pointer arithmetic stays inside the buffers described above; every
-    // copy is preceded by the C safe paths' bound checks (batch entry margins, escape reserves,
-    // 1x reserve, exact checks), and every offset is checked against d_floor while
-    // d_ptr < d_bounds (past it no encodable offset reaches below d_floor).
+/// `s` as `sections` returns it, with offsets of width `W`; `range` inside `0..n_seq`; `c.l` in the
+/// literals or at their end, `c.e` likewise in the extras; the bytes `floor..c.d` readable and
+/// `c.d..d_end` writable, in one allocation.
+#[cold]
+#[inline(never)]
+unsafe fn exact_seqs<const W: u8>(
+    s: &Sections<'_>,
+    range: Range<usize>,
+    mut c: Cursor,
+    d_end: *mut u8,
+    floor: usize,
+) -> Result<Cursor, Error> {
+    // SAFETY: each copy is checked against what is left of the literals and the output before it,
+    // which keeps the cursors inside their ranges, and each offset against the floor. read_varint
+    // checks its reads.
     unsafe {
-        let lp0 = s.lits.as_ptr();
-        let mut l_ptr = lp0;
-        let l_end = lp0.add(s.n_lit);
-        // RAW: lits runs to the payload end; RLE: n_lit + 32. Either way C's zxc_raw_lit_stop.
-        let reach = LIT_MARGIN_4X + PAD_SIZE;
-        let l_stop = if s.lits.len() < reach {
-            lp0
-        } else {
-            lp0.add((s.lits.len() - reach).min(s.n_lit) + 1)
-        };
-        let mut t_ptr = s.tok.as_ptr();
-        let mut o_ptr = s.off.as_ptr();
-        let mut e_ptr = s.ext.as_ptr();
-        let e_end = e_ptr.add(s.ext.len());
-        let mut d_ptr = dst;
-        let d_end = dst.add(cap);
-        let d_floor = (dst as *const u8).wrapping_sub(dict_size);
-        let d_end_safe = if cap > MARGIN_4X {
-            d_end.sub(MARGIN_4X)
-        } else {
-            dst
-        };
-        // Room for a 4x batch at d (d <= d_end always holds). MODE_PAD and MODE_EXACT compare
-        // against the precomputed bound; on aarch64 MODE_UNINIT recomputes the distance each
-        // batch, which keeps one value fewer live across the loop (x86 MODE_UNINIT takes the
-        // bound: see UNINIT_ROOM_BOUND). MODE_EXACT is fastest with the bound together with the
-        // peeled literal copy (`lit_copy32`) on every level; the bound alone is slower on NEON.
-        let room4 = |d: *mut u8| {
-            if MODE != MODE_UNINIT || UNINIT_ROOM_BOUND {
-                d < d_end_safe
-            } else {
-                d_end as usize - d as usize > MARGIN_4X
-            }
-        };
-        let off_span: usize = if OFF8 { 1 << 8 } else { 1 << 16 };
-        let span = off_span.saturating_sub(dict_size);
-        let d_bounds = if span >= cap { d_end } else { dst.add(span) };
-        let ow: usize = if OFF8 { 1 } else { 2 };
-        let mut n_seq = s.n_seq;
-        // A 4x loop whose mode bit is set in S::DEC_TOKEN_END_SAFE / _FAST tests the token
-        // cursor against the token end and leaves n_seq alone; n_seq is rederived after it
-        // (every batch and every failed reserve leaves t_ptr at the next sequence to decode).
-        let tok_safe = S::DEC_TOKEN_END_SAFE & (1 << MODE) != 0;
-        let tok_fast = S::DEC_TOKEN_END_FAST & (1 << MODE) != 0;
-        // One past the token section (parse_spl splits exactly n_seq tokens off).
-        let t_end = t_ptr.add(s.n_seq);
-        let more4_safe = |t: *const u8, n: usize| {
-            if tok_safe {
-                t_end as usize - t as usize >= 4
-            } else {
-                n >= 4
-            }
-        };
-        let more4_fast = |t: *const u8, n: usize| {
-            if tok_fast {
-                t_end as usize - t as usize >= 4
-            } else {
-                n >= 4
-            }
-        };
-        // MODE_EXACT: the sequence whose reserve failed (literals still to copy, match length,
-        // offset), decoded by seq_exact after the loop, unless EXACT_SEQ_IN_LOOP (x86) decodes
-        // it at the failed reserve. On aarch64 keeping that call out of the loop body keeps the
-        // batch's values in registers (a call inside clobbers the caller-saved ones); on x86 the
-        // call inside runs fewer instructions (see EXACT_SEQ_IN_LOOP).
-        let mut pend = (0usize, 0usize, 0usize);
-
-        // One sequence of a 4x batch: `$k` its index (0..4), `$nrem` the sequences after it.
-        macro_rules! seq {
-            ($k:expr, $ll:expr, $ml:expr, $off:expr, $reserve:expr, $nrem:expr, $safe:expr, $lb:lifetime) => {{
-                let mut ll: usize = $ll;
-                let mut ml: usize = $ml;
-                let off: usize = $off;
-                if ll == 15 {
-                    cold_path();
-                    ll += rvarint(&mut e_ptr, e_end);
-                    let reserve: usize = $reserve;
-                    if (ll + reserve) as isize > l_end.offset_from(l_ptr) || ll + ml + MIN_ML + $nrem * MAX_SEQ_OUT + PAD_SIZE > d_end.offset_from(d_ptr) as usize {
-                        if !exact {
-                            return Err(Error::Corrupt);
-                        }
-                        if ml == 15 {
-                            ml += rvarint(&mut e_ptr, e_end);
-                        }
-                        if EXACT_SEQ_IN_LOOP {
-                            (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, ll, ml + MIN_ML, off)?;
-                        } else {
-                            pend = (ll, ml + MIN_ML, off);
-                        }
-                        t_ptr = t_ptr.sub($nrem);
-                        o_ptr = o_ptr.sub($nrem * ow);
-                        if !(if $safe { tok_safe } else { tok_fast }) {
-                            n_seq -= $k + 1;
-                        }
-                        break $lb false;
-                    }
-                    lit_copy32::<S, MODE>(d_ptr, l_ptr, ll);
-                } else {
-                    S::copy16(d_ptr, l_ptr);
-                }
-                l_ptr = l_ptr.add(ll);
-                d_ptr = d_ptr.add(ll);
-                if ml == 15 {
-                    cold_path();
-                    ml += rvarint(&mut e_ptr, e_end);
-                    if ml + MIN_ML + $nrem * MAX_SEQ_OUT + PAD_SIZE > d_end.offset_from(d_ptr) as usize {
-                        if !exact {
-                            return Err(Error::Corrupt);
-                        }
-                        if EXACT_SEQ_IN_LOOP {
-                            (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, 0, ml + MIN_ML, off)?;
-                        } else {
-                            pend = (0, ml + MIN_ML, off);
-                        }
-                        t_ptr = t_ptr.sub($nrem);
-                        o_ptr = o_ptr.sub($nrem * ow);
-                        if !(if $safe { tok_safe } else { tok_fast }) {
-                            n_seq -= $k + 1;
-                        }
-                        break $lb false;
-                    }
-                    ml += MIN_ML;
-                    if $safe && (d_ptr as usize - d_floor as usize) < off {
-                        return Err(Error::BadOffset);
-                    }
-                    copy_match::<S, MODE>(d_ptr, off, ml);
-                } else {
-                    ml += MIN_ML;
-                    if $safe && (d_ptr as usize - d_floor as usize) < off {
-                        return Err(Error::BadOffset);
-                    }
-                    copy_match_short::<S, MODE>(d_ptr, off, ml);
-                }
-                d_ptr = d_ptr.add(ml);
-            }};
-        }
-        // Sequence `$k`'s offset (0..4) in a batch, after o_ptr moved past the batch's 4 offsets:
-        // from the batch's offsets word `$offs`, or (S::DEC_OFF_LOADS) loaded on its own at
-        // o_ptr - (4 - k) * ow, inside the 4 * ow bytes the batch consumes (the bytes the word
-        // holds; a batch runs only while 4 sequences remain).
-        macro_rules! off_at {
-            ($offs:expr, $k:expr, $shift:expr) => {{
-                let k: usize = $k;
-                1 + if !S::DEC_OFF_LOADS {
-                    (($offs >> $shift) & 0xFFFF) as usize
-                } else if OFF8 {
-                    *o_ptr.sub(4 - k) as usize
-                } else {
-                    u16::from_le(ptr::read_unaligned(o_ptr.sub(2 * (4 - k)) as *const u16)) as usize
-                }
-            }};
-        }
-        macro_rules! batch {
-            ($safe:expr, $lb:lifetime) => {{
-                let tokens = le32(t_ptr) as usize;
-                t_ptr = t_ptr.add(4);
-                let offs: u64 = if S::DEC_OFF_LOADS {
-                    o_ptr = o_ptr.add(4 * ow);
-                    0
-                } else if OFF8 {
-                    let x = le32(o_ptr) as u64;
-                    o_ptr = o_ptr.add(4);
-                    let x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
-                    (x | (x << 8)) & 0x00FF_00FF_00FF_00FF
-                } else {
-                    let x = le64(o_ptr);
-                    o_ptr = o_ptr.add(8);
-                    x
-                };
-                seq!(
-                    0usize,
-                    (tokens & 0xF0) >> 4,
-                    tokens & 0x0F,
-                    off_at!(offs, 0usize, 0),
-                    ((tokens >> 12) & 0xF) + ((tokens >> 20) & 0xF) + ((tokens >> 28) & 0xF),
-                    3usize,
-                    $safe,
-                    $lb
-                );
-                seq!(
-                    1usize,
-                    (tokens & 0xF000) >> 12,
-                    (tokens & 0xF00) >> 8,
-                    off_at!(offs, 1usize, 16),
-                    ((tokens >> 20) & 0xF) + ((tokens >> 28) & 0xF),
-                    2usize,
-                    $safe,
-                    $lb
-                );
-                seq!(
-                    2usize,
-                    (tokens & 0xF0_0000) >> 20,
-                    (tokens & 0x0F_0000) >> 16,
-                    off_at!(offs, 2usize, 32),
-                    (tokens >> 28) & 0xF,
-                    1usize,
-                    $safe,
-                    $lb
-                );
-                seq!(
-                    3usize,
-                    (tokens >> 28) & 0xF,
-                    (tokens >> 24) & 0x0F,
-                    off_at!(offs, 3usize, 48),
-                    0usize,
-                    0usize,
-                    $safe,
-                    $lb
-                );
-                if !(if $safe { tok_safe } else { tok_fast }) {
-                    n_seq -= 4;
-                }
-            }};
-        }
-
-        // SAFE loop: offsets checked until d_bounds. In MODE_EXACT a failed reserve decodes its
-        // sequence exactly (at the reserve with EXACT_SEQ_IN_LOOP, else from `pend` after the
-        // loops; seq_exact checks the offset) and leaves the rest of the block to the 1x and
-        // exact loops.
-        let mut tail = false;
-        while more4_safe(t_ptr, n_seq) && room4(d_ptr) && l_ptr < l_stop && d_ptr < d_bounds {
-            let ok = 'b: {
-                batch!(true, 'b);
-                true
-            };
-            if !ok {
-                tail = true;
-                break;
-            }
-        }
-        if tok_safe && !tok_fast {
-            n_seq = t_end as usize - t_ptr as usize;
-        }
-        // FAST loop: no encodable offset reaches below d_floor.
-        while !tail && more4_fast(t_ptr, n_seq) && room4(d_ptr) && l_ptr < l_stop {
-            let ok = 'f: {
-                batch!(false, 'f);
-                true
-            };
-            if !ok {
-                tail = true;
-                break;
-            }
-        }
-        if tok_fast {
-            n_seq = t_end as usize - t_ptr as usize;
-        }
-        if exact && tail && !EXACT_SEQ_IN_LOOP {
-            let (ll, ml, off) = pend;
-            (d_ptr, l_ptr) = seq_exact(d_ptr, d_end, d_floor, l_ptr, l_end, ll, ml, off)?;
-        }
-        if l_ptr > l_end {
-            return Err(Error::Corrupt);
-        }
-        // 1x fast path (wild copies), hands over to the exact path near the end.
-        while n_seq > 0 {
-            let (t_save, o_save, e_save) = (t_ptr, o_ptr, e_ptr);
-            let token = *t_ptr as usize;
-            t_ptr = t_ptr.add(1);
-            let off = 1 + if OFF8 {
-                let v = *o_ptr as usize;
-                o_ptr = o_ptr.add(1);
-                v
-            } else {
-                let v = u16::from_le(ptr::read_unaligned(o_ptr as *const u16)) as usize;
-                o_ptr = o_ptr.add(2);
-                v
-            };
-            let mut ll = token >> 4;
-            let mut ml = token & 15;
+        let groups = s.blk.as_ptr().add(s.groups);
+        let l_end = s.lits.as_ptr().add(s.n_lit);
+        for i in range {
+            let (token, v) = seq_at::<W>(groups, i, s.n_seq);
+            let (mut ll, mut ml) = (token >> 4, token & 15);
             if ll == 15 {
-                ll += rvarint(&mut e_ptr, e_end);
+                ll += read_varint(&mut c.e, groups);
             }
             if ml == 15 {
-                ml += rvarint(&mut e_ptr, e_end);
+                ml += read_varint(&mut c.e, groups);
             }
-            ml += MIN_ML;
-            if ll + ml + PAD_SIZE > d_end.offset_from(d_ptr) as usize
-                || ll > l_end.offset_from(l_ptr) as usize
+            ml += MIN_MATCH;
+            if ll > l_end.offset_from(c.l) as usize || ll > d_end.offset_from(c.d) as usize {
+                return Err(Error::Corrupt);
+            }
+            ptr::copy_nonoverlapping(c.l, c.d, ll);
+            c.l = c.l.add(ll);
+            c.d = c.d.add(ll);
+            if c.d as usize - floor <= v {
+                return Err(Error::BadOffset);
+            }
+            if ml > d_end.offset_from(c.d) as usize {
+                return Err(Error::Corrupt);
+            }
+            copy_match_exact(c.d, v + 1, ml);
+            c.d = c.d.add(ml);
+        }
+        Ok(c)
+    }
+}
+
+/// After the last sequence: the extras must be used up, and the rest of the literals must be the
+/// rest of the block, which ends at `end`.
+///
+/// # Safety
+/// As [`exact_seqs`]; `end` in the allocation of `c.d`, and writable from `c.d` if it is behind it.
+#[inline(always)]
+unsafe fn finish(s: &Sections<'_>, c: Cursor, end: *mut u8) -> Result<(), Error> {
+    // SAFETY: the pointers are in the same allocation pairwise (caller contract), and the copy is
+    // of the literals left into the output left, which are equally long.
+    unsafe {
+        // c.d can be past the end of the block, in the working room.
+        if c.e != s.blk.as_ptr().add(s.groups) || c.d > end {
+            return Err(Error::Corrupt);
+        }
+        let left = s.lits.as_ptr().add(s.n_lit).offset_from(c.l) as usize;
+        if left != end.offset_from(c.d) as usize {
+            return Err(Error::LengthMismatch);
+        }
+        ptr::copy_nonoverlapping(c.l, c.d, left);
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ without a dictionary
+
+/// Groups per batch.
+const BATCH: usize = 128;
+/// How far a copy of `copy_seq` can read or write past the end of its literals or match.
+const OVERRUN: usize = 64;
+
+/// The largest `offset - 1` of any width.
+const MAX_OFFSET_VALUE: usize = 0xFFFF;
+
+/// The four values `offset - 1` = 15.
+const fn far_offsets(bits: usize) -> u64 {
+    15 | 15 << bits | 15 << (2 * bits) | 15 << (3 * bits)
+}
+
+/// Copies `ll` literals from `l` to `d`, then a match of `ml` bytes at offset `v + 1`; returns the
+/// cursors behind them, or `None` if the offset reaches before `floor`.
+///
+/// # Safety
+/// `v <= MAX_OFFSET_VALUE < floor`; `ll + OVERRUN` readable bytes at `l`; `ll + ml + OVERRUN` writable at `d`; `floor..d` written,
+/// in the same allocation.
+#[inline(always)]
+unsafe fn copy_seq<S: Simd>(
+    d: *mut u8,
+    l: *const u8,
+    ll: usize,
+    ml: usize,
+    v: usize,
+    floor: usize,
+) -> Option<(*mut u8, *const u8)> {
+    // SAFETY: the literal chunks end at max(32, 96, ll rounded up to 32), at most 63 past ll; the
+    // match chunks at most 32 past ml. A match chunk reads bytes from at least 16 before it, at or
+    // after the floor: output, or an earlier chunk of the same match.
+    unsafe {
+        S::copy32(d, l);
+        if ll > 32 {
+            cold_path();
+            S::copy32(d.add(32), l.add(32));
+            S::copy32(d.add(64), l.add(64));
+            let mut k = 96;
+            while k < ll {
+                S::copy32(d.add(k), l.add(k));
+                k += 32;
+            }
+        }
+        let (d, l) = (d.add(ll), l.add(ll));
+        // floor > MAX_OFFSET_VALUE >= v, so this is a plain subtraction: written so that it and the
+        // match address are one instruction.
+        if (d as usize).wrapping_sub(v) <= floor {
+            return None;
+        }
+        if v >= 15 {
+            let m = d.sub(v).sub(1);
+            S::copy16(d, m);
+            S::copy16(d.add(16), m.add(16));
+            if ml > 32 {
+                cold_path();
+                let mut k = 32;
+                while k < ml {
+                    S::copy16(d.add(k), m.add(k));
+                    S::copy16(d.add(k + 16), m.add(k + 16));
+                    k += 32;
+                }
+            }
+        } else {
+            copy_overlapping::<S>(d, v + 1, ml, d as usize - floor);
+        }
+        Some((d.add(ml), l))
+    }
+}
+
+/// How many of the groups in `lens` (each eight lengths, as `Simd::group_lengths` writes them) fit
+/// into `lit_room` literals and `out_room` bytes of output, and the extras bytes they use.
+/// `tokens(i)` is group `i`'s tokens.
+#[cold]
+#[inline(never)]
+fn groups_that_fit(
+    lens: &[u64],
+    tokens: impl Fn(usize) -> u32,
+    lit_room: isize,
+    out_room: isize,
+) -> (usize, usize) {
+    let (mut lits, mut out, mut used) = (0isize, 0isize, 0usize);
+    for (i, x) in lens.iter().enumerate() {
+        for p in x.to_le_bytes().as_chunks::<2>().0 {
+            lits += p[0] as isize;
+            out += p[0] as isize + p[1] as isize;
+        }
+        if lits > lit_room || out > out_room {
+            return (i, used);
+        }
+        let t = tokens(i);
+        used += (0..8).filter(|j| t >> (4 * j) & 15 == 15).count();
+    }
+    (lens.len(), used)
+}
+
+/// The sequences and the trailing literals of a block without a dictionary, in two steps per
+/// batch of groups (at most 512 sequences, so one batch for a block of a few KiB).
+/// `Simd::group_lengths` turns the tokens and their one-byte extras into lengths, four sequences
+/// per shuffle and without a branch on the data. The totals of the batch are then checked once,
+/// and the sequences copied without a check on their lengths. All lengths are known before the
+/// first copy, so a mispredicted branch in a copy delays nothing else.
+///
+/// The last 1 to 3 sequences are decoded as a full group whose other sequences are empty. A group
+/// with a longer extra, or with less than `OVERRUN` bytes behind its literals or its output, goes
+/// to
+/// `exact_seqs`.
+///
+/// # Safety
+/// `s` as `sections` returns it for a block of `n` bytes, with offsets of width `W`; `cap >= n`
+/// writable bytes at `dst`, which may be uninitialised.
+#[inline(always)]
+pub(crate) unsafe fn seqs_plain<S: Simd, const W: u8>(
+    s: &Sections<'_>,
+    dst: *mut u8,
+    cap: usize,
+    n: usize,
+) -> Result<(), Error> {
+    let bits = offset_bits(W);
+    let stride = const { group_len(W) };
+    let mask = (1u64 << bits) - 1;
+    let n_full = s.n_seq / 4;
+    let rest = s.n_seq % 4;
+    // SAFETY: (whole body) the literal and output totals of a batch are checked before its copies,
+    // with OVERRUN bytes behind them for copy_seq; each group read is one of the block's.
+    unsafe {
+        let b0 = s.blk.as_ptr();
+        let b_end = b0.add(s.blk.len());
+        let e_end = b0.add(s.groups);
+        // Tokens of the next full group; behind the full groups, those of the partial one.
+        let mut t = e_end;
+        let mut full = n_full;
+        let mut partial = rest > 0;
+        let mut c = Cursor {
+            d: dst,
+            l: s.lits.as_ptr(),
+            e: b0.add(s.extras),
+        };
+        let d_end = dst.add(cap);
+        let floor = dst as usize;
+        // Addresses at or before which the literals and the output of a batch must end.
+        let l_lim = (c.l as usize + s.n_lit).min((c.l as usize + s.lits.len()) - OVERRUN);
+        // An output in the first 64 KiB of the address space, where copy_seq could not check an
+        // offset, gets no batches at all.
+        let d_lim = if floor > MAX_OFFSET_VALUE {
+            (d_end as usize).saturating_sub(OVERRUN)
+        } else {
+            0
+        };
+
+        // The partial group, filled up with sequences without literals or match. The offsets of
+        // those are 16 (the common path of copy_seq) if there is a full group, which writes 20
+        // bytes or more, and 1 if not: the real sequences before them write at least 5.
+        let mut last_tokens = [0u8; 4];
+        let mut last_offsets = 0u64;
+        if partial {
+            // The offsets are the last 1 to 6 bytes of the block, which has 8 or more (a header of
+            // 6, a token and an offset).
+            let len = offsets_len(W, rest);
+            last_offsets = le64(b_end.sub(8)) >> (64 - 8 * len);
+            if full > 0 {
+                last_offsets |= far_offsets(bits) << (rest * bits);
+            }
+            let p = t.add(full * stride);
+            for i in [0, rest / 2, rest - 1] {
+                last_tokens[i] = *p.add(i);
+            }
+        }
+
+        // group_lengths reads 8 bytes at a cursor up to e_end: inside the block if the groups have
+        // 8.
+        let wide = s.blk.len() - s.groups >= 8;
+        let mut buf = [const { core::mem::MaybeUninit::<u64>::uninit() }; BATCH + 1];
+        let lens = buf.as_mut_ptr() as *mut u64;
+        while full > 0 || partial {
+            let want = full.min(BATCH);
+            let mut g = GroupLengths {
+                groups: 0,
+                ext: c.e,
+                lits: 0,
+                matches: 0,
+            };
+            let mut with_partial = false;
+            if wide {
+                g = S::group_lengths(t, stride, want, c.e, e_end, lens);
+                if g.groups == full && partial {
+                    let p = last_tokens.as_ptr();
+                    let last = S::group_lengths(p, 4, 1, g.ext, e_end, lens.add(full));
+                    if last.groups == 1 {
+                        // The empty sequences have no match.
+                        *lens.add(full) -= MATCH_BASE << (16 * rest);
+                        g.ext = last.ext;
+                        g.lits += last.lits;
+                        g.matches += last.matches - MIN_MATCH * (4 - rest);
+                        with_partial = true;
+                    }
+                }
+            }
+            // The groups to copy: `n_copy` full ones, then the partial one if `with_partial`.
+            let mut n_copy = g.groups;
+            if c.l as usize + g.lits > l_lim || c.d as usize + g.lits + g.matches > d_lim {
+                cold_path();
+                let parsed = g.groups + with_partial as usize;
+                let (k, used) = groups_that_fit(
+                    core::slice::from_raw_parts(lens, parsed),
+                    // `move`: a borrow would keep `t` in memory during the copies.
+                    move |i| {
+                        if i < g.groups {
+                            le32(t.add(i * stride))
+                        } else {
+                            u32::from_le_bytes(last_tokens)
+                        }
+                    },
+                    l_lim as isize - c.l as isize,
+                    d_lim as isize - c.d as isize,
+                );
+                with_partial &= k == parsed;
+                n_copy = k - with_partial as usize;
+                g.ext = c.e.add(used);
+            }
+            if g.ext > e_end {
+                return Err(Error::Corrupt);
+            }
+            c.e = g.ext;
+            let (mut d, mut l) = (c.d, c.l);
+            for i in 0..n_copy + with_partial as usize {
+                let mut x = *lens.add(i);
+                let mut w = last_offsets;
+                if i < n_copy {
+                    w = offsets_of::<W>(t);
+                    t = t.add(stride);
+                }
+                macro_rules! next {
+                    () => {{
+                        let (ll, ml) = ((x & 0xFF) as usize, (x >> 8 & 0xFF) as usize);
+                        let v = (w & mask) as usize;
+                        match copy_seq::<S>(d, l, ll, ml, v, floor) {
+                            Some(p) => (d, l) = p,
+                            None => return Err(Error::BadOffset),
+                        }
+                    }};
+                }
+                next!();
+                x >>= 16;
+                w >>= bits;
+                next!();
+                x >>= 16;
+                w >>= bits;
+                next!();
+                x >>= 16;
+                w >>= bits;
+                next!();
+            }
+            (c.d, c.l) = (d, l);
+            if with_partial {
+                break;
+            }
+            full -= n_copy;
+            if n_copy == want && (full > 0 || !partial) {
+                continue;
+            }
+            // The next group has a longer extra, or is near the end of the literals or the output.
+            let at = 4 * (n_full - full);
+            if full > 0 {
+                c = exact_seqs::<W>(s, at..at + 4, c, d_end, floor)?;
+                t = t.add(stride);
+                full -= 1;
+            } else {
+                c = exact_seqs::<W>(s, at..s.n_seq, c, d_end, floor)?;
+                partial = false;
+            }
+        }
+        finish(s, c, dst.add(n))
+    }
+}
+
+// ------------------------------------------------------------------ with a dictionary
+
+/// The most output of a sequence without extras: 14 literals and a match of 19.
+const SHORT_SEQ: usize = 33;
+/// Output room of a batch of four such sequences, with what the last copy writes past its end.
+const BATCH_ROOM: usize = 4 * SHORT_SEQ + 36;
+/// Literal room of such a batch, with what the last copy reads past its end.
+const BATCH_LITS: usize = 4 * 14 + 32;
+/// How far a copy of a sequence with extras can write past its end.
+const LONG_OVERRUN: usize = 64;
+/// The longest match that `copy_match_short` is used for in the one-by-one loop.
+const SHORT_MATCH: usize = 19;
+
+/// A literal run of 15 bytes or more: two chunks of 32 bytes at once, then one by one.
+#[inline(always)]
+unsafe fn copy_long_literals<S: Simd>(d: *mut u8, s: *const u8, len: usize) {
+    // SAFETY: caller guarantees len + 64 bytes readable at s and writable at d. The chunks end at
+    // 64 or at len rounded up to 32: the loop does chunks 2 ..= 1 + k, k = (len - 33) / 32.
+    unsafe {
+        S::copy32(d, s);
+        S::copy32(d.add(32), s.add(32));
+        if len > 64 {
+            let mut k = (len - 33) >> 5;
+            let mut d = d.add(32);
+            let mut s = s.add(32);
+            loop {
+                d = d.add(32);
+                s = s.add(32);
+                S::copy32(d, s);
+                k -= 1;
+                if k == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// `ml` copies of `b`, in chunks of 32 bytes.
+#[inline(always)]
+unsafe fn fill_run<S: Simd>(d: *mut u8, b: u8, ml: usize) {
+    // SAFETY: caller guarantees ml + 32 writable bytes at d.
+    unsafe {
+        let mut k = 0;
+        loop {
+            S::fill16(d.add(k), b);
+            S::fill16(d.add(k + 16), b);
+            k += 32;
+            if k >= ml {
+                break;
+            }
+            cold_path();
+        }
+    }
+}
+
+/// A match of any length.
+#[inline(always)]
+unsafe fn copy_match<S: Simd>(d: *mut u8, off: usize, ml: usize) {
+    // SAFETY: caller guarantees off readable bytes before d and ml + 64 writable at d, all
+    // initialised (the pattern reads of the short offsets run ahead of the write position).
+    unsafe {
+        if off >= 32 {
+            // In order: a chunk may read the one before it.
+            let s = d.sub(off);
+            S::copy32(d, s);
+            S::copy32(d.add(32), s.add(32));
+            let mut k = 64;
+            while k < ml {
+                cold_path();
+                S::copy32(d.add(k), s.add(k));
+                k += 32;
+            }
+        } else if off == 1 {
+            fill_run::<S>(d, *d.sub(1), ml);
+        } else {
+            S::overlap_run32(d, off, ml);
+        }
+    }
+}
+
+/// A match of up to 32 bytes.
+#[inline(always)]
+unsafe fn copy_match_short<S: Simd>(d: *mut u8, off: usize, ml: usize) {
+    // SAFETY: as copy_match, with 32 writable bytes at d.
+    unsafe {
+        if off >= 32 {
+            S::copy32(d, d.sub(off));
+        } else if off == 1 {
+            cold_path();
+            fill_run::<S>(d, *d.sub(1), ml);
+        } else {
+            cold_path();
+            S::overlap_short(d, off, ml);
+        }
+    }
+}
+
+/// The sequences and the trailing literals of a block of `n` bytes behind a dictionary, four
+/// sequences at a time and then one by one. Sequences without extras are covered by one check per
+/// batch; one with extras checks the room for itself and the rest of its batch.
+///
+/// # Safety
+/// `s` as `sections` returns it for a block of `n` bytes, with offsets of width `W`; at `dst`,
+/// `n + BTAIL` writable and initialised bytes, and before it, in the same allocation, the `dn`
+/// bytes of the dictionary.
+#[inline(always)]
+pub(crate) unsafe fn seqs_dict<S: Simd, const W: u8>(
+    s: &Sections<'_>,
+    dst: *mut u8,
+    dn: usize,
+    n: usize,
+) -> Result<(), Error> {
+    let cap = if PLAIN_CAP {
+        n + ZPAD
+    } else {
+        core::hint::black_box(n + ZPAD)
+    };
+    // SAFETY: (whole body) every copy is preceded by a check of the room for it: the batch entry,
+    // the checks behind a varint, or those of the one-by-one loop. Every offset is checked
+    // against the floor while d < d_bounds; from there on no offset of this width reaches it.
+    unsafe {
+        let l0 = s.lits.as_ptr();
+        let l_end = l0.add(s.n_lit);
+        let groups = s.blk.as_ptr().add(s.groups);
+        let e_end = groups;
+        let floor = dst as usize - dn;
+        let start = Cursor {
+            d: dst,
+            l: l0,
+            e: s.blk.as_ptr().add(s.extras),
+        };
+        if s.lits.len() - s.n_lit < LIT_SLACK {
+            // Too little behind the literals to read past them. Such a block has a few sequences.
+            let c = exact_seqs::<W>(s, 0..s.n_seq, start, dst.add(n), floor)?;
+            return finish(s, c, dst.add(n));
+        }
+        let Cursor {
+            mut d,
+            mut l,
+            mut e,
+        } = start;
+        // A batch starts only below l_stop and d_stop.
+        let l_stop = if s.lits.len() < BATCH_LITS {
+            l0
+        } else {
+            l0.add((s.lits.len() - BATCH_LITS).min(s.n_lit) + 1)
+        };
+        let d_end = dst.add(cap);
+        let d_stop = d_end.sub(BATCH_ROOM);
+        let span = (1usize << offset_bits(W)).saturating_sub(dn);
+        let d_bounds = if span >= cap { d_end } else { dst.add(span) };
+        let stride = group_len(W);
+        let mut t = groups;
+        let t_end = groups.add(s.n_seq / 4 * stride);
+
+        // Sequence `$k` of a batch, `$after` sequences before its end, which take `$reserve`
+        // literals.
+        macro_rules! seq {
+            ($k:literal, $tokens:ident, $offs:ident, $reserve:expr, $checked:literal) => {{
+                const AFTER: usize = 3 - $k;
+                let mut ll = $tokens >> (8 * $k + 4) & 15;
+                let mut ml = $tokens >> (8 * $k) & 15;
+                let off = 1 + off_at!($offs, $k);
+                if ll == 15 {
+                    cold_path();
+                    ll += read_varint(&mut e, e_end);
+                    let reserve: usize = $reserve;
+                    // l can be past l_end: the literals of the batch before this are not checked
+                    // yet.
+                    if (ll + reserve) as isize > l_end.offset_from(l)
+                        || ll + ml + MIN_MATCH + AFTER * SHORT_SEQ + LONG_OVERRUN
+                            > d_end.offset_from(d) as usize
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    copy_long_literals::<S>(d, l, ll);
+                } else {
+                    S::copy16(d, l);
+                }
+                l = l.add(ll);
+                d = d.add(ll);
+                if ml == 15 {
+                    cold_path();
+                    ml += read_varint(&mut e, e_end);
+                    if ml + MIN_MATCH + AFTER * SHORT_SEQ + LONG_OVERRUN
+                        > d_end.offset_from(d) as usize
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    ml += MIN_MATCH;
+                    if $checked && d as usize - floor < off {
+                        return Err(Error::BadOffset);
+                    }
+                    copy_match::<S>(d, off, ml);
+                } else {
+                    ml += MIN_MATCH;
+                    if $checked && d as usize - floor < off {
+                        return Err(Error::BadOffset);
+                    }
+                    copy_match_short::<S>(d, off, ml);
+                }
+                d = d.add(ml);
+            }};
+        }
+        // `offset - 1` of sequence `$k`, with `t` behind the group: from the word `$offs`, or
+        // (S::DEC_OFF_LOADS) loaded on its own from the group.
+        macro_rules! off_at {
+            ($offs:ident, $k:literal) => {
+                if S::DEC_OFF_LOADS {
+                    let le16 =
+                        |p: *const u8| u16::from_le(ptr::read_unaligned(p as *const u16)) as usize;
+                    match W {
+                        W8 => *t.sub(4 - $k) as usize,
+                        W12 => le16(t.sub(6).add($k * 3 / 2)) >> (4 * ($k & 1)) & 0xFFF,
+                        _ => le16(t.sub(2 * (4 - $k))),
+                    }
+                } else {
+                    ($offs >> (offset_bits(W) * $k)) as usize & ((1 << offset_bits(W)) - 1)
+                }
+            };
+        }
+        macro_rules! batch {
+            ($checked:literal) => {{
+                let tokens = le32(t) as usize;
+                let offs = if S::DEC_OFF_LOADS {
+                    0
+                } else {
+                    offsets_of::<W>(t)
+                };
+                t = t.add(stride);
+                let lit = |k: usize| tokens >> (8 * k + 4) & 15;
+                seq!(0, tokens, offs, lit(1) + lit(2) + lit(3), $checked);
+                seq!(1, tokens, offs, lit(2) + lit(3), $checked);
+                seq!(2, tokens, offs, lit(3), $checked);
+                seq!(3, tokens, offs, 0, $checked);
+            }};
+        }
+        while t < t_end && d < d_stop && l < l_stop && d < d_bounds {
+            batch!(true);
+        }
+        // From d_bounds on, no offset of this width reaches before the dictionary.
+        while t < t_end && d < d_stop && l < l_stop {
+            batch!(false);
+        }
+        if l > l_end {
+            return Err(Error::Corrupt);
+        }
+
+        // One by one: the last group, and what is left near the end of the literals.
+        let mut i = (t as usize - groups as usize) / stride * 4;
+        while i < s.n_seq {
+            let e_before = e;
+            let (token, v) = seq_at::<W>(groups, i, s.n_seq);
+            let (mut ll, mut ml) = (token >> 4, token & 15);
+            if ll == 15 {
+                ll += read_varint(&mut e, e_end);
+            }
+            if ml == 15 {
+                ml += read_varint(&mut e, e_end);
+            }
+            ml += MIN_MATCH;
+            if ll + ml + LONG_OVERRUN > d_end.offset_from(d) as usize
+                || ll > l_end.offset_from(l) as usize
             {
-                t_ptr = t_save;
-                o_ptr = o_save;
-                e_ptr = e_save;
+                e = e_before;
                 break;
             }
             if ll < 15 {
-                S::copy16(d_ptr, l_ptr);
+                S::copy16(d, l);
             } else {
-                lit_copy32::<S, MODE>(d_ptr, l_ptr, ll);
+                copy_long_literals::<S>(d, l, ll);
             }
-            l_ptr = l_ptr.add(ll);
-            d_ptr = d_ptr.add(ll);
-            if d_ptr < d_bounds && (d_ptr as usize - d_floor as usize) < off {
+            l = l.add(ll);
+            d = d.add(ll);
+            if d as usize - floor <= v {
                 return Err(Error::BadOffset);
             }
-            copy_match_spl::<S, MODE>(d_ptr, off, ml);
-            d_ptr = d_ptr.add(ml);
-            n_seq -= 1;
-        }
-        // Exact path.
-        while n_seq > 0 {
-            let token = *t_ptr as usize;
-            t_ptr = t_ptr.add(1);
-            let off = 1 + if OFF8 {
-                let v = *o_ptr as usize;
-                o_ptr = o_ptr.add(1);
-                v
+            if ml <= SHORT_MATCH {
+                copy_match_short::<S>(d, v + 1, ml);
             } else {
-                let v = u16::from_le(ptr::read_unaligned(o_ptr as *const u16)) as usize;
-                o_ptr = o_ptr.add(2);
-                v
-            };
-            let mut ll = token >> 4;
-            let mut ml = token & 15;
-            if ll == 15 {
-                ll += rvarint(&mut e_ptr, e_end);
+                copy_match::<S>(d, v + 1, ml);
             }
-            if ml == 15 {
-                ml += rvarint(&mut e_ptr, e_end);
-            }
-            ml += MIN_ML;
-            if ll > l_end.offset_from(l_ptr) as usize || ll > d_end.offset_from(d_ptr) as usize {
-                return Err(Error::Corrupt);
-            }
-            ptr::copy_nonoverlapping(l_ptr, d_ptr, ll);
-            l_ptr = l_ptr.add(ll);
-            d_ptr = d_ptr.add(ll);
-            if (d_ptr as usize - d_floor as usize) < off {
-                return Err(Error::BadOffset);
-            }
-            if ml > d_end.offset_from(d_ptr) as usize {
-                return Err(Error::Corrupt);
-            }
-            copy_match_exact(d_ptr, off, ml);
-            d_ptr = d_ptr.add(ml);
-            n_seq -= 1;
+            d = d.add(ml);
+            i += 1;
         }
-        // The sequences ended at d_ptr <= d_end (the 4x entry margin and escape reserves, the 1x
-        // reserve and the exact checks bound every advance by d_end); the remaining literals
-        // must produce exactly the rest of the block, whose end is d_end less the pad (cap is
-        // n + ZPAD in the pad modes, n in MODE_EXACT). room < pad is d_ptr past the block end.
-        let room = d_end.offset_from(d_ptr) as usize;
-        let pad = if exact { 0 } else { ZPAD };
-        if room < pad {
-            return Err(Error::Corrupt);
+        let mut c = Cursor { d, l, e };
+        if i < s.n_seq {
+            c = exact_seqs::<W>(s, i..s.n_seq, c, d_end, floor)?;
         }
-        let rem = l_end.offset_from(l_ptr) as usize;
-        if rem != room - pad {
-            return Err(Error::LengthMismatch);
-        }
-        ptr::copy_nonoverlapping(l_ptr, d_ptr, rem);
-        Ok(e_ptr)
+        finish(s, c, dst.add(n))
     }
 }
 
-/// The extras and tail checks after `spl_impl` returned its extras cursor `e`.
+// ------------------------------------------------------------------ entries
+
+/// The decoder reads several streams of the block at once, each too short for the hardware
+/// prefetcher. On x86, ask for the lines of a block that may not be in the cache first.
 #[inline(always)]
-fn finish(s: &Spl<'_>, e: *const u8) -> Result<(), Error> {
-    // e is in [ext start, ext end] (rvarint never moves past the end): plain address arithmetic.
-    check_tail(s, e as usize - s.ext.as_ptr() as usize)
+fn prefetch(src: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    for i in (0..src.len().min(4096)).step_by(64) {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: the address is inside src, and a prefetch has no effect on memory contents.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(src.as_ptr().add(i).cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = src;
 }
 
 /// Copies exactly `n` bytes from s to d (non-overlapping): 64 bytes per step with the level's
@@ -762,22 +865,73 @@ unsafe fn copy_out<S: Simd>(d: *mut u8, s: *const u8, n: usize) {
     }
 }
 
-/// Decodes a sequence block into the buffer at `base` (`dn` dictionary bytes before it, `n +
-/// BTAIL` initialised bytes from it).
+/// Decodes a sequence block at `dst`, which has `cap >= n` writable bytes, without a dictionary.
 #[inline(always)]
-unsafe fn spl_own<S: Simd>(s: &Spl<'_>, base: *mut u8, dn: usize, n: usize) -> Result<(), Error> {
-    let cap = n + ZPAD;
-    // SAFETY: the buffer holds dn dictionary bytes then n + BTAIL >= cap + 32 bytes; cap is
-    // n + ZPAD (spl_impl takes the block end as cap - ZPAD in MODE_PAD).
-    let e = unsafe {
-        match (dn == 0, s.off8) {
-            (true, true) => S::spl::<false, true, MODE_PAD>(s, base, cap, 0),
-            (true, false) => S::spl::<false, false, MODE_PAD>(s, base, cap, 0),
-            (false, true) => S::spl::<true, true, MODE_PAD>(s, base, cap, dn),
-            (false, false) => S::spl::<true, false, MODE_PAD>(s, base, cap, dn),
+unsafe fn plain_seqs<S: Simd>(
+    s: &Sections<'_>,
+    dst: *mut u8,
+    cap: usize,
+    n: usize,
+) -> Result<(), Error> {
+    // SAFETY: caller contract; the width is the block's.
+    unsafe {
+        match s.width {
+            W8 => S::seqs_plain::<W8>(s, dst, cap, n),
+            W12 => S::seqs_plain::<W12>(s, dst, cap, n),
+            _ => S::seqs_plain::<W16>(s, dst, cap, n),
         }
-    }?;
-    finish(s, e)
+    }
+}
+
+/// Decodes a block of `n` bytes without a dictionary into `dst`, which has `cap >= n` writable,
+/// possibly uninitialised bytes; `cap = n + ZPAD` gives the fast loop room up to the end of the
+/// block. On `Ok`, `dst[..n]` holds the block and the rest is working room, written only with bytes
+/// of
+/// `src`, of the RLE literals or of the output itself. Called only through a level's entry point.
+#[inline(always)]
+pub(crate) unsafe fn plain_impl<S: Simd>(
+    rle: &mut Vec<u8>,
+    src: &[u8],
+    n: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> Result<(), Error> {
+    debug_assert!(cap >= n);
+    prefetch(src);
+    match block(src, n)? {
+        Block::Raw(p) => {
+            // SAFETY: p has n bytes, of another allocation; n writable bytes at dst.
+            unsafe { ptr::copy_nonoverlapping(p.as_ptr(), dst, n) };
+            Ok(())
+        }
+        Block::Seq(p) => {
+            let s = sections::<S>(p, rle, n)?;
+            // SAFETY: forwarded caller contract.
+            unsafe { plain_seqs::<S>(&s, dst, cap, n) }
+        }
+    }
+}
+
+/// Decodes a sequence block into `buf` = `[dictionary (dn) | block | tail]`.
+#[inline(always)]
+unsafe fn own_seqs<S: Simd>(
+    s: &Sections<'_>,
+    buf: &mut [u8],
+    dn: usize,
+    n: usize,
+) -> Result<(), Error> {
+    debug_assert!(buf.len() >= dn + n + BTAIL);
+    // SAFETY: caller guarantees buf.len() >= dn + n + BTAIL; the pointer is derived from the whole
+    // buffer, as matches read the dictionary before the block. The width is the block's.
+    unsafe {
+        let dst = buf.as_mut_ptr().add(dn);
+        match (dn, s.width) {
+            (0, _) => plain_seqs::<S>(s, dst, n + ZPAD, n),
+            (_, W8) => S::seqs_dict::<W8>(s, dst, dn, n),
+            (_, W12) => S::seqs_dict::<W12>(s, dst, dn, n),
+            (_, _) => S::seqs_dict::<W16>(s, dst, dn, n),
+        }
+    }
 }
 
 /// Decodes into `buf` = `[dictionary (dn) | block | tail]` (`buf.len() >= dn + out.len() +
@@ -791,35 +945,27 @@ pub(crate) unsafe fn own_into_impl<S: Simd>(
     out: &mut [u8],
 ) -> Result<(), Error> {
     let n = out.len();
-    debug_assert!(buf.len() >= dn + n + BTAIL);
-    match block(src)? {
-        Block::Raw(p) => {
-            if p.len() != n {
-                return Err(Error::LengthMismatch);
-            }
-            out.copy_from_slice(p);
-            Ok(())
-        }
+    prefetch(src);
+    match block(src, n)? {
+        Block::Raw(p) => out.copy_from_slice(p),
         Block::Seq(p) => {
-            let s = parse_spl::<S>(p, rle, n)?;
-            // Derived from the whole buffer: the decode loop reads the dictionary before base.
-            // SAFETY: dn <= buf.len().
-            let base = unsafe { buf.as_mut_ptr().add(dn) };
-            // SAFETY: buf holds dn dictionary bytes then >= n + BTAIL initialised bytes.
-            unsafe { spl_own::<S>(&s, base, dn, n) }?;
+            let s = sections::<S>(p, rle, n)?;
+            // SAFETY: forwarded caller contract.
+            unsafe { own_seqs::<S>(&s, buf, dn, n) }?;
+            let decoded = &buf[dn..dn + n];
             if SIMD_COPY_OUT {
-                // SAFETY: base holds n decoded bytes; out holds n; distinct allocations.
-                unsafe { copy_out::<S>(out.as_mut_ptr(), base, n) };
+                // SAFETY: n bytes each, of distinct allocations.
+                unsafe { copy_out::<S>(out.as_mut_ptr(), decoded.as_ptr(), n) };
             } else {
-                out.copy_from_slice(&buf[dn..dn + n]);
+                out.copy_from_slice(decoded);
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
-/// Decodes into `buf` = `[dictionary (dn) | block | tail]`, leaving the block at
-/// `buf[dn..dn + n]`. Called only through a level's entry point.
+/// Decodes into `buf` = `[dictionary (dn) | block | tail]` (`buf.len() >= dn + n + BTAIL`), leaving
+/// the block at `buf[dn..dn + n]`. Called only through a level's entry point.
 #[inline(always)]
 pub(crate) unsafe fn own_ref_impl<S: Simd>(
     rle: &mut Vec<u8>,
@@ -828,92 +974,16 @@ pub(crate) unsafe fn own_ref_impl<S: Simd>(
     src: &[u8],
     n: usize,
 ) -> Result<(), Error> {
-    debug_assert!(buf.len() >= dn + n + BTAIL);
-    match block(src)? {
+    prefetch(src);
+    match block(src, n)? {
         Block::Raw(p) => {
-            if p.len() != n {
-                return Err(Error::LengthMismatch);
-            }
             buf[dn..dn + n].copy_from_slice(p);
             Ok(())
         }
         Block::Seq(p) => {
-            let s = parse_spl::<S>(p, rle, n)?;
-            // SAFETY: dn <= buf.len() (as own_into_impl).
-            let base = unsafe { buf.as_mut_ptr().add(dn) };
-            // SAFETY: as own_into_impl.
-            unsafe { spl_own::<S>(&s, base, dn, n) }
-        }
-    }
-}
-
-/// Decodes a block without a dictionary into exactly `out`. Called only through a level's
-/// entry point.
-#[inline(always)]
-pub(crate) unsafe fn exact_impl<S: Simd>(
-    rle: &mut Vec<u8>,
-    src: &[u8],
-    out: &mut [u8],
-) -> Result<(), Error> {
-    let n = out.len();
-    match block(src)? {
-        Block::Raw(p) => {
-            if p.len() != n {
-                return Err(Error::LengthMismatch);
-            }
-            out.copy_from_slice(p);
-            Ok(())
-        }
-        Block::Seq(p) => {
-            let s = parse_spl::<S>(p, rle, n)?;
-            let d = out.as_mut_ptr();
-            // SAFETY: out holds exactly n initialised bytes; MODE_EXACT writes and reads only
-            // inside them; cap is n (spl_impl takes the block end as cap in MODE_EXACT).
-            let e = unsafe {
-                if s.off8 {
-                    S::spl::<false, true, MODE_EXACT>(&s, d, n, 0)
-                } else {
-                    S::spl::<false, false, MODE_EXACT>(&s, d, n, 0)
-                }
-            }?;
-            finish(&s, e)
-        }
-    }
-}
-
-/// Decodes a block without a dictionary into `dst`, which has `n + ZPAD` writable, possibly
-/// uninitialised bytes (a `Vec`'s spare capacity, or a caller's padded slice). On `Ok`,
-/// `dst[..n]` holds the block; `dst[n..n + ZPAD]` is working room, written only with bytes of
-/// `src`, of the RLE scratch or of the output itself; nothing past `n + ZPAD` is touched.
-/// Called only through a level's entry point.
-#[inline(always)]
-pub(crate) unsafe fn append_impl<S: Simd>(
-    rle: &mut Vec<u8>,
-    src: &[u8],
-    n: usize,
-    dst: *mut u8,
-) -> Result<(), Error> {
-    match block(src)? {
-        Block::Raw(p) => {
-            if p.len() != n {
-                return Err(Error::LengthMismatch);
-            }
-            // SAFETY: n writable bytes at dst; p is n bytes of another allocation.
-            unsafe { ptr::copy_nonoverlapping(p.as_ptr(), dst, n) };
-            Ok(())
-        }
-        Block::Seq(p) => {
-            let s = parse_spl::<S>(p, rle, n)?;
-            // SAFETY: n + ZPAD writable bytes at dst; MODE_UNINIT reads only bytes it wrote; cap
-            // is n + ZPAD (spl_impl takes the block end as cap - ZPAD in MODE_UNINIT).
-            let e = unsafe {
-                if s.off8 {
-                    S::spl::<false, true, MODE_UNINIT>(&s, dst, n + ZPAD, 0)
-                } else {
-                    S::spl::<false, false, MODE_UNINIT>(&s, dst, n + ZPAD, 0)
-                }
-            }?;
-            finish(&s, e)
+            let s = sections::<S>(p, rle, n)?;
+            // SAFETY: forwarded caller contract.
+            unsafe { own_seqs::<S>(&s, buf, dn, n) }
         }
     }
 }

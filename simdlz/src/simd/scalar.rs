@@ -1,20 +1,11 @@
 //! Scalar primitives: the reference semantics of every [`Simd`] method.
 
-use super::{kernels_of, Kernels, Simd, MASKS32, STRIDE32};
-use crate::dec::Spl;
+use super::{kernels_of, GroupLengths, Kernels, Simd, MASKS32, MATCH_BASE, REPEAT16, STRIDE32};
+use crate::format::Sections;
 use crate::{Error, Isa};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Scalar;
-
-/// The scalar level's `Simd::DEC_TOKEN_END_SAFE` and `_FAST`: on x86 `MODE_PAD` and
-/// `MODE_UNINIT`, both 4x loops; none on aarch64. It takes fewer cycles in those modes on
-/// x86. `MODE_EXACT` keeps the count, which is cheaper there.
-const DEC_TOKEN_END_SCALAR: u8 = if cfg!(target_arch = "x86_64") {
-    0b011
-} else {
-    0
-};
 
 mod e {
     use super::Scalar;
@@ -25,8 +16,6 @@ pub(crate) static KERNELS: Kernels = kernels_of!(Isa::Scalar, e);
 
 impl Simd for Scalar {
     const CMP_W: usize = 16;
-    const DEC_TOKEN_END_SAFE: u8 = DEC_TOKEN_END_SCALAR;
-    const DEC_TOKEN_END_FAST: u8 = DEC_TOKEN_END_SCALAR;
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
         // SAFETY: the caller guarantees 16 readable bytes at a and b.
@@ -69,13 +58,6 @@ impl Simd for Scalar {
     unsafe fn fill16(d: *mut u8, v: u8) {
         // SAFETY: caller guarantees 16 writable bytes at d.
         unsafe { core::ptr::write_unaligned(d as *mut [u8; 16], [v; 16]) }
-    }
-    #[inline(always)]
-    unsafe fn narrow_u16(dst: *mut u8, src: *const u16, n: usize) {
-        for i in 0..n {
-            // SAFETY: caller guarantees n elements at src and n bytes at dst.
-            unsafe { *dst.add(i) = *src.add(i) as u8 };
-        }
     }
     #[inline(always)]
     unsafe fn run4_count(p: *const u8, n: usize) -> (usize, usize) {
@@ -135,14 +117,89 @@ impl Simd for Scalar {
         }
     }
     #[inline(always)]
-    unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(
-        s: &Spl<'_>,
+    unsafe fn repeat16(dst: *mut u8, off: usize) {
+        // SAFETY: the caller guarantees 16 readable bytes at dst - max(off, 16) and 16 writable at
+        // dst; the read completes before the store. off.min(16) is a row, its values are below 16.
+        unsafe {
+            let s = core::ptr::read_unaligned(dst.sub(off.max(16)) as *const [u8; 16]);
+            let m = &REPEAT16.0[off.min(16)];
+            let mut b = [0u8; 16];
+            for (b, &i) in b.iter_mut().zip(m) {
+                *b = s[i as usize & 15];
+            }
+            core::ptr::write_unaligned(dst as *mut [u8; 16], b);
+        }
+    }
+    #[inline(always)]
+    unsafe fn group_lengths(
+        t: *const u8,
+        stride: usize,
+        n: usize,
+        ext: *const u8,
+        end: *const u8,
+        out: *mut u64,
+    ) -> GroupLengths {
+        let (mut t, mut ext, mut i) = (t, ext, 0);
+        let (mut lits, mut matches) = (0u64, 0u64);
+        while i < n && ext <= end {
+            // SAFETY: 4 readable bytes at every token address.
+            let x = u32::from_le(unsafe { core::ptr::read_unaligned(t as *const u32) }) as u64;
+            // One nibble per byte: ll0, ml0, ll1, ml1, ...
+            let x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+            let x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
+            let x = (x >> 4 & 0x000F_000F_000F_000F) | (x << 8 & 0x0F00_0F00_0F00_0F00);
+            // The top bit of each byte that is 15; no carry leaves a byte.
+            let mut m = (x + 0x7171_7171_7171_7171) & 0x8080_8080_8080_8080;
+            let (mut r, mut any, mut used) = (x + MATCH_BASE, 0u8, 0usize);
+            while m != 0 {
+                // SAFETY: 8 readable bytes at ext <= end, and m has at most 8 bits set.
+                let b = unsafe { *ext.add(used) };
+                any |= b;
+                // At most 15 + 5 + 127 in a byte, unless b is 0x80 or more: r is then dropped.
+                r = r.wrapping_add((b as u64) << (m.trailing_zeros() - 7));
+                used += 1;
+                m &= m - 1;
+            }
+            if any >= 0x80 {
+                break;
+            }
+            lits += (r & 0x00FF_00FF_00FF_00FF).wrapping_mul(0x0001_0001_0001_0001) >> 48;
+            matches += (r >> 8 & 0x00FF_00FF_00FF_00FF).wrapping_mul(0x0001_0001_0001_0001) >> 48;
+            // SAFETY: i < n words writable at out; the cursor moves over readable bytes, and the
+            // token address by one of the caller's n groups.
+            unsafe {
+                *out.add(i) = r;
+                ext = ext.add(used);
+                t = t.add(stride);
+            }
+            i += 1;
+        }
+        GroupLengths {
+            groups: i,
+            ext,
+            lits: lits as usize,
+            matches: matches as usize,
+        }
+    }
+    #[inline(always)]
+    unsafe fn seqs_plain<const W: u8>(
+        s: &Sections<'_>,
         dst: *mut u8,
         cap: usize,
-        dn: usize,
-    ) -> Result<*const u8, Error> {
+        n: usize,
+    ) -> Result<(), Error> {
         // SAFETY: forwarded caller contract.
-        unsafe { e::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
+        unsafe { e::seqs_plain::<W>(s, dst, cap, n) }
+    }
+    #[inline(always)]
+    unsafe fn seqs_dict<const W: u8>(
+        s: &Sections<'_>,
+        dst: *mut u8,
+        dn: usize,
+        n: usize,
+    ) -> Result<(), Error> {
+        // SAFETY: forwarded caller contract.
+        unsafe { e::seqs_dict::<W>(s, dst, dn, n) }
     }
 }
 
@@ -165,7 +222,7 @@ pub(crate) static KERNELS_W32: Kernels = kernels_of!(Isa::Scalar, w32);
 #[cfg(simdlz_internal)]
 impl Simd for ScalarW32 {
     const CMP_W: usize = 32;
-    // As Avx2: per-sequence offset loads (DEC_TOKEN_END_* stay 0, also as Avx2).
+    // As Avx2.
     const DEC_OFF_LOADS: bool = true;
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
@@ -193,11 +250,6 @@ impl Simd for ScalarW32 {
     unsafe fn fill16(d: *mut u8, v: u8) {
         // SAFETY: forwarded.
         unsafe { Scalar::fill16(d, v) }
-    }
-    #[inline(always)]
-    unsafe fn narrow_u16(dst: *mut u8, src: *const u16, n: usize) {
-        // SAFETY: forwarded.
-        unsafe { Scalar::narrow_u16(dst, src, n) }
     }
     #[inline(always)]
     unsafe fn run4_count(p: *const u8, n: usize) -> (usize, usize) {
@@ -233,14 +285,41 @@ impl Simd for ScalarW32 {
         unsafe { Scalar::overlap_run32(dst, off, ml) }
     }
     #[inline(always)]
-    unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(
-        s: &Spl<'_>,
+    unsafe fn repeat16(dst: *mut u8, off: usize) {
+        // SAFETY: forwarded caller contract.
+        unsafe { Scalar::repeat16(dst, off) }
+    }
+    #[inline(always)]
+    unsafe fn group_lengths(
+        t: *const u8,
+        stride: usize,
+        n: usize,
+        ext: *const u8,
+        end: *const u8,
+        out: *mut u64,
+    ) -> GroupLengths {
+        // SAFETY: forwarded caller contract.
+        unsafe { Scalar::group_lengths(t, stride, n, ext, end, out) }
+    }
+    #[inline(always)]
+    unsafe fn seqs_plain<const W: u8>(
+        s: &Sections<'_>,
         dst: *mut u8,
         cap: usize,
-        dn: usize,
-    ) -> Result<*const u8, Error> {
+        n: usize,
+    ) -> Result<(), Error> {
         // SAFETY: forwarded caller contract.
-        unsafe { w32::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
+        unsafe { w32::seqs_plain::<W>(s, dst, cap, n) }
+    }
+    #[inline(always)]
+    unsafe fn seqs_dict<const W: u8>(
+        s: &Sections<'_>,
+        dst: *mut u8,
+        dn: usize,
+        n: usize,
+    ) -> Result<(), Error> {
+        // SAFETY: forwarded caller contract.
+        unsafe { w32::seqs_dict::<W>(s, dst, dn, n) }
     }
 }
 

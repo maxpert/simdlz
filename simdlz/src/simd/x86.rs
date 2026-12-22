@@ -1,13 +1,15 @@
 //! x86-64 primitives: SSE4.2 (x86-64-v2) and AVX2 (x86-64-v3).
 //!
-//! The SSE4.2 level uses SSE2 compares and moves, SSE2 `sad` and `packus`, and SSSE3 `pshufb`.
-//! AVX2 widens the match compare (32 B), the 32 B copy, the offset narrowing and the RLE
-//! prefilter; the rest is the SSE4.2 code (VEX-encoded inside the AVX2 entry points).
+//! The SSE4.2 level uses SSE2 compares and moves, SSE2 `sad`, SSSE3 `pshufb` and POPCNT.
+//! AVX2 widens the match compare (32 B), the 32 B copy and the RLE prefilter; the rest is the
+//! SSE4.2 code (VEX-encoded inside the AVX2 entry points).
 
 use core::arch::x86_64::*;
 
-use super::{kernels_of, Kernels, Simd, MASKS32, STRIDE32};
-use crate::dec::Spl;
+use super::{
+    kernels_of, GroupLengths, Kernels, Simd, MASKS32, MATCH_BASE, REPEAT16, SPREAD, STRIDE32,
+};
+use crate::format::Sections;
 use crate::{Error, Isa};
 
 pub(crate) fn has_sse42() -> bool {
@@ -41,13 +43,9 @@ pub(crate) static AVX2: Kernels = kernels_of!(Isa::Avx2, avx2);
 
 impl Simd for Sse42 {
     const CMP_W: usize = 16;
-    // DEC_OFF_LOADS: one load per sequence instead of the batch's offsets word. The word costs
-    // a register across the batch (in MODE_UNINIT it is spilled), and extracting offsets 1..3
-    // takes 2-3 instructions each against one load.
+    // The word of four offsets costs a register across the group, and extracting offsets 1..3
+    // from it takes 2-3 instructions each against one load.
     const DEC_OFF_LOADS: bool = true;
-    // DEC_TOKEN_END_SAFE / _FAST: none. Bounding the loops by the token end instead of the
-    // sequence count is slower or no faster with SSE4.2. AVX2 uses the SSE4.2 choice and its
-    // speed has not been measured.
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
         // SAFETY: the caller guarantees 16 readable bytes at a and b; loadu has no alignment
@@ -83,25 +81,6 @@ impl Simd for Sse42 {
     unsafe fn fill16(d: *mut u8, v: u8) {
         // SAFETY: caller guarantees 16 writable bytes at d.
         unsafe { _mm_storeu_si128(d.cast(), _mm_set1_epi8(v as i8)) }
-    }
-    #[inline(always)]
-    unsafe fn narrow_u16(dst: *mut u8, s: *const u16, n: usize) {
-        let mut i = 0;
-        // SAFETY: caller guarantees n elements at s and n bytes at dst. Masking to the low
-        // byte first makes packus (saturating) equal to truncation.
-        unsafe {
-            let lo = _mm_set1_epi16(0x00FF);
-            while i + 16 <= n {
-                let a = _mm_and_si128(_mm_loadu_si128(s.add(i).cast()), lo);
-                let b = _mm_and_si128(_mm_loadu_si128(s.add(i + 8).cast()), lo);
-                _mm_storeu_si128(dst.add(i).cast(), _mm_packus_epi16(a, b));
-                i += 16;
-            }
-            while i < n {
-                *dst.add(i) = *s.add(i) as u8;
-                i += 1;
-            }
-        }
     }
     #[inline(always)]
     unsafe fn run4_count(p: *const u8, n: usize) -> (usize, usize) {
@@ -167,15 +146,89 @@ impl Simd for Sse42 {
         }
     }
     #[inline(always)]
-    unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(
-        s: &Spl<'_>,
+    unsafe fn repeat16(dst: *mut u8, off: usize) {
+        // SAFETY: the caller guarantees 16 readable bytes at dst - max(off, 16) and 16 writable at
+        // dst; REPEAT16 has rows 0..=16 of 16 bytes and is 16-byte aligned.
+        unsafe {
+            let s = _mm_loadu_si128(dst.sub(off.max(16)).cast());
+            let m = _mm_load_si128(REPEAT16.0.as_ptr().add(off.min(16)).cast());
+            _mm_storeu_si128(dst.cast(), _mm_shuffle_epi8(s, m));
+        }
+    }
+    #[inline(always)]
+    unsafe fn group_lengths(
+        t: *const u8,
+        stride: usize,
+        n: usize,
+        ext: *const u8,
+        end: *const u8,
+        out: *mut u64,
+    ) -> GroupLengths {
+        let (mut t, mut ext, mut i) = (t, ext, 0);
+        // SAFETY: 4 readable bytes at each token address, 8 at ext <= end, n writable words at
+        // out (caller contract). SPREAD has 256 rows of 8 bytes and m is a byte. The cursor moves
+        // over bytes just read, and the token address by one group.
+        unsafe {
+            let fifteen = _mm_set1_epi8(15);
+            let base = _mm_set1_epi64x(MATCH_BASE as i64);
+            let low = _mm_set1_epi16(0xFF);
+            // Sums per 16-bit lane, at most 128 * (15 + 127 + 5). Lanes 4..8 are not used.
+            let (mut lits, mut matches) = (_mm_setzero_si128(), _mm_setzero_si128());
+            while i < n && ext <= end {
+                let v = _mm_cvtsi32_si128(core::ptr::read_unaligned(t as *const i32));
+                let x = _mm_unpacklo_epi8(
+                    _mm_and_si128(_mm_srli_epi16::<4>(v), fifteen),
+                    _mm_and_si128(v, fifteen),
+                );
+                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(x, fifteen)) as usize & 0xFF;
+                let extra = _mm_shuffle_epi8(
+                    _mm_loadl_epi64(ext.cast()),
+                    _mm_loadl_epi64(SPREAD.0.as_ptr().add(m).cast()),
+                );
+                if _mm_movemask_epi8(extra) & 0xFF != 0 {
+                    break;
+                }
+                let r = _mm_add_epi8(_mm_add_epi8(x, extra), base);
+                _mm_storel_epi64(out.add(i).cast(), r);
+                lits = _mm_add_epi16(lits, _mm_and_si128(r, low));
+                matches = _mm_add_epi16(matches, _mm_srli_epi16::<8>(r));
+                ext = ext.add(m.count_ones() as usize);
+                t = t.add(stride);
+                i += 1;
+            }
+            let sum = |v: __m128i| -> usize {
+                let x = _mm_cvtsi128_si64(v) as u64;
+                ((x & 0xFFFF) + (x >> 16 & 0xFFFF) + (x >> 32 & 0xFFFF) + (x >> 48)) as usize
+            };
+            GroupLengths {
+                groups: i,
+                ext,
+                lits: sum(lits),
+                matches: sum(matches),
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn seqs_plain<const W: u8>(
+        s: &Sections<'_>,
         dst: *mut u8,
         cap: usize,
-        dn: usize,
-    ) -> Result<*const u8, Error> {
+        n: usize,
+    ) -> Result<(), Error> {
         // SAFETY: forwarded; only reached from Sse42 entry points, which run only when
         // has_sse42() (Kernels::for_isa).
-        unsafe { sse42::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
+        unsafe { sse42::seqs_plain::<W>(s, dst, cap, n) }
+    }
+    #[inline(always)]
+    unsafe fn seqs_dict<const W: u8>(
+        s: &Sections<'_>,
+        dst: *mut u8,
+        dn: usize,
+        n: usize,
+    ) -> Result<(), Error> {
+        // SAFETY: forwarded; only reached from Sse42 entry points, which run only when
+        // has_sse42() (Kernels::for_isa).
+        unsafe { sse42::seqs_dict::<W>(s, dst, dn, n) }
     }
 }
 
@@ -213,23 +266,6 @@ impl Simd for Avx2 {
     unsafe fn fill16(d: *mut u8, v: u8) {
         // SAFETY: as Sse42.
         unsafe { <Sse42 as Simd>::fill16(d, v) }
-    }
-    #[inline(always)]
-    unsafe fn narrow_u16(dst: *mut u8, s: *const u16, n: usize) {
-        let mut i = 0;
-        // SAFETY: caller guarantees n elements at s and n bytes at dst. packus works per
-        // 128-bit lane, giving a0-7 b0-7 a8-15 b8-15; the permute restores order.
-        unsafe {
-            let lo = _mm256_set1_epi16(0x00FF);
-            while i + 32 <= n {
-                let a = _mm256_and_si256(_mm256_loadu_si256(s.add(i).cast()), lo);
-                let b = _mm256_and_si256(_mm256_loadu_si256(s.add(i + 16).cast()), lo);
-                let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(a, b));
-                _mm256_storeu_si256(dst.add(i).cast(), p);
-                i += 32;
-            }
-            <Sse42 as Simd>::narrow_u16(dst.add(i), s.add(i), n - i);
-        }
     }
     #[inline(always)]
     unsafe fn run4_count(p: *const u8, n: usize) -> (usize, usize) {
@@ -292,14 +328,41 @@ impl Simd for Avx2 {
         }
     }
     #[inline(always)]
-    unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(
-        s: &Spl<'_>,
+    unsafe fn repeat16(dst: *mut u8, off: usize) {
+        // SAFETY: forwarded caller contract.
+        unsafe { <Sse42 as Simd>::repeat16(dst, off) }
+    }
+    #[inline(always)]
+    unsafe fn group_lengths(
+        t: *const u8,
+        stride: usize,
+        n: usize,
+        ext: *const u8,
+        end: *const u8,
+        out: *mut u64,
+    ) -> GroupLengths {
+        // SAFETY: forwarded caller contract.
+        unsafe { <Sse42 as Simd>::group_lengths(t, stride, n, ext, end, out) }
+    }
+    #[inline(always)]
+    unsafe fn seqs_plain<const W: u8>(
+        s: &Sections<'_>,
         dst: *mut u8,
         cap: usize,
-        dn: usize,
-    ) -> Result<*const u8, Error> {
+        n: usize,
+    ) -> Result<(), Error> {
         // SAFETY: forwarded; only reached from AVX2 entry points (has_avx2()).
-        unsafe { avx2::spl::<DICT, OFF8, MODE>(s, dst, cap, dn) }
+        unsafe { avx2::seqs_plain::<W>(s, dst, cap, n) }
+    }
+    #[inline(always)]
+    unsafe fn seqs_dict<const W: u8>(
+        s: &Sections<'_>,
+        dst: *mut u8,
+        dn: usize,
+        n: usize,
+    ) -> Result<(), Error> {
+        // SAFETY: forwarded; only reached from AVX2 entry points (has_avx2()).
+        unsafe { avx2::seqs_dict::<W>(s, dst, dn, n) }
     }
 }
 

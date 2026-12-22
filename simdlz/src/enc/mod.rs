@@ -1,22 +1,26 @@
-//! The encoder: greedy LZ77 parse over an in-block hash table and a shared, read-only dictionary
-//! index, emitting block v1.
+//! The encoder: greedy LZ77 parse over an in-block hash table and, with a dictionary, a shared
+//! read-only index of it, emitting block v1.
 //!
-//! Plain Rust, generic over the level's [`Simd`] primitives, which are used in exactly four
-//! places: `common` (match length: `mismatch_w`), `copy_lits` (`copy16`), the u8-offset
-//! narrowing (`narrow_u16`) and the RLE prefilter (`run4_count`). Everything else (hashing,
-//! probing, parsing, varints, the block assembly, RLE encoding) is shared scalar code, so every
-//! level writes the same bytes.
+//! Plain Rust, generic over the level's [`Simd`] primitives, which are used in exactly three
+//! places: `common` (match length: `mismatch_w`), `put_seq` (literals: `copy16`) and the RLE
+//! prefilter (`run4_count`). Everything else (hashing, probing, parsing, varints, the block
+//! assembly, RLE encoding) is shared scalar code, so every level writes the same bytes.
 //!
-//! Configuration: minimum match 5; in-block candidates at distance >= 32
-//! from a 2^12-entry table of the last position per 8-byte hash; dictionary candidates from a
-//! 2^14-slot index (u16 tag + u16 position per slot, 6-byte hash); after four misses in a row
-//! the step grows by `(ip - anchor) >> 4`. The table and index hashes share one multiply.
+//! There are two loops, [`encode_plain`] and [`encode_dict`]. Both use minimum match 5 and in-block
+//! candidates at any distance from 1, from a table that holds the last position per hash of 5
+//! bytes. The table is cleared for each block; its size depends on the block's ([`table_bits`]).
+//! Dictionary candidates come from an index of 2^14 slots (u16 tag + u16 position each) by a hash
+//! of 6 bytes; the two hashes share one multiply. The longer candidate wins. After every four
+//! misses in a row the step grows by a fraction of the distance since the last match.
 
 use core::hint::cold_path;
 use core::ptr;
 
-use crate::format::{hdr_check, header, SLACK};
-use crate::simd::{Simd, SPLIT_EXITS, UNROLL_PROBES};
+use crate::format::{
+    check_byte, offset_bits, offsets_len, RAW_HEADER, RLE_HEADER, SEQ_HEADER, TAG, TAG_RLE, W12,
+    W16, W8,
+};
+use crate::simd::Simd;
 use crate::{Error, MAX_BLOCK_SIZE};
 
 /// Minimum match length.
@@ -25,12 +29,16 @@ const MM: usize = 5;
 pub(crate) const DPAD: usize = 64;
 const MAX_OFF: usize = 65535;
 const P64: u64 = 0x9E37_79B1_85EB_CA87;
-/// In-block table: 2^12 entries.
-const PT_BITS: u32 = 12;
-/// Minimum in-block match distance.
-const MIN_OFF: usize = 32;
-/// Skip shift after four misses.
-const SKIP_SH: u32 = 4;
+/// Log2 of the in-block table's entries, for blocks of up to 1 KiB, up to 4 KiB, and longer.
+pub(crate) const BITS_1K: u32 = 10;
+pub(crate) const BITS_4K: u32 = 12;
+pub(crate) const BITS_64K: u32 = 13;
+/// After four misses the step grows by the distance since the last match, shifted right by this:
+/// without a dictionary, and with one (a match is then more likely further on).
+const SKIP_PLAIN: u32 = 5;
+const SKIP_DICT: u32 = 6;
+/// Blocks shorter than this are not searched for matches.
+const MIN_SEARCH: usize = 16;
 /// Dictionary index: 6-byte hash, 2^14 slots of 4 B (u16 tag << 16 | u16 position).
 pub(crate) const IX_HSH: u32 = 64 - 8 * 6;
 pub(crate) const IX_BITS: u32 = 14;
@@ -41,6 +49,19 @@ pub(crate) const ENC_ROOM: usize = 128;
 /// direct path); a smaller one gets the block assembled from the scratch.
 pub(crate) const DIRECT_ROOM: usize = ENC_ROOM + 8;
 
+/// Log2 of the in-block table's entries for a block of `len` bytes. Clearing the table is part of
+/// the cost of a block, so short blocks use a small one.
+#[inline(always)]
+pub(crate) const fn table_bits(len: usize) -> u32 {
+    match len {
+        0..=1024 => BITS_1K,
+        1025..=4096 => BITS_4K,
+        _ => BITS_64K,
+    }
+}
+
+/// `x << sh` drops the bytes that do not count: the top bits are a hash of the first
+/// `8 - sh / 8` bytes at `x`.
 #[inline(always)]
 pub(crate) fn hmul(x: u64, sh: u32) -> u64 {
     (x << sh).wrapping_mul(P64)
@@ -114,24 +135,10 @@ pub(crate) struct IndexRef<'a> {
     pub(crate) tab: &'a [u32; IX_SLOTS],
 }
 
-static EMPTY_D: [u8; DPAD] = [0; DPAD];
-static EMPTY_TAB: [u32; IX_SLOTS] = [u32::MAX; IX_SLOTS];
-
-impl IndexRef<'static> {
-    /// The index of the empty dictionary (no slot ever matches a position).
-    pub(crate) fn empty() -> IndexRef<'static> {
-        IndexRef {
-            d: &EMPTY_D,
-            n: 0,
-            tab: &EMPTY_TAB,
-        }
-    }
-}
-
 impl IndexRef<'_> {
-    /// The range half of a probe: a slot's position is a usable dictionary candidate at `ip`.
+    /// Whether a slot's position is in the dictionary and in reach at `ip`.
     #[inline(always)]
-    fn probe_rest(&self, pos: usize, ip: usize) -> bool {
+    fn in_reach(&self, pos: usize, ip: usize) -> bool {
         let n = self.n;
         (pos < n) & (n + ip - pos.min(n) <= MAX_OFF)
     }
@@ -141,9 +148,10 @@ impl IndexRef<'_> {
 
 /// Per-context encoder state, grown to the largest block seen or reserved.
 pub(crate) struct EncScratch {
-    pt: Vec<u32>,
-    gen: u32,
+    /// The in-block table: the last position per hash. An empty entry is position 0.
+    table: Vec<u16>,
     toks: Vec<u8>,
+    /// `offset - 1` of each token.
     offs: Vec<u16>,
     ext: Vec<u8>,
     /// `max + ENC_ROOM` bytes: the block under construction when the caller's destination is
@@ -155,8 +163,7 @@ pub(crate) struct EncScratch {
 impl EncScratch {
     pub(crate) fn new() -> EncScratch {
         EncScratch {
-            pt: Vec::new(),
-            gen: 1 << 17,
+            table: Vec::new(),
             toks: Vec::new(),
             offs: Vec::new(),
             ext: Vec::new(),
@@ -171,13 +178,11 @@ impl EncScratch {
     /// most max / 15 bytes.
     pub(crate) fn reserve(&mut self, max: usize) {
         debug_assert!(max <= MAX_BLOCK_SIZE);
-        if self.pt.is_empty() {
-            self.pt = vec![0; 1 << PT_BITS];
-        }
         if max <= self.max {
             return;
         }
         let ns = max / MM + 16;
+        self.table = vec![0; 1 << table_bits(max)];
         self.toks = vec![0; ns];
         self.offs = vec![0; ns];
         self.ext = vec![0; max / 15 + 16];
@@ -186,7 +191,7 @@ impl EncScratch {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.pt.capacity() * 4
+        self.table.capacity() * 2
             + self.toks.capacity()
             + self.offs.capacity() * 2
             + self.ext.capacity()
@@ -194,15 +199,7 @@ impl EncScratch {
     }
 }
 
-// ------------------------------------------------------------------ parse + emit
-
-struct Em {
-    lit: *mut u8,
-    tok: *mut u8,
-    off: *mut u16,
-    ext: *mut u8,
-    max_off: usize,
-}
+// ------------------------------------------------------------------ sequences
 
 #[inline(always)]
 unsafe fn put_varint(e: *mut u8, v: usize) -> *mut u8 {
@@ -224,76 +221,62 @@ unsafe fn put_varint(e: *mut u8, v: usize) -> *mut u8 {
     }
 }
 
-/// Copy `n` literal bytes; 16-byte vector copies when the source can be over-read safely. The
-/// destination has >= 16 bytes of slack (ENC_ROOM).
-#[inline(always)]
-unsafe fn copy_lits<S: Simd>(dst: *mut u8, s: *const u8, n: usize, src_room: usize) {
-    // SAFETY: n + 16 <= src_room bounds the over-read; the destination holds len + ENC_ROOM.
-    unsafe {
-        if n + 16 <= src_room {
-            let mut k = 0;
-            loop {
-                S::copy16(dst.add(k), s.add(k));
-                k += 16;
-                if k >= n {
-                    break;
-                }
-            }
-        } else {
-            ptr::copy_nonoverlapping(s, dst, n);
-        }
-    }
+/// Where the parse writes: the literals straight into the block, the rest into the scratch.
+struct Out {
+    lit: *mut u8,
+    tok: *mut u8,
+    off: *mut u16,
+    ext: *mut u8,
 }
 
-impl Em {
+impl Out {
+    /// Appends one sequence: the literals `src[anchor..p]`, then a match of `ml` >= MM bytes at
+    /// distance `off`. `sp` is `src` of `len` bytes.
     #[inline(always)]
-    unsafe fn seq<S: Simd>(
+    unsafe fn put_seq<S: Simd>(
         &mut self,
         sp: *const u8,
         len: usize,
         anchor: usize,
         p: usize,
-        mlen: usize,
+        ml: usize,
         off: usize,
     ) {
-        // SAFETY: scratch bounds as EncScratch::reserve; literals stay below lit0 + len.
+        // SAFETY: anchor <= p < len. The 16-byte steps read below p + 16 <= len, and write at most
+        // 15 bytes past the literals, which ENC_ROOM covers. The scratch holds every token, offset
+        // and varint (EncScratch::reserve).
         unsafe {
             let ll = p - anchor;
-            copy_lits::<S>(self.lit, sp.add(anchor), ll, len - anchor);
+            if p + 16 <= len {
+                S::copy16(self.lit, sp.add(anchor));
+                let mut k = 16;
+                while k < ll {
+                    S::copy16(self.lit.add(k), sp.add(anchor + k));
+                    k += 16;
+                }
+            } else {
+                cold_path();
+                ptr::copy_nonoverlapping(sp.add(anchor), self.lit, ll);
+            }
             self.lit = self.lit.add(ll);
-            let mlc = mlen - 5;
-            self.max_off = self.max_off.max(off - 1);
-            *self.tok = ((ll.min(15) << 4) | mlc.min(15)) as u8;
-            self.tok = self.tok.add(1);
             *self.off = (off - 1) as u16;
             self.off = self.off.add(1);
+            let mlc = ml - MM;
+            let mut token = (ll << 4) as u8;
             if ll >= 15 {
+                token = 0xF0;
                 self.ext = put_varint(self.ext, ll - 15);
             }
             if mlc >= 15 {
+                token |= 15;
                 self.ext = put_varint(self.ext, mlc - 15);
+            } else {
+                token |= mlc as u8;
             }
+            *self.tok = token;
+            self.tok = self.tok.add(1);
         }
     }
-}
-
-struct St {
-    sp: *const u8,
-    len: usize,
-    limit: usize,
-    ip: usize,
-    anchor: usize,
-    pt: *mut u32,
-    base: u32,
-    done: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Probe {
-    okp: bool,
-    rpos: usize,
-    okd: bool,
-    pos: usize,
 }
 
 /// Dictionary candidate length at p.
@@ -323,246 +306,276 @@ unsafe fn ext_dict<S: Simd>(
     }
 }
 
-/// `extend_emit`'s in-block-candidate flag: read from the probe.
-const OKP_RUN: u8 = 0;
-/// `extend_emit`'s in-block-candidate flag: known set by the caller.
-const OKP_SET: u8 = 1;
-/// `extend_emit`'s in-block-candidate flag: known clear by the caller.
-const OKP_CLEAR: u8 = 2;
-
-/// Extends the candidates of a probe at `ip`, emits the best match of at least MM bytes (with
-/// backward extension), and moves the parse past it. Returns false if no candidate is long
-/// enough. `OKP` says whether the in-block-candidate flag is `pr.okp` (`OKP_RUN`) or known to the
-/// caller (`OKP_SET`, `OKP_CLEAR`, equal to `pr.okp`).
+/// The length of an in-block match of `src[r..]` and `src[ip..]`, at least 4: `x` is the xor of
+/// their first 8 bytes. `lim` = `len - ip` >= 8.
 #[inline(always)]
-unsafe fn extend_emit<S: Simd, const OKP: u8>(
-    s: &mut St,
-    ix: &IndexRef<'_>,
-    em: &mut Em,
+unsafe fn ext_block<S: Simd>(sp: *const u8, r: usize, ip: usize, x: u64, lim: usize) -> usize {
+    if x != 0 {
+        return (x.trailing_zeros() >> 3) as usize;
+    }
+    // SAFETY: r < ip, and lim bytes are readable at ip.
+    unsafe { 8 + common::<S>(sp.add(r + 8), sp.add(ip + 8), lim - 8, lim - 8) }
+}
+
+/// Extends the match of `sp[ip..]` with `cand` backwards, to `anchor` at most; `behind` bytes
+/// are readable before `cand`. Returns where it starts.
+#[inline(always)]
+unsafe fn extend_back(
+    sp: *const u8,
     ip: usize,
-    pr: &Probe,
-) -> bool {
-    // SAFETY: p < limit so lim = len - p >= 9; in-block candidates rpos < p; dictionary
-    // candidates pos < n with DPAD bytes of padding behind the dictionary copy.
+    cand: *const u8,
+    behind: usize,
+    anchor: usize,
+) -> usize {
+    let mut p = ip;
+    // SAFETY: anchor <= p <= ip; every read is less than ip bytes before sp + ip and at most
+    // `behind` before cand.
     unsafe {
-        let n = ix.n;
-        let dp = ix.d.as_ptr();
-        let sp = s.sp;
-        let len = s.len;
-        let p = ip;
-        let lim = len - p;
-        let room = len - p;
-        let mut bl = MM - 1;
-        let mut bv = usize::MAX;
-        let okp = match OKP {
-            OKP_RUN => pr.okp,
-            OKP_SET => true,
-            _ => false,
-        };
-        if okp {
-            let l = 4 + common::<S>(sp.add(pr.rpos + 4), sp.add(p + 4), lim - 4, room - 4);
-            if l > bl {
-                bl = l;
-                bv = n + pr.rpos;
+        if behind >= 8 && ip >= 8 {
+            // Eight bytes at once: how many of those next to the match agree.
+            let z = rd64(sp.add(ip - 8)) ^ rd64(cand.sub(8));
+            let same = (z.leading_zeros() >> 3) as usize;
+            p = (ip - same).max(anchor);
+            if same < 8 {
+                return p;
             }
         }
-        if pr.okd && (!SPLIT_EXITS || ix.probe_rest(pr.pos, p)) {
-            let l = ext_dict::<S>(dp, sp, n, pr.pos, p, lim, room);
-            if l > bl {
-                bl = l;
-                bv = pr.pos;
-            }
-        }
-        if bl < MM {
-            return false;
-        }
-        let anchor = s.anchor;
-        let mut p = p;
-        let vbyte = |v: usize| -> u8 {
-            if v < n {
-                *dp.add(v)
-            } else {
-                *sp.add(v - n)
-            }
-        };
-        while p > anchor && bv > 0 && vbyte(bv - 1) == *sp.add(p - 1) {
+        while p > anchor && ip - p < behind && *sp.add(p - 1) == *cand.sub(ip - p + 1) {
             p -= 1;
-            bv -= 1;
-            bl += 1;
         }
-        let off = n + p - bv;
-        em.seq::<S>(sp, len, anchor, p, bl, off);
-        let mend = p + bl;
-        // mend >= MM, and q < limit = len - 8 (the parse runs only for len >= 16) leaves 8
-        // readable bytes at q: one compare instead of three.
-        let q = mend - 2;
-        if q < s.limit {
-            let hq = (hmul(rd64(sp.add(q)), 24) >> (64 - PT_BITS)) as usize;
-            *s.pt.add(hq) = s.base + q as u32;
-        }
-        s.ip = mend;
-        s.anchor = mend;
-        s.done = mend >= s.limit;
-        true
+    }
+    p
+}
+
+// ------------------------------------------------------------------ the two loops
+
+/// Where the search for matches ends: 8 bytes can be read at every position before it.
+#[inline(always)]
+fn search_limit(len: usize) -> usize {
+    if len < MIN_SEARCH {
+        0
+    } else {
+        len - 8
     }
 }
 
-/// The parse of one block: sequences into the scratch and `em`, literals at `em.lit`. Returns
-/// the anchor (start of the trailing literals).
+/// What both loops share before the parse. `$len` is the block's length.
+macro_rules! start {
+    ($sc:ident, $dst:ident, $cap:ident, $len:ident) => {{
+        debug_assert!($len > 0 && $len <= $sc.max);
+        let direct = $cap >= $len + DIRECT_ROOM;
+        let lits = if direct { $dst } else { $sc.buf.as_mut_ptr() }.add(SEQ_HEADER);
+        let out = Out {
+            lit: lits,
+            tok: $sc.toks.as_mut_ptr(),
+            off: $sc.offs.as_mut_ptr(),
+            ext: $sc.ext.as_mut_ptr(),
+        };
+        (lits, out)
+    }};
+}
+
+/// Encodes one block (1..=MAX_BLOCK_SIZE bytes, scratch reserved for it) without a dictionary into
+/// `dst` (`cap` writable bytes) and returns its length. `BITS` is `table_bits(src.len())`.
+///
+/// With `cap >= len + DIRECT_ROOM` the parse writes literals straight into `dst` (which may
+/// then be uninitialised); otherwise into the scratch, and the block is assembled into `dst`
+/// (whose `cap` bytes must then be initialised) if it fits (`OutputTooSmall` if not). Called
+/// only through a level's entry point.
 #[inline(always)]
-unsafe fn parse<S: Simd>(sc: &mut EncScratch, src: &[u8], ix: &IndexRef<'_>, em: &mut Em) -> usize {
+pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
+    sc: &mut EncScratch,
+    src: &[u8],
+    dst: *mut u8,
+    cap: usize,
+) -> Result<usize, Error> {
     let len = src.len();
-    debug_assert!(sc.pt.len() == 1 << PT_BITS);
-    if sc.gen > u32::MAX - (1 << 18) {
-        sc.pt.fill(0);
-        sc.gen = 1 << 17;
-    }
-    let base = sc.gen;
-    sc.gen += 1 << 17;
-    let mut s = St {
-        sp: src.as_ptr(),
-        len,
-        limit: len.saturating_sub(8),
-        ip: 0,
-        anchor: 0,
-        pt: sc.pt.as_mut_ptr(),
-        base,
-        done: len < 16,
-    };
-    if s.done {
-        return s.anchor;
-    }
-    // A tight search loop over locals, leaving it only for a candidate. The in-block table
-    // index is bits 44..56 of the index hash ((x << 24) * P == ((x << 16) * P) << 8).
-    let (sp, pt, limit) = (s.sp, s.pt, s.limit);
-    let tab = ix.tab.as_ptr();
-    let (mut ip, mut run, mut anchor) = (0usize, 0u32, 0usize);
-    // One probe at q: (candidate, probe).
-    macro_rules! probe {
-        ($q:expr) => {{
-            let q: usize = $q;
-            let x = rd64(sp.add(q));
-            let h = hmul(x, IX_HSH);
-            let hpi = ((h >> (64 - PT_BITS - 8)) as usize) & ((1 << PT_BITS) - 1);
-            let e = *pt.add(hpi);
-            *pt.add(hpi) = base + q as u32;
-            let rel = e.wrapping_sub(base) as usize;
-            // u64: rel < 2^32 never overflows, also where usize is 32 bits
-            let okd_dist = rel as u64 + MIN_OFF as u64 <= q as u64;
-            let rpos = if okd_dist { rel } else { q };
-            let okp = okd_dist & (rd32(sp.add(rpos)) == x as u32);
-            let slot = *tab.add((h >> (64 - IX_BITS)) as usize);
-            let tag = ((h >> (64 - IX_BITS - 16)) & 0xFFFF) as u32;
-            let tok = (slot >> 16) == tag;
-            (
-                okp | tok,
-                Probe {
-                    okp,
-                    rpos,
-                    okd: tok,
-                    pos: (slot & 0xFFFF) as usize,
-                },
-            )
-        }};
-    }
-    'outer: loop {
-        // The exit's page-candidate flag: a constant per exit with `SPLIT_EXITS`, else
-        // `OKP_RUN` (read from the probe).
-        let mut okp_at = OKP_RUN;
-        // SAFETY: every probe is at q < limit = len - 8: 8 bytes readable at q;
-        // rel + MIN_OFF <= q => rpos < q; hash indexes are below the table sizes.
-        let pr = unsafe {
-            'srch: {
-                loop {
-                    if UNROLL_PROBES && run == 0 && ip + 3 < limit {
-                        // One streak of 4 probes unrolled (run implicit), skip after.
-                        let (c, pr) = probe!(ip);
-                        if c {
-                            break 'srch pr;
-                        }
-                        let (c, pr) = probe!(ip + 1);
-                        if c {
-                            ip += 1;
-                            run = 1;
-                            break 'srch pr;
-                        }
-                        let (c, pr) = probe!(ip + 2);
-                        if c {
-                            ip += 2;
-                            run = 2;
-                            break 'srch pr;
-                        }
-                        let (c, pr) = probe!(ip + 3);
-                        if c {
-                            ip += 3;
-                            run = 3;
-                            break 'srch pr;
-                        }
-                        ip += 4;
-                        ip += (ip - anchor) >> SKIP_SH;
-                    } else {
-                        let (c, pr) = probe!(ip);
-                        if SPLIT_EXITS {
-                            // The range check waits for the candidate code (`SPLIT_EXITS`).
-                            if pr.okp {
-                                okp_at = OKP_SET;
-                                break 'srch pr;
-                            }
-                            if pr.okd {
-                                okp_at = OKP_CLEAR;
-                                break 'srch pr;
-                            }
-                        } else if c {
-                            break 'srch pr;
-                        }
-                        ip += 1;
-                        run += 1;
-                        if run == 4 {
-                            cold_path();
-                            ip += (ip - anchor) >> SKIP_SH;
-                            run = 0;
-                        }
-                    }
-                    if ip >= limit {
-                        break 'outer;
-                    }
-                }
-            }
-        };
-        let mut pr = pr;
-        if !SPLIT_EXITS {
-            pr.okd &= ix.probe_rest(pr.pos, ip);
+    let limit = search_limit(len);
+    let sp = src.as_ptr();
+    let mut anchor = 0usize;
+    debug_assert!(sc.table.len() >= 1 << BITS);
+    // SAFETY: a probe is at ip < limit = len - 8, so 8 bytes are readable there. Table entries are
+    // 0 or an earlier probe or match, so below ip >= 1; hashes are below 1 << BITS. The literals go
+    // to a buffer of len + ENC_ROOM bytes (dst or the scratch).
+    unsafe {
+        let (lits, mut out) = start!(sc, dst, cap, len);
+        let table = sc.table.as_mut_ptr();
+        ptr::write_bytes(table, 0, 1 << BITS);
+        let hash = |x: u64| (hmul(x, 24) >> (64 - BITS)) as usize;
+        // Looks up q and enters it: the candidate, and the 8 bytes at q.
+        macro_rules! probe {
+            ($q:expr) => {{
+                let q: usize = $q;
+                let x = rd64(sp.add(q));
+                let e = table.add(hash(x));
+                let r = *e as usize;
+                *e = q as u16;
+                (r, x)
+            }};
         }
-        s.ip = ip;
-        // SAFETY: ip < limit.
-        let hit = unsafe {
-            match okp_at {
-                OKP_SET => extend_emit::<S, OKP_SET>(&mut s, ix, em, ip, &pr),
-                OKP_CLEAR => extend_emit::<S, OKP_CLEAR>(&mut s, ix, em, ip, &pr),
-                _ => (pr.okp | pr.okd) && extend_emit::<S, OKP_RUN>(&mut s, ix, em, ip, &pr),
-            }
-        };
-        if hit {
-            if s.done {
+        // Position 0 has nothing before it; an empty entry names it, which is a valid candidate.
+        let mut ip = 1usize;
+        'outer: loop {
+            let (r, x) = 'search: {
+                while ip + 3 < limit {
+                    macro_rules! at {
+                        ($k:literal) => {
+                            let (r, x) = probe!(ip + $k);
+                            if rd32(sp.add(r)) == x as u32 {
+                                let x = x ^ rd64(sp.add(r));
+                                // At least MM equal bytes.
+                                if x << 24 == 0 {
+                                    ip += $k;
+                                    break 'search (r, x);
+                                }
+                                cold_path();
+                            }
+                        };
+                    }
+                    at!(0);
+                    at!(1);
+                    at!(2);
+                    at!(3);
+                    ip += 4;
+                    ip += (ip - anchor) >> SKIP_PLAIN;
+                }
+                while ip < limit {
+                    let (r, x) = probe!(ip);
+                    let x = x ^ rd64(sp.add(r));
+                    if x << 24 == 0 {
+                        break 'search (r, x);
+                    }
+                    ip += 1;
+                }
+                break 'outer;
+            };
+            let end = ip + ext_block::<S>(sp, r, ip, x, len - ip);
+            let p = extend_back(sp, ip, sp.add(r), r, anchor);
+            out.put_seq::<S>(sp, len, anchor, p, end - p, ip - r);
+            anchor = end;
+            if end >= limit {
                 break;
             }
-            ip = s.ip;
-            anchor = s.anchor;
-            run = 0;
-            continue;
+            *table.add(hash(rd64(sp.add(end - 2)))) = (end - 2) as u16;
+            ip = end;
         }
-        ip += 1;
-        run += 1;
-        if run == 4 {
-            ip += (ip - anchor) >> SKIP_SH;
-            run = 0;
-        }
-        if ip >= limit {
-            break;
-        }
+        assemble::<S>(sc, src, dst, cap, lits, out, anchor)
     }
-    s.anchor
 }
+
+/// As [`encode_plain`], with a dictionary: at each position the in-block candidate and the index
+/// slot; the longer match wins, the in-block one if they are equal.
+#[inline(always)]
+pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
+    sc: &mut EncScratch,
+    src: &[u8],
+    ix: &IndexRef<'_>,
+    dst: *mut u8,
+    cap: usize,
+) -> Result<usize, Error> {
+    /// No in-block candidate.
+    const NONE: usize = usize::MAX;
+    let len = src.len();
+    let limit = search_limit(len);
+    let sp = src.as_ptr();
+    let mut anchor = 0usize;
+    debug_assert!(sc.table.len() >= 1 << BITS);
+    // SAFETY: as encode_plain, but a table entry can be ip itself (position 0, or a probe repeated
+    // after a match that ended there), which the distance test excludes. The hashes are below the
+    // table sizes; a dictionary candidate is used only if in_reach, and its reads stay inside the
+    // padded dictionary.
+    unsafe {
+        let (lits, mut out) = start!(sc, dst, cap, len);
+        let table = sc.table.as_mut_ptr();
+        ptr::write_bytes(table, 0, 1 << BITS);
+        let (dp, n, slots) = (ix.d.as_ptr(), ix.n, ix.tab.as_ptr());
+        // The table's hash from the index's: (x << 24) * P == ((x << 16) * P) << 8, so its top bits
+        // are a bit field of the product. A shift of the product instead would be compiled to a
+        // second multiply.
+        let hash = |h: u64| (h >> (64 - 8 - BITS)) as usize & ((1 << BITS) - 1);
+        let mut ip = 0usize;
+        'outer: loop {
+            // The in-block candidate and the xor of its first 8 bytes, the slot, and whether the
+            // slot's tag matches.
+            let (r, x, slot, tagged) = 'search: {
+                macro_rules! at {
+                    ($k:literal) => {
+                        let q = ip + $k;
+                        let x = rd64(sp.add(q));
+                        let h = hmul(x, IX_HSH);
+                        let e = table.add(hash(h));
+                        let r = *e as usize;
+                        *e = q as u16;
+                        let slot = *slots.add((h >> (64 - IX_BITS)) as usize);
+                        let tag = (h >> (64 - IX_BITS - 16)) as u32 & 0xFFFF;
+                        // The tags are compared in each arm: one flag for both would be computed
+                        // at every position.
+                        if (rd32(sp.add(r)) == x as u32) & (r < q) {
+                            let x = x ^ rd64(sp.add(r));
+                            let tagged = slot >> 16 == tag;
+                            if (x << 24 == 0) | tagged {
+                                ip = q;
+                                break 'search (r, x, slot, tagged);
+                            }
+                            cold_path();
+                        } else if slot >> 16 == tag {
+                            ip = q;
+                            break 'search (NONE, 0, slot, true);
+                        }
+                    };
+                }
+                while ip + 3 < limit {
+                    at!(0);
+                    at!(1);
+                    at!(2);
+                    at!(3);
+                    ip += 4;
+                    ip += (ip - anchor) >> SKIP_DICT;
+                }
+                cold_path();
+                while ip < limit {
+                    at!(0);
+                    ip += 1;
+                }
+                break 'outer;
+            };
+            let lim = len - ip;
+            let (mut ml, mut off, mut cand, mut behind) = (0, 0, sp, 0);
+            if r != NONE {
+                ml = ext_block::<S>(sp, r, ip, x, lim);
+                (off, cand, behind) = (ip - r, sp.add(r), r);
+            }
+            let pos = (slot & 0xFFFF) as usize;
+            if tagged && ix.in_reach(pos, ip) {
+                let l = ext_dict::<S>(dp, sp, n, pos, ip, lim, lim);
+                if l > ml {
+                    ml = l;
+                    (off, cand, behind) = (n + ip - pos, dp.add(pos), pos);
+                }
+            }
+            if ml < MM {
+                cold_path();
+                ip += 1;
+                if ip >= limit {
+                    break;
+                }
+                continue;
+            }
+            let end = ip + ml;
+            let p = extend_back(sp, ip, cand, behind, anchor);
+            out.put_seq::<S>(sp, len, anchor, p, end - p, off);
+            anchor = end;
+            if end >= limit {
+                break;
+            }
+            *table.add(hash(hmul(rd64(sp.add(end - 2)), IX_HSH))) = (end - 2) as u16;
+            ip = end;
+        }
+        assemble::<S>(sc, src, dst, cap, lits, out, anchor)
+    }
+}
+
+// ------------------------------------------------------------------ literals and block assembly
 
 /// Exact prefilter: RLE can only win if the literals hold enough 4-byte runs.
 #[inline(always)]
@@ -654,121 +667,150 @@ fn rle_encode(lits: &[u8], out: &mut [u8]) -> usize {
     w
 }
 
-/// Encodes one block (1..=MAX_BLOCK_SIZE bytes, scratch reserved for it) into `dst` (`cap`
-/// writable bytes) and returns its length.
-///
-/// With `cap >= len + DIRECT_ROOM` the parse writes literals straight into `dst` (which may
-/// then be uninitialised); otherwise into the scratch, and the block is assembled into `dst`
-/// (whose `cap` bytes must then be initialised) if it fits (`OutputTooSmall` if not). Called
-/// only through a level's entry point.
+/// Writes the groups at `d`: four tokens, then their four offsets, narrowed to `W`; the last
+/// group may hold fewer.
 #[inline(always)]
-pub(crate) unsafe fn encode_impl<S: Simd>(
+unsafe fn put_groups<const W: u8>(mut d: *mut u8, toks: &[u8], offs: &[u16]) {
+    // Up to four values of offset_bits(W) bits, value 0 lowest.
+    let pack = |c: &[u16]| {
+        let mut x = 0u64;
+        for (i, &v) in c.iter().enumerate() {
+            x |= (v as u64) << (offset_bits(W) * i);
+        }
+        x.to_le_bytes()
+    };
+    // The same for exactly four: narrows the 16-bit lanes in one register.
+    let pack4 = |c: &[u16; 4]| {
+        let mut x = c[0] as u64 | (c[1] as u64) << 16 | (c[2] as u64) << 32 | (c[3] as u64) << 48;
+        match W {
+            W8 => {
+                x = (x | x >> 8) & 0x0000_FFFF_0000_FFFF;
+                x |= x >> 16;
+            }
+            W12 => {
+                x = (x & 0x0000_0FFF_0000_0FFF) | (x >> 4 & 0x00FF_F000_00FF_F000);
+                x = (x & 0x00FF_FFFF) | (x >> 8 & 0x0000_FFFF_FF00_0000);
+            }
+            _ => {}
+        }
+        x.to_le_bytes()
+    };
+    let (toks, last_toks) = toks.as_chunks::<4>();
+    let (offs, last_offs) = offs.as_chunks::<4>();
+    // SAFETY: caller guarantees toks.len() + offsets_len(W, toks.len()) writable bytes at d, and as
+    // many offsets as tokens.
+    unsafe {
+        for (t, o) in toks.iter().zip(offs) {
+            ptr::copy_nonoverlapping(t.as_ptr(), d, 4);
+            ptr::copy_nonoverlapping(pack4(o).as_ptr(), d.add(4), offsets_len(W, 4));
+            d = d.add(4 + offsets_len(W, 4));
+        }
+        let r = last_toks.len();
+        ptr::copy_nonoverlapping(last_toks.as_ptr(), d, r);
+        ptr::copy_nonoverlapping(pack(last_offs).as_ptr(), d.add(r), offsets_len(W, r));
+    }
+}
+
+/// From the parse to the block: the literals behind the last match, RLE literals, the offset
+/// width, the sections and the header; or a raw block, if that is not longer.
+///
+/// # Safety
+/// As [`encode_plain`]; `out` is where the parse of `src` with this scratch ended, `lits` where its
+/// literals start and `anchor` the end of its last match.
+#[inline(always)]
+unsafe fn assemble<S: Simd>(
     sc: &mut EncScratch,
     src: &[u8],
-    ix: &IndexRef<'_>,
     dst: *mut u8,
     cap: usize,
+    lits: *mut u8,
+    out: Out,
+    anchor: usize,
 ) -> Result<usize, Error> {
     let len = src.len();
-    debug_assert!(len > 0 && len <= sc.max);
     let direct = cap >= len + DIRECT_ROOM;
-    // SAFETY: the parse buffer (dst when direct, else the scratch's buf) holds len + ENC_ROOM
-    // bytes: literals (<= len, 16 B over-copy) start at 20; the token/offset/extra scratch is
-    // sized for any block <= max (EncScratch::reserve); the parse reads src and the padded
-    // dictionary within bounds.
+    // SAFETY: the literal buffer holds len + ENC_ROOM bytes, and the literals are part of src. The
+    // sections are written at dst only if total <= cap.
     unsafe {
-        let pbuf = if direct { dst } else { sc.buf.as_mut_ptr() };
-        let lit0 = pbuf.add(20);
-        let mut em = Em {
-            lit: lit0,
-            tok: sc.toks.as_mut_ptr(),
-            off: sc.offs.as_mut_ptr(),
-            ext: sc.ext.as_mut_ptr(),
-            max_off: 0,
-        };
-        let anchor = parse::<S>(sc, src, ix, &mut em);
-        let ll = len - anchor;
-        ptr::copy_nonoverlapping(src.as_ptr().add(anchor), em.lit, ll);
-        em.lit = em.lit.add(ll);
-        let n_lit = em.lit.offset_from(lit0) as usize;
-        let n_seq = em.tok.offset_from(sc.toks.as_ptr()) as usize;
-        let n_ext = em.ext.offset_from(sc.ext.as_ptr()) as usize;
+        let rest = len - anchor;
+        ptr::copy_nonoverlapping(src.as_ptr().add(anchor), out.lit, rest);
+        let n_lit = out.lit.offset_from(lits) as usize + rest;
+        let n_seq = out.tok.offset_from(sc.toks.as_ptr()) as usize;
+        let n_ext = out.ext.offset_from(sc.ext.as_ptr()) as usize;
         // The literal bytes were all written by the parse.
-        let lits = core::slice::from_raw_parts(lit0, n_lit);
+        let lits = core::slice::from_raw_parts(lits, n_lit);
 
         // RLE literals: encoded into the scratch's buf (direct) or straight into the block's
         // place in dst (else); the length is exact either way.
-        let mut rle_len = 0usize;
-        let mut enc_lit = 0u8;
+        let mut rle = None;
         if n_lit > 0 && rle_may_win::<S>(lits) {
-            let rle_out: &mut [u8] = if direct {
+            let place: &mut [u8] = if direct {
                 &mut sc.buf[..]
-            } else if cap > 24 {
+            } else if cap > RLE_HEADER {
                 // Not direct: dst's cap bytes are initialised (contract above).
-                core::slice::from_raw_parts_mut(dst.add(24), cap - 24)
+                core::slice::from_raw_parts_mut(dst.add(RLE_HEADER), cap - RLE_HEADER)
             } else {
                 &mut []
             };
-            rle_len = rle_encode(lits, rle_out);
-            if rle_len + ((n_lit * 16) >> 8) < n_lit {
-                enc_lit = 1;
+            let n = rle_encode(lits, place);
+            // Worth decoding only if it saves 1/16. That also keeps n below 2^16.
+            if n + ((n_lit * 16) >> 8) < n_lit {
+                rle = Some(n);
             }
         }
-        let off8 = em.max_off <= 255;
-        let ow = if off8 { 1 } else { 2 };
-        let lit_sec = if enc_lit == 1 { 4 + rle_len } else { n_lit };
-        let behind = n_seq * (1 + ow) + n_ext;
-        let total = 20 + lit_sec + behind + SLACK.saturating_sub(behind);
+        // The bits that any stored offset uses.
+        let used = sc.offs[..n_seq].iter().fold(0, |a, &v| a | v);
+        let width = match used {
+            0..=0xFF => W8,
+            0x100..=0xFFF => W12,
+            _ => W16,
+        };
+        let ext_at = match rle {
+            Some(n) => RLE_HEADER + n,
+            None => SEQ_HEADER + n_lit,
+        };
+        let groups_at = ext_at + n_ext;
+        let total = groups_at + n_seq + offsets_len(width, n_seq);
         if total < len {
             if total > cap {
                 return Err(Error::OutputTooSmall);
             }
-            // Literal section.
-            if enc_lit == 1 {
-                ptr::copy_nonoverlapping((rle_len as u32).to_le_bytes().as_ptr(), dst.add(20), 4);
-                if direct {
-                    ptr::copy_nonoverlapping(sc.buf.as_ptr(), dst.add(24), rle_len);
+            match rle {
+                Some(n) if direct => {
+                    ptr::copy_nonoverlapping(sc.buf.as_ptr(), dst.add(RLE_HEADER), n)
                 }
-            } else if !direct {
-                ptr::copy_nonoverlapping(lit0, dst.add(20), n_lit);
-            }
-            let mut o = 20 + lit_sec;
-            ptr::copy_nonoverlapping(sc.toks.as_ptr(), dst.add(o), n_seq);
-            o += n_seq;
-            if off8 {
-                S::narrow_u16(dst.add(o), sc.offs.as_ptr(), n_seq);
-            } else if cfg!(target_endian = "little") {
-                // The u16 offsets are already little-endian: one copy.
-                ptr::copy_nonoverlapping(sc.offs.as_ptr() as *const u8, dst.add(o), 2 * n_seq);
-            } else {
-                for (i, &v) in sc.offs[..n_seq].iter().enumerate() {
-                    ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), dst.add(o + 2 * i), 2);
+                None if !direct => {
+                    ptr::copy_nonoverlapping(lits.as_ptr(), dst.add(SEQ_HEADER), n_lit)
                 }
+                _ => {}
             }
-            o += n_seq * ow;
-            ptr::copy_nonoverlapping(sc.ext.as_ptr(), dst.add(o), n_ext);
-            o += n_ext;
-            ptr::write_bytes(dst.add(o), 0, total - o);
-            let mut fixed = [0u8; 20];
-            fixed[..8].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
-            fixed[8..12].copy_from_slice(&(n_seq as u32).to_le_bytes());
-            fixed[12..16].copy_from_slice(&(n_lit as u32).to_le_bytes());
-            fixed[16..20].copy_from_slice(&[enc_lit, 0, 0, off8 as u8]);
-            fixed[3..7].copy_from_slice(&((total - 8) as u32).to_le_bytes());
-            let mut h = [0u8; 8];
-            h.copy_from_slice(&fixed[..8]);
-            fixed[7] = hdr_check(&h);
-            ptr::copy_nonoverlapping(fixed.as_ptr(), dst, 20);
+            ptr::copy_nonoverlapping(sc.ext.as_ptr(), dst.add(ext_at), n_ext);
+            let (toks, offs) = (&sc.toks[..n_seq], &sc.offs[..n_seq]);
+            match width {
+                W8 => put_groups::<W8>(dst.add(groups_at), toks, offs),
+                W12 => put_groups::<W12>(dst.add(groups_at), toks, offs),
+                _ => put_groups::<W16>(dst.add(groups_at), toks, offs),
+            }
+            // n_seq <= 13,107 has 14 bits, n_lit <= 65,536 has 17.
+            let counts = n_seq as u64 | (n_lit as u64) << 14;
+            let mut h = (TAG | width) as u64 | counts << 16;
+            let mut header_len = SEQ_HEADER;
+            if let Some(n) = rle {
+                h |= TAG_RLE as u64 | (n as u64) << 48;
+                header_len = RLE_HEADER;
+            }
+            h |= (check_byte(h, total) as u64) << 8;
+            ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), dst, header_len);
             return Ok(total);
         }
-        // Raw block.
-        if len + 8 > cap {
+        let total = RAW_HEADER + len;
+        if total > cap {
             return Err(Error::OutputTooSmall);
         }
-        let h = header(0, len as u32);
-        ptr::copy_nonoverlapping(h.as_ptr(), dst, 8);
-        ptr::copy_nonoverlapping(src.as_ptr(), dst.add(8), len);
-        Ok(len + 8)
+        let h = [TAG, check_byte(TAG as u64, total)];
+        ptr::copy_nonoverlapping(h.as_ptr(), dst, RAW_HEADER);
+        ptr::copy_nonoverlapping(src.as_ptr(), dst.add(RAW_HEADER), len);
+        Ok(total)
     }
 }
 

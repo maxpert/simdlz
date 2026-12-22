@@ -32,8 +32,8 @@ pub use dict::{Dict, EncoderDict};
 pub use train::TrainParams;
 
 use dec::{BTAIL, ZPAD};
-use enc::{EncScratch, IndexRef, DIRECT_ROOM};
-use format::{check_raw_len, RLE_ROOM};
+use enc::{EncScratch, DIRECT_ROOM};
+use format::{check_raw_len, RAW_HEADER, RLE_ROOM};
 
 /// Spare capacity [`Decompressor::decompress_block_append`] reserves past `raw_len`.
 #[cfg(feature = "frame")]
@@ -48,12 +48,12 @@ pub const MAX_BLOCK_SIZE: usize = 65_536;
 /// Largest dictionary, in bytes.
 pub const MAX_DICT_SIZE: usize = 65_535;
 
-/// The longest block the encoder writes for `raw_len` input bytes: `raw_len + 8` (a block that
-/// would not be shorter is stored raw behind its 8-byte header). A destination of this size
+/// The longest block the encoder writes for `raw_len` input bytes: `raw_len + 2` (a block that
+/// would not be shorter is stored raw behind its 2-byte header). A destination of this size
 /// always suffices for [`Compressor::compress_block_into`]. Monotonic; saturates at
 /// `usize::MAX`.
 pub const fn max_compressed_len(raw_len: usize) -> usize {
-    raw_len.saturating_add(8)
+    raw_len.saturating_add(RAW_HEADER)
 }
 
 /// The `dst` capacity at which [`Compressor::compress_block_into`] encodes straight into `dst`
@@ -90,10 +90,9 @@ pub enum Error {
     InvalidParams,
     /// The instruction set is not available on this CPU.
     IsaUnavailable(Isa),
-    /// A header that fails its check, has non-zero reserved bytes, or lengths that do not add
-    /// up.
+    /// A header that is cut short or fails its check, or lengths that do not add up.
     BadHeader,
-    /// A block type, literal encoding or offset width this version does not implement.
+    /// A block tag this version does not define.
     Unsupported,
     /// Malformed input not covered by a more specific error.
     Corrupt,
@@ -295,13 +294,33 @@ impl Compressor {
     ) -> Result<usize, Error> {
         check_raw_len(src.len())?;
         self.s.reserve(src.len());
-        let ix = match dict {
-            Some(d) => d.index(),
-            None => IndexRef::empty(),
-        };
-        // SAFETY: the table's level is available (Kernels::for_isa); the scratch holds blocks of
-        // src.len(); dst has dst.len() writable, initialised bytes.
-        unsafe { (self.k.encode)(&mut self.s, src, &ix, dst.as_mut_ptr(), dst.len()) }
+        // SAFETY: the scratch holds blocks of src.len(); dst has dst.len() writable, initialised
+        // bytes.
+        unsafe { self.encode(src, dict, dst.as_mut_ptr(), dst.len()) }
+    }
+    /// Encodes `src` (its length checked) into the `cap` bytes at `dst`.
+    ///
+    /// # Safety
+    /// The scratch is reserved for `src.len()`; `cap` writable bytes at `dst`, initialised if
+    /// `cap < src.len() + DIRECT_ROOM`.
+    #[inline(always)]
+    unsafe fn encode(
+        &mut self,
+        src: &[u8],
+        dict: Option<&EncoderDict>,
+        dst: *mut u8,
+        cap: usize,
+    ) -> Result<usize, Error> {
+        // SAFETY: the table's level is available (Kernels::for_isa); forwarded caller contract.
+        unsafe {
+            match dict {
+                // An empty dictionary has no matches: the loop without one is the faster way.
+                Some(d) if !d.as_bytes().is_empty() => {
+                    (self.k.encode_dict)(&mut self.s, src, &d.index(), dst, cap)
+                }
+                _ => (self.k.encode_plain)(&mut self.s, src, dst, cap),
+            }
+        }
     }
     /// Appends one block to `out` (never clears it) and returns its length. On error `out` is
     /// unchanged.
@@ -313,17 +332,12 @@ impl Compressor {
     ) -> Result<usize, Error> {
         check_raw_len(src.len())?;
         self.s.reserve(src.len());
-        let ix = match dict {
-            Some(d) => d.index(),
-            None => IndexRef::empty(),
-        };
         out.reserve(src.len() + DIRECT_ROOM);
         let len = out.len();
         let spare = out.capacity() - len;
         // SAFETY: as compress_block_into, into the spare capacity (>= src.len() + DIRECT_ROOM,
         // so the direct path, which only writes); on Ok the first k bytes are initialised.
-        let k =
-            unsafe { (self.k.encode)(&mut self.s, src, &ix, out.as_mut_ptr().add(len), spare) }?;
+        let k = unsafe { self.encode(src, dict, out.as_mut_ptr().add(len), spare) }?;
         // SAFETY: the encoder wrote k <= spare bytes at len.
         unsafe { out.set_len(len + k) };
         Ok(k)
@@ -387,18 +401,17 @@ fn dec_slice<P: PathSink>(
     path: &mut P,
 ) -> Result<(), Error> {
     // n <= dst.len() (check_dst): no underflow.
-    if dst.len() - n >= ZPAD {
+    let cap = if dst.len() - n >= ZPAD {
         path.padded_direct();
-        // SAFETY: the table's level is available; dst has n + ZPAD writable bytes, which is
-        // all dec_append needs (it writes only below n + ZPAD, reads only bytes it wrote, and
-        // checks every input bound).
-        unsafe { (k.dec_append)(rle, src, n, dst.as_mut_ptr()) }
+        n + ZPAD
     } else {
         path.exact();
-        // SAFETY: the table's level is available; dec_exact writes and reads only inside
-        // dst[..n] and checks every input bound.
-        unsafe { (k.dec_exact)(rle, src, &mut dst[..n]) }
-    }
+        n
+    };
+    // SAFETY: the table's level is available; dst has cap >= n writable bytes, which is all
+    // dec_plain needs (it writes only below cap, reads only bytes it wrote, and checks every
+    // input bound).
+    unsafe { (k.dec_plain)(rle, src, n, dst.as_mut_ptr(), cap) }
 }
 
 /// Decompression context for blocks without a dictionary.
@@ -471,8 +484,11 @@ impl Decompressor {
         out.reserve(raw_len + ZPAD);
         let len = out.len();
         // SAFETY: the table's level is available; raw_len + ZPAD writable bytes at len (spare
-        // capacity); dec_append reads only bytes it wrote and checks every input bound.
-        unsafe { (self.k.dec_append)(&mut self.rle, src, raw_len, out.as_mut_ptr().add(len)) }?;
+        // capacity); dec_plain reads only bytes it wrote and checks every input bound.
+        unsafe {
+            let dst = out.as_mut_ptr().add(len);
+            (self.k.dec_plain)(&mut self.rle, src, raw_len, dst, raw_len + ZPAD)
+        }?;
         // SAFETY: on Ok the first raw_len spare bytes hold the block.
         unsafe { out.set_len(len + raw_len) };
         Ok(())
