@@ -83,7 +83,7 @@ The tests refer to these guarantees by number.
 | G2 | **No hidden state** | The crate reads no environment variables, starts no threads, does no I/O and keeps no mutable global state |
 | G3 | **Exact output** | Decompression yields exactly the requested number of bytes, or an error. It never writes outside the destination. Bytes of the destination past the output, and the whole destination after an error, are unspecified. The `_append` methods leave the contents of the `Vec` unchanged on error |
 | G4 | **Deterministic output** | For one version of the crate, a block depends only on the input, the dictionary (its bytes and match index) and the level. It does not depend on the CPU, the platform, the thread or earlier calls |
-| G5 | **Compatible decoding** | Every release decodes every version 1 block and frame written by an earlier release |
+| G5 | **Compatible decoding** | Every release decodes every version 1 block and frame written by an earlier release. This starts with 0.1.0 (§10) |
 | G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, except that `_append` may grow the caller's `Vec` |
 | G7 | **Decoding is not an integrity check** | A damaged block can decode to wrong bytes without an error. Use the frame's checksum, or your own |
 | G8 | **Documented `unsafe`** | `unsafe` code is limited to the encoder, the decoder, the SIMD kernels and the code that calls them. Every `unsafe` block has a `// SAFETY:` comment |
@@ -116,8 +116,8 @@ SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block si
 
 The workspace's release profile uses fat LTO and one codegen unit. For each data set and codec, and then as a geometric
 mean over the data sets, it prints the compressed size as a fraction of the input and the speed of compression and
-decompression in MB/s. The README's tables come from the rows for simdlz and LZ4: 31 passes for 4 KiB blocks, 11 for
-other block sizes.
+decompression in MB/s. The README's comparison with LZ4 uses 31 passes for 4 KiB blocks and 11 for other block sizes;
+its table with zstd and ZXC uses 11.
 
 **Method.** Of the first 8 MiB of each file, 4 MiB train the dictionaries and the rest is the test data, cut into
 independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
@@ -133,6 +133,11 @@ every time. The first pass is discarded, and each figure is the median of the ot
 | `lz4+dict` | The stream interface with an attached dictionary, `LZ4_decompress_safe_usingDict` | The content of one from zstd's builder, since LZ4 has no trainer |
 | `zstd`, `zstd+dict` | Contexts that are reused, one frame per block, without the content size and dictionary ID | zstd's builder |
 | `zxc`, `zxc+dict` | The block interface, without checksums | ZXC's trainer |
+
+**LZ4's dictionary is in a separate buffer.** `LZ4_decompress_safe_usingDict` has a faster path for a dictionary that
+ends where the output begins, and `lz4.h` recommends that layout for speed. The benchmark does not use it, so the
+`lz4+dict` row does not show the fastest decompression LZ4 can reach. `DictDecompressor` uses such a layout internally
+(§6); its time in the benchmark includes copying the block from its own buffer to the destination.
 
 ## 5. Instruction sets
 
@@ -158,10 +163,10 @@ not affect the output either.
 x86 Linux, which uses the scalar code. The tests compare every level that the CPU supports with the scalar code.
 
 **Measured speed.** NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy Bridge) have been measured against LZ4; the
-[README](README.md#compared-with-lz4) has the results. The speed of the AVX2 kernels has not been measured.
+[README](README.md#performance) has the results. The speed of the AVX2 kernels has not been measured.
 
-**What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle
-turns the four tokens of a group and their extras into eight lengths. Elsewhere, most of the speed comes from the
+**What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle adds
+the extras of a group to its four tokens and so gives eight lengths (§11). Elsewhere, most of the speed comes from the
 algorithm and the memory layout. This is the speed of the NEON level relative to the scalar code on an Apple M3 Pro, for
 4 KiB blocks. SSE4.2 has not been compared with the scalar code in the current block format.
 
@@ -278,12 +283,21 @@ uncompressed itself, it can avoid that overhead.
 | Item | Policy |
 |---|---|
 | API | Semantic versioning. Before 1.0, a breaking change raises the minor version. `Isa`, `Level` and `Error` are `#[non_exhaustive]`, so new variants are not breaking changes |
-| Block and frame formats | Version 1 is frozen from the first release. Any change to the bytes gets a new block tag or frame version, which older decoders reject |
+| Block and frame formats | Until 0.1.0 is released, the formats can change without a new version number, and data written by one commit may be unreadable to another. Version 1 is frozen from that release on. Any change to the bytes gets a new block tag or frame version, which older decoders reject |
 | Encoder output | May change between releases, and the [changelog](CHANGELOG.md) says when it does. The new output is still valid version 1 data |
 | Saved encoder dictionaries | They have their own version. A release either loads an older version or returns an error. The dictionary bytes can be recovered from any version |
 | Minimum Rust version | 1.95, raised only in a minor release. The decoder uses `core::hint::cold_path`, which that version stabilised |
 
 ## 11. Encoder and decoder
+
+A *sequence* is a run of literals (bytes copied from the block) followed by a match (a copy of earlier output or of the
+dictionary, at a given offset). A *token* is a byte that holds both lengths of a sequence. Lengths that do not fit are
+continued in the *extras*. [FORMAT.md](FORMAT.md#14-sequence-block) defines the layout.
+
+**Why the sections are separate.** An LZ4 sequence holds its token, literals, offset and any extra length bytes in one
+piece of variable size, so the position of the next token depends on the lengths of this one. In a simdlz block, tokens
+and offsets are in groups of a fixed size behind the literals and the extras. The next group is always at a known
+position, and the four tokens of a group can be loaded together.
 
 **Finding matches.** The encoder makes one pass over the block, in one of two loops. Without a dictionary, it hashes 5
 bytes at each position and looks in a table of earlier positions in the block. With a dictionary, it also looks in the
@@ -304,13 +318,16 @@ enough. Literals with many repeated bytes are run-length encoded when that saves
 bits each, the least that holds every offset of the block. If the result is not smaller than the input, the block is
 stored uncompressed.
 
-**Decoding without a dictionary** takes two steps. The first turns the tokens and extras of up to 128 groups into
-lengths, without a branch on the data, and adds them up. One comparison of the sums with the room left covers the whole
-batch. The second step copies. All lengths are known by then, so a mispredicted branch in a copy does not hold up the
-parsing.
+**Decoding without a dictionary** takes two steps. The first turns the tokens and extras of up to 128 groups (512
+sequences) into lengths and adds them up. One shuffle per group moves the extras to the lengths that need them, so there
+is no branch for each length. The step stops at a group with an extra of more than one byte, and that group is decoded
+one sequence at a time. One comparison of the sums with the room left covers the whole batch. The second step copies.
+All lengths are known by then, so a mispredicted branch in a copy does not hold up the parsing.
 
-**Decoding with a dictionary** takes one step: a loop parses and copies four sequences at a time. One check of the room
-covers all four, unless one of them has extras.
+**Decoding with a dictionary** takes one step. A loop loads the four tokens of a group, then parses and copies its
+sequences one after the other, with a branch for lengths that have extras. One check of the room covers all four
+sequences, unless one of them has extras. Matches in the dictionary and in the block are copied in the same way, because
+the dictionary lies directly before the output (§6).
 
 Both copy in chunks of 16 or 32 bytes, which can run past the end of the data they are meant for. Instead of checking
 each copy, the decoder checks that a batch has enough room behind it. The working room after the output exists for this

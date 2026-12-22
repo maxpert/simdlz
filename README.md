@@ -2,27 +2,85 @@
 
 [![CI](https://github.com/maxpert/simdlz/actions/workflows/ci.yml/badge.svg)](https://github.com/maxpert/simdlz/actions/workflows/ci.yml)
 
-A fast LZ77 compressor for small blocks, in Rust. `simdlz` compresses independent blocks of 1 byte to 64 KiB, with an
-optional shared dictionary that lets small blocks compress well on their own.
+`simdlz` is a Rust library that compresses small pieces of data, from 1 byte to 64 KiB, so that each piece can be read
+back on its own. It is for programs that keep many such pieces and read them far more often than they write them:
+database pages, cache entries, log records, messages.
 
-- **Fast on small blocks.** NEON, SSE4.2 and AVX2 kernels are chosen at run time, with a portable scalar fallback.
-- **Shared dictionaries.** Train one from sample data, or use any bytes you like, up to 65,535 of them.
-- **Safe on untrusted input.** Corrupt data returns an error; it never panics or writes outside your buffer.
-- **Deterministic.** A given version of the crate writes the same bytes on every CPU.
-- **Self-contained.** No C code, threads, I/O or global state, and one dependency (`xxhash-rust`).
+Like LZ4, it favours speed over the smallest output. In the benchmark below it decompresses faster than LZ4 and its
+output is smaller, both with and without a [shared dictionary](#shared-dictionaries). That means less time spent on
+every read, and less memory or disk for the same data.
 
-## When to use it
+**4 KiB blocks, one thread, average of six data sets.** Speeds are MB/s of uncompressed data; higher is better. Size is
+the compressed size as a share of the original; lower is better.
 
-`simdlz` fits data that is stored in small pieces and read back one piece at a time: database pages, cache entries,
-log records, messages.
+| | Apple M3 Pro: compress | decompress | Intel i7-3667U: compress | decompress | Size |
+|---|---:|---:|---:|---:|---:|
+| **With a 64 KiB dictionary** | | | | | |
+| simdlz | 850 | 8,516 | 361 | 3,006 | 36.1% |
+| LZ4 | 640 | 2,376 | 296 | 1,704 | 39.7% |
+| simdlz against LZ4 | **1.33x** | **3.58x** | **1.22x** | **1.76x** | **9% smaller** |
+| **Without a dictionary** | | | | | |
+| simdlz | 1,140 | 8,798 | 451 | 2,891 | 51.3% |
+| LZ4 | 946 | 5,141 | 454 | 2,652 | 53.2% |
+| simdlz against LZ4 | **1.21x** | **1.71x** | 0.99x | **1.09x** | **4% smaller** |
 
-Consider something else if you need:
+The LZ4 dictionary figures are for a dictionary in a buffer of its own. LZ4's documentation says that decompression can
+be substantially faster when the dictionary lies directly before the output. That case has not been measured, and the
+lead of `simdlz` may be smaller there.
 
-- **Large files or streams.** Matches never cross a block boundary, and there is no streaming API.
-- **The best compression ratio.** There is no entropy coding stage; zstd compresses further.
-- **An established format.** `simdlz` has its own format, which LZ4 and zstd tools cannot read.
-- **`no_std` or big-endian targets.** The crate needs the standard library, so it does not build for bare-metal
-  targets. Big-endian CPUs such as IBM s390x are untested.
+[Performance](#performance) has the method, the cases where LZ4 is faster, and a comparison with zstd and ZXC.
+
+> **This is a beta.** The API and the formats can change until 0.1.0 is released, and one commit may not read data
+> written by another. Do not store important data with it yet.
+
+## Why it is faster
+
+A compressed block is a list of steps such as "take the next 5 new bytes, then repeat 12 bytes from 300 bytes back".
+To decompress is to follow the steps.
+
+**LZ4 stores each step in one piece**: its lengths, its new bytes, then the distance to go back. The pieces differ in
+size, so the CPU has to work out one step before it knows where the next one starts. Long lengths also take extra bytes.
+The CPU guesses whether there are any, and a wrong guess throws away work it had already begun.
+
+**`simdlz` stores the parts in separate sections**: the new bytes, the extra bytes of long lengths, and then the lengths
+and distances in groups of four steps. All full groups in a block have the same size, so the decoder always knows where
+the next one is.
+
+- **Without a dictionary**, one SIMD shuffle brings the extra bytes to the lengths that need them, which gives all eight
+  lengths of a group without a branch for each. The decoder does this for up to 512 steps and only then copies the data,
+  so a wrong guess during a copy does not hold up the lengths. Very long lengths take a slower path.
+- **With a dictionary**, the decoder works out and copies one step after another, without that shuffle. One check of the
+  remaining space usually covers a group of four. The decoder keeps its own copy of the dictionary directly before the
+  output, so data from either place is copied in the same way.
+
+The output is smaller partly because distances take 8, 12 or 16 bits, whichever is enough for the block. LZ4 always
+uses 16.
+
+The block format is derived from [ZXC](https://github.com/hellobertrand/zxc), which already kept these parts in separate
+sections. [DESIGN.md](https://github.com/maxpert/simdlz/blob/main/DESIGN.md#11-encoder-and-decoder) describes the encoder
+and the decoder in more detail.
+
+## Shared dictionaries
+
+A compressor saves space by replacing data with a reference to an earlier copy of it. A small block holds little earlier
+data to refer to, so it compresses poorly on its own.
+
+A shared dictionary fills that gap. It is up to 64 KiB (65,535 bytes) of content that is typical of your data, such as
+common field names and phrases. Blocks can refer to it as if it came just before them, and each block can still be read
+without the others. `simdlz` can build a dictionary from samples of your data, or you can supply the bytes.
+
+- **It is stored once**, however many blocks use it. The sizes in this document do not include it.
+- **You must keep it.** A block can only be decompressed with the dictionary it was compressed with. If you lose the
+  dictionary, you lose the data.
+
+## When to use something else
+
+- **Large files or streams.** Blocks are independent, and there is no streaming API.
+- **The smallest output.** zstd compresses much further, but decompresses more slowly.
+- **The fastest decompression.** ZXC is faster, but its output is larger.
+- **An established format.** LZ4 and zstd tools cannot read the format of `simdlz`.
+- **`no_std` or big-endian targets.** The crate needs the standard library, and big-endian CPUs are not supported or
+  tested.
 
 ## Installation
 
@@ -33,7 +91,7 @@ The crate is not on crates.io yet. Add it from Git:
 simdlz = { git = "https://github.com/maxpert/simdlz" }
 ```
 
-The API and the formats may still change before 0.1.0 is released.
+It needs Rust 1.95 or later. It has one dependency, `xxhash-rust`, and contains no C code.
 
 ## Quick start
 
@@ -72,20 +130,18 @@ fn round_trip(blocks: &[&[u8]]) -> Result<(), simdlz::Error> {
 }
 ```
 
-## Dictionaries
-
-A dictionary holds content that your blocks have in common. Both sides need the same dictionary bytes.
+### With a dictionary
 
 ```rust
 use simdlz::{Compressor, Dict, DictDecompressor};
 
 fn with_dictionary(samples: &[&[u8]], data: &[u8]) -> Result<(), simdlz::Error> {
-    // Encoder side: train on samples that look like your data.
+    // To compress: train on samples that look like your data.
     let encoder_dict = simdlz::train_encoder_dictionary(samples, simdlz::MAX_DICT_SIZE)?;
     let mut block = Vec::new();
     Compressor::new().compress_block_append(data, Some(&encoder_dict), &mut block)?;
 
-    // Decoder side: only the dictionary bytes are needed. Store them with your data.
+    // To decompress: only the dictionary bytes are needed. Store them with your data.
     let dict = Dict::new(encoder_dict.as_bytes())?;
     let mut decompressor = DictDecompressor::new(&dict);
     let back = decompressor.decompress_block_ref(&block, data.len())?; // borrowed, no copy
@@ -98,6 +154,35 @@ fn with_dictionary(samples: &[&[u8]], data: &[u8]) -> Result<(), simdlz::Error> 
 - `EncoderDict::new(bytes)` builds an encoder dictionary from existing bytes, without samples.
 - `EncoderDict::to_bytes` and `from_bytes` save and reload a trained encoder dictionary. Treat the result as a cache
   and keep the plain dictionary bytes too: a later release may not load an old one.
+- Each `DictDecompressor` holds a copy of the dictionary, so create one per thread and reuse it.
+
+### Frames
+
+A bare block carries no length, checksum or dictionary identifier. If you have no container of your own, enable the
+`frame` feature:
+
+```toml
+[dependencies]
+simdlz = { git = "https://github.com/maxpert/simdlz", features = ["frame"] }
+```
+
+```rust
+use simdlz::frame::{self, FrameOptions};
+
+fn main() -> Result<(), simdlz::Error> {
+    let data = b"content of any size ".repeat(10_000);
+
+    let packed = frame::compress(&data, None, &FrameOptions::new())?;
+    // The last argument is the most output you accept: a hostile header cannot make it allocate more.
+    let back = frame::decompress(&packed, None, 1 << 20)?;
+
+    assert_eq!(back, data);
+    Ok(())
+}
+```
+
+A frame splits the content into blocks and records its length, the identifier of the dictionary if there is one, and
+by default a checksum.
 
 ## API overview
 
@@ -108,11 +193,11 @@ fn with_dictionary(samples: &[&[u8]], data: &[u8]) -> Result<(), simdlz::Error> 
 | `Decompressor` | Reusable decompression context for blocks without a dictionary |
 | `DictDecompressor` | Reusable decompression context bound to a dictionary |
 | `EncoderDict`, `Dict` | Dictionaries for compression and decompression |
-| `train_dictionary`, `train_encoder_dictionary` | Dictionary training; `TrainParams` adjusts it |
+| `train_dictionary`, `train_encoder_dictionary` | Dictionary training; the `_with` variants take `TrainParams` |
 | `frame` | Self-describing container (feature `frame`) |
 | `Isa` | Detect or choose the instruction set |
 
-For the full reference, run `cargo doc --open`.
+For the full reference, run `cargo doc -p simdlz --all-features --open` in a checkout.
 
 ### Buffer sizes
 
@@ -125,21 +210,8 @@ The `_append` methods write to a `Vec<u8>` and handle sizing for you. The `_into
 | `raw_len` | Large enough to decompress a block of `raw_len` bytes |
 | `decompressed_buffer_len(raw_len)` | Slightly larger; selects the faster decoder when there is no dictionary |
 
-When you pass a slice longer than the output, treat the bytes after the output as overwritten.
-
-### Frames
-
-A bare block carries no length, checksum or dictionary identifier. If you have no container of your own, enable the
-`frame` feature:
-
-```toml
-[dependencies]
-simdlz = { git = "https://github.com/maxpert/simdlz", features = ["frame"] }
-```
-
-`frame::compress` splits content of any size into blocks and records its length, the dictionary's identifier and,
-by default, a checksum. `frame::decompress` takes a maximum output size, which limits what a hostile header can make
-it allocate.
+The faster decoder is the one in the benchmarks. The other takes about 1.5 times as long on the M3 Pro and has not been
+measured on Intel. When you pass a slice longer than the output, treat the bytes after the output as overwritten.
 
 ## Platform support
 
@@ -150,41 +222,35 @@ it allocate.
 | SSE4.2 | x86-64 | yes, on Linux | against LZ4 |
 | AVX2 (with BMI1, BMI2 and LZCNT) | x86-64 | yes, on Linux | no |
 
-The best instruction set is detected when a context is created; `with_isa` selects one explicitly. The tests check
-that every instruction set the CPU supports produces the same output as the scalar code.
+The best instruction set is detected when a context is created; `with_isa` selects one explicitly. Every one of them
+writes the same bytes, which the tests check against the scalar code.
 
 ## Performance
 
-### Compared with LZ4
+The comparison is with the LZ4 C library 1.10 at level 1. Averages are geometric means over six data sets: English text,
+XML, a chemical database, database pages, source code and JSON logs. The Apple M3 Pro uses NEON. The Intel i7-3667U (Ivy
+Bridge) is a laptop CPU from 2012 and uses SSE4.2. Dictionaries are trained on data that is not part of the test: LZ4's
+with zstd's dictionary builder, as LZ4 has none, and `simdlz`'s with its own.
 
-4 KiB blocks, one thread, against the LZ4 C library 1.10 at level 1. Speeds are in MB/s of uncompressed data. Averages
-are geometric means over six data sets. The Apple M3 Pro uses NEON. The Intel i7-3667U (Ivy Bridge) is a laptop CPU from
-2012 and uses SSE4.2.
+Both machines were shared with other work, so treat differences of a few percent as noise. The raw results are not
+published. To measure on your own machine, see
+[Benchmarks](https://github.com/maxpert/simdlz/blob/main/DESIGN.md#4-benchmarks).
 
-**With a 64 KiB dictionary**, `simdlz` is faster in both directions and its output is 9% smaller:
+### Where LZ4 is faster
 
-| Average | simdlz | LZ4 |
-|---|---:|---:|
-| Apple M3 Pro, compress | 850 MB/s | 640 MB/s |
-| Apple M3 Pro, decompress | 8,516 MB/s | 2,376 MB/s |
-| Intel i7-3667U, compress | 361 MB/s | 296 MB/s |
-| Intel i7-3667U, decompress | 3,006 MB/s | 1,704 MB/s |
-| Compressed size | 36.1% | 39.7% |
+On average over the data sets, LZ4 is faster at:
 
-**Without a dictionary**, its output is 4% smaller, and it is faster in both directions, except that compression on the
-Intel laptop is level with LZ4:
+- compressing 64 KiB blocks with a dictionary, on both machines;
+- compressing 16 KiB and 64 KiB blocks without a dictionary, on the Intel laptop;
+- decompressing 1 KiB blocks without a dictionary, on the Intel laptop.
 
-| Average | simdlz | LZ4 |
-|---|---:|---:|
-| Apple M3 Pro, compress | 1,140 MB/s | 946 MB/s |
-| Apple M3 Pro, decompress | 8,798 MB/s | 5,141 MB/s |
-| Intel i7-3667U, compress | 451 MB/s | 454 MB/s |
-| Intel i7-3667U, decompress | 2,891 MB/s | 2,652 MB/s |
-| Compressed size | 51.3% | 53.2% |
+When compressing 4 KiB blocks without a dictionary on the Intel laptop, the two are level on average, and LZ4 is faster
+on four of the six data sets.
 
-The sizes do not include the dictionary, which is stored once and shared by all blocks. It is the same size for both.
+<details>
+<summary>Results for other block sizes</summary>
 
-**Other block sizes.** Averages as above, each as `simdlz` / LZ4, with speeds in MB/s:
+Each cell is `simdlz` / LZ4, with speeds in MB/s:
 
 | Block | Dictionary | M3 Pro: compress | decompress | i7-3667U: compress | decompress | Size |
 |---|---|---:|---:|---:|---:|---:|
@@ -195,11 +261,7 @@ The sizes do not include the dictionary, which is stored once and shared by all 
 | 16 KiB | none | 1,077 / 910 | 9,608 / 5,057 | 494 / 509 | 3,222 / 2,875 | 44.0% / 44.5% |
 | 64 KiB | none | 1,054 / 920 | 9,593 / 5,016 | 501 / 528 | 3,168 / 2,837 | 37.1% / 38.3% |
 
-LZ4 is faster in these cases:
-
-- compressing 64 KiB blocks with a dictionary, on both machines;
-- compressing 16 KiB and 64 KiB blocks without a dictionary, on the Intel laptop;
-- decompressing 1 KiB blocks without a dictionary, on the Intel laptop.
+</details>
 
 <details>
 <summary>Results for each data set (4 KiB blocks)</summary>
@@ -250,13 +312,10 @@ Intel i7-3667U, without a dictionary (MB/s):
 
 </details>
 
-LZ4's dictionaries come from zstd's dictionary builder and `simdlz`'s from its own, both trained on data that is not part
-of the test. LZ4 decompresses more slowly with a dictionary than without one.
-
 ### Compared with zstd and ZXC
 
-The same six data sets in 4 KiB blocks on the Apple M3 Pro, from a separate run of the
-[benchmark](https://github.com/maxpert/simdlz/blob/main/DESIGN.md#4-benchmarks) with 11 passes. Speeds are in MB/s:
+The same data in 4 KiB blocks on the Apple M3 Pro, with speeds in MB/s. This is a separate measurement, so the figures
+for `simdlz` and LZ4 differ slightly from those at the top:
 
 | | Dictionary | Compress | Decompress | Size |
 |---|---|---:|---:|---:|
@@ -269,31 +328,18 @@ The same six data sets in 4 KiB blocks on the Apple M3 Pro, from a separate run 
 | zstd level 1 | none | 468 | 1,130 | 38.6% |
 | ZXC level 3 | none | 822 | 12,093 | 58.9% |
 
-`simdlz` compresses fastest. zstd makes the smallest output and decompresses about 7 to 8 times more slowly than
-`simdlz`. ZXC decompresses fastest, by a third without a dictionary, but its output is larger.
-
-### Notes
-
-Decompressing into a buffer smaller than `decompressed_buffer_len` is slower than these tables show, by about 1.5x on the
-M3 Pro. It has not been measured on Intel with the current format.
-
-The laptops were shared with other work, so treat differences of a few percent as noise. The raw data is not published,
-and AVX2 speed has not been measured. To measure on your own machine, see
-[Benchmarks](https://github.com/maxpert/simdlz/blob/main/DESIGN.md#4-benchmarks).
+`simdlz` compresses fastest. zstd makes by far the smallest output, and `simdlz` decompresses about 7 to 8 times as fast
+as zstd. ZXC decompresses fastest, by about a third without a dictionary and by 4% with one, but its output is larger.
 
 ## Safety
 
 - Decompression returns an error for input that is not a valid block of the requested length. It does not panic, loop
   forever or write outside the destination.
-- **A successful decompression does not prove that the data is intact.** A damaged block can decode to wrong bytes
-  without an error. Use the checksum in `frame`, or your own.
+- **A successful decompression does not prove that the data is intact.** A damaged block, or the wrong dictionary, can
+  give wrong bytes without an error. Use the checksum in `frame`, or your own.
 - `unsafe` code is limited to the encoder, the decoder, the SIMD kernels and the code that calls them. Every `unsafe`
   block has a `// SAFETY:` comment.
 - The test suite runs the decoders on truncated and corrupted input, with guard bytes around the output buffers.
-
-## Minimum supported Rust version
-
-Rust 1.95. It is raised only in a minor release.
 
 ## Documentation
 
@@ -312,8 +358,7 @@ cargo test -p simdlz --release --features frame
 
 `simdlz` is available under the [MIT license](https://github.com/maxpert/simdlz/blob/main/LICENSE).
 
-The block format is derived from [ZXC](https://github.com/hellobertrand/zxc) 1.1.0 by Bertrand Lebonnois and
-contributors, and the decoder for blocks with a dictionary follows the structure of ZXC's decode loop. ZXC is licensed
-under the BSD 3-Clause license; its notice is in
+The block format is derived from ZXC 1.1.0 by Bertrand Lebonnois and contributors, and the decoder for blocks with a
+dictionary follows the structure of ZXC's decode loop. ZXC is licensed under the BSD 3-Clause license; its notice is in
 [LICENSE-THIRD-PARTY](https://github.com/maxpert/simdlz/blob/main/LICENSE-THIRD-PARTY). `simdlz` contains no ZXC
 source code.

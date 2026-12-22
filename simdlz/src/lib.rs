@@ -1,15 +1,33 @@
-//! An LZ77-family block compressor for blocks of 1 to 65,536 bytes, with an optional shared
-//! dictionary of up to 65,535 bytes, SIMD kernels chosen at run time (scalar, NEON, SSE4.2,
-//! AVX2) and identical bytes on every level.
+//! Compression of small blocks: each block of 1 to 65,536 bytes is compressed on its own and can
+//! be decompressed on its own, optionally with a shared dictionary of up to 65,535 bytes.
 //!
-//! - [`Compressor`] writes one block; [`Decompressor`] and [`DictDecompressor`] read one.
-//!   Contexts are reusable and `Send`; use one per thread.
-//! - [`EncoderDict`] (encode side) and [`Dict`] (decode side) are immutable and `Send + Sync`.
-//! - [`block`] has one-call helpers; `frame` (feature `frame`) a self-describing container.
+//! ```
+//! let data = b"hello hello hello hello hello hello hello hello hello hello";
 //!
-//! A block stores neither its decoded length nor a checksum: the caller keeps the length (or
-//! uses the frame). No call panics on any input: corrupt blocks are an [`Error`]. The block
-//! format is specified in `FORMAT.md`.
+//! let block = simdlz::block::compress(data)?;
+//! // A block does not store its decompressed length, so keep it alongside.
+//! let back = simdlz::block::decompress(&block, data.len())?;
+//!
+//! assert_eq!(back, data);
+//! # Ok::<(), simdlz::Error>(())
+//! ```
+//!
+//! - [`block`] has one-call functions, which build a context on every call.
+//! - [`Compressor`] writes blocks; [`Decompressor`] and [`DictDecompressor`] read them, without and
+//!   with a dictionary. Create one per thread and reuse it.
+//! - [`train_encoder_dictionary`] builds a dictionary from samples. [`EncoderDict`] is the form
+//!   for compression and [`Dict`] the form for decompression. Both are immutable and can be shared
+//!   between threads. Keep the dictionary's bytes: its blocks cannot be decompressed without them.
+//! - `frame` (feature `frame`) is a container that stores the length, a checksum and the
+//!   dictionary's identifier.
+//!
+//! No call panics on any input: a block that is not valid gives an [`Error`]. A damaged block can
+//! still decode to wrong bytes without an error, because blocks have no checksum of their
+//! content. Use the frame's checksum, or your own.
+//!
+//! The fastest instruction set of the CPU (NEON, SSE4.2, AVX2 or portable code) is chosen at run
+//! time; see [`Isa`]. All of them write the same bytes. The block format is specified in
+//! `FORMAT.md`.
 #![deny(missing_docs)]
 #![deny(unreachable_pub)]
 

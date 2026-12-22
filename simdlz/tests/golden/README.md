@@ -36,7 +36,10 @@ The dictionary column of E1 is `none`, or the way the encoder's index is built f
 
 ## Regenerating
 
+From the root of the repository:
+
 ```sh
+cargo fetch --manifest-path tools/golden-gen/Cargo.toml   # once: the script builds offline
 tools/golden-gen/run.sh
 ```
 

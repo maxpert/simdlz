@@ -10,6 +10,9 @@ The block format started from that of [ZXC](https://github.com/hellobertrand/zxc
 tokens, varints and run-length encoding, and arranges them differently. This document defines it, not ZXC; §1.8 lists
 the differences.
 
+**Status:** until simdlz 0.1.0 is released, these formats can change without a new tag or version. From that release on,
+version 1 is frozen ([DESIGN.md](DESIGN.md#10-versioning) §10).
+
 Conventions: every multi-byte integer is **little-endian**. "MUST reject" means the decoder returns an error; it
 never panics, loops without progress, or reads or writes outside its buffers. `raw_len` is the decoded length of a
 block, and `total` its encoded length. The block stores neither: the caller, or the frame, supplies both, and `total`
@@ -147,7 +150,7 @@ literals is still inside the block, unless the block is short on extras and grou
 The format does not fix the encoder's choices: different encoders may write different valid blocks for the same input.
 For one version of the simdlz crate, the encoder's output is a pure function of (input bytes, dictionary bytes and
 match index, level), on every ISA, thread count and platform ([DESIGN.md](DESIGN.md) §3). Every conforming decoder of
-v1 decodes every v1 block from any crate version.
+v1 decodes every v1 block from any release of the crate.
 
 ### 1.8 Differences from ZXC
 
@@ -159,7 +162,7 @@ v1 decodes every v1 block from any crate version.
 | Extras fully consumed, explicit limits for `n_seq`, `n_lit` and `total` | A block has to use every byte |
 | No entropy coding, file header or block checksum | See §2 for the optional frame |
 
-Any future change to these bytes takes a new tag or a new frame version; a v1 decoder rejects it.
+After 0.1.0, any change to these bytes takes a new tag or a new frame version; a v1 decoder rejects it.
 
 ## 2. Frame v1 (optional, crate feature `frame`)
 
