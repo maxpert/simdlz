@@ -148,8 +148,8 @@ fn measure(
                 .map(|src| {
                     let n = codec.compress(src, &mut buf);
                     let compressed = buf[..n].to_vec();
-                    let m = codec.decompress(&compressed, block, &mut out);
-                    assert!(out[..m] == *src, "{label}: a block does not round-trip");
+                    let decoded = codec.decompress(&compressed, block, &mut out);
+                    assert!(decoded == src, "{label}: a block does not round-trip");
                     compressed
                 })
                 .collect()

@@ -19,15 +19,16 @@ const SAMPLE: usize = 4096;
 pub trait Codec {
     /// Compresses `src` into `dst` and returns the length of the block.
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize;
-    /// Decompresses `block`, which holds `raw_len` bytes, into `out`. Returns the length written.
-    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize;
+    /// Decompresses `block`, which holds `raw_len` bytes, and returns them: in `out`, or with a
+    /// dictionary possibly in a buffer of the codec, directly behind its copy of the dictionary.
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8];
 }
 
 /// The codecs in the order of the report. Each dictionary is trained on `training`.
 pub fn all(training: &[u8], block: usize) -> Vec<(&'static str, Box<dyn Codec>)> {
     vec![
         ("simdlz+dict", Box::new(SimdlzDict::new(training))),
-        ("lz4+dict", Box::new(Lz4Dict::new(training))),
+        ("lz4+dict", Box::new(Lz4Dict::new(training, block))),
         ("simdlz", Box::new(Simdlz::new())),
         ("lz4", Box::new(Lz4::new())),
         ("zstd+dict", Box::new(Zstd::with_dictionary(training))),
@@ -81,10 +82,12 @@ impl Codec for Simdlz {
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
         self.c.compress_block_into(src, None, dst).expect("simdlz")
     }
-    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
-        self.d
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
+        let n = self
+            .d
             .decompress_block_into(block, raw_len, out)
-            .expect("simdlz")
+            .expect("simdlz");
+        &out[..n]
     }
 }
 
@@ -112,10 +115,8 @@ impl Codec for SimdlzDict {
             .compress_block_into(src, Some(&self.dict), dst)
             .expect("simdlz")
     }
-    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
-        self.d
-            .decompress_block_into(block, raw_len, out)
-            .expect("simdlz")
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, _: &'a mut [u8]) -> &'a [u8] {
+        self.d.decompress_block_ref(block, raw_len).expect("simdlz")
     }
 }
 
@@ -213,7 +214,7 @@ impl Codec for Lz4 {
         assert!(n > 0, "LZ4 compression failed");
         n as usize
     }
-    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
         assert!(raw_len <= out.len());
         // SAFETY: LZ4 reads `block.len()` bytes and writes at most `raw_len <= out.len()`.
         let n = unsafe {
@@ -224,7 +225,7 @@ impl Codec for Lz4 {
                 c_len(raw_len),
             )
         };
-        usize::try_from(n).expect("LZ4 decompression failed")
+        &out[..usize::try_from(n).expect("LZ4 decompression failed")]
     }
 }
 
@@ -234,11 +235,13 @@ struct Lz4Dict {
     /// Holds pointers into `dict`.
     loaded: Lz4Stream,
     dict: Vec<u8>,
+    /// A copy of `dict` followed by room for one block: blocks are decompressed behind it.
+    near: Vec<u8>,
 }
 
 impl Lz4Dict {
     /// LZ4 has no trainer of its own: this takes the content of a dictionary from zstd's builder.
-    fn new(training: &[u8]) -> Self {
+    fn new(training: &[u8], block: usize) -> Self {
         let trained = train_zstd(training, MAX_DICT_SIZE + 1 + 1024);
         // SAFETY: the pointer and length are those of `trained`.
         let header = unsafe {
@@ -249,7 +252,10 @@ impl Lz4Dict {
         let loaded = Lz4Stream::new();
         // SAFETY: `dict` lives as long as `loaded` and its heap buffer never moves.
         unsafe { LZ4_loadDict(loaded.0, dict.as_ptr().cast(), c_len(dict.len())) };
+        let mut near = dict.clone();
+        near.resize(dict.len() + block, 0);
         Lz4Dict {
+            near,
             working: Lz4Stream::new(),
             loaded,
             dict,
@@ -276,21 +282,24 @@ impl Codec for Lz4Dict {
         assert!(n > 0, "LZ4 compression failed");
         n as usize
     }
-    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
-        assert!(raw_len <= out.len());
-        // SAFETY: LZ4 reads `block` and `dict` within the lengths given and writes at most
-        // `raw_len <= out.len()`.
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, _: &'a mut [u8]) -> &'a [u8] {
+        let dict_len = self.dict.len();
+        assert!(raw_len <= self.near.len() - dict_len);
+        let start = self.near.as_mut_ptr();
+        // SAFETY: LZ4 reads `block` within its length and the `dict_len` bytes at `start`, and
+        // writes at most `raw_len` bytes directly behind them, all inside `near`.
         let n = unsafe {
             LZ4_decompress_safe_usingDict(
                 block.as_ptr().cast(),
-                out.as_mut_ptr().cast(),
+                start.add(dict_len).cast(),
                 c_len(block.len()),
                 c_len(raw_len),
-                self.dict.as_ptr().cast(),
-                c_len(self.dict.len()),
+                start.cast(),
+                c_len(dict_len),
             )
         };
-        usize::try_from(n).expect("LZ4 decompression failed")
+        let n = usize::try_from(n).expect("LZ4 decompression failed");
+        &self.near[dict_len..dict_len + n]
     }
 }
 
@@ -340,10 +349,12 @@ impl Codec for Zstd {
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
         self.c.compress_to_buffer(src, dst).expect("zstd")
     }
-    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
-        self.d
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
+        let n = self
+            .d
             .decompress_to_buffer(block, &mut out[..raw_len])
-            .expect("zstd")
+            .expect("zstd");
+        &out[..n]
     }
 }
 
@@ -426,7 +437,7 @@ impl Codec for Zxc {
         assert!(n > 0, "ZXC compression failed: {n}");
         n as usize
     }
-    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
         // SAFETY: a pure function of its argument.
         let capacity = unsafe { zxc::zxc_decompress_block_bound(raw_len) }.min(out.len());
         // SAFETY: a live context; `capacity` is at most `out.len()`.
@@ -439,7 +450,7 @@ impl Codec for Zxc {
                 capacity,
             )
         };
-        usize::try_from(n).expect("ZXC decompression failed")
+        &out[..usize::try_from(n).expect("ZXC decompression failed")]
     }
 }
 
