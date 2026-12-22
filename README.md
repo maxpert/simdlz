@@ -155,9 +155,66 @@ that every instruction set the CPU supports produces the same output as the scal
 
 ## Performance
 
-The table shows `simdlz`'s time divided by the C library's time on 4 KiB blocks, using one thread. **Lower is better,
-and below 1.00 `simdlz` is faster.** Each range runs from the best to the worst result over six data sets (English
-text, XML, a chemical database, database pages, source code and JSON logs) and, where a dictionary is used, over
+### Compared with LZ4, using a dictionary
+
+4 KiB blocks, a 64 KiB dictionary, one thread. LZ4 is the C library 1.10 at level 1. Speeds are in MB/s of uncompressed
+data, so **higher is better**. Averages are geometric means over six data sets.
+
+| Average | Apple M3 Pro (NEON): simdlz | LZ4 | Intel i7-3667U (SSE4.2): simdlz | LZ4 |
+|---|---:|---:|---:|---:|
+| Compress | 804 | 640 | 286 | 278 |
+| Decompress | 8,000 | 2,418 | 2,216 | 1,509 |
+| Compressed size | 37.0% | 39.7% | 37.0% | 39.7% |
+
+On the M3 Pro, `simdlz` decompresses 3.3x as fast as LZ4 and compresses 1.26x as fast. On the Intel laptop, an Ivy Bridge
+from 2012, it decompresses 1.5x as fast and compresses at about the same speed. The output is 7% smaller on both.
+
+<details>
+<summary>Results for each data set</summary>
+
+Apple M3 Pro, MB/s:
+
+| Data | Compress: simdlz | LZ4 | Decompress: simdlz | LZ4 |
+|---|---:|---:|---:|---:|
+| English text (dickens) | 437 | 355 | 8,551 | 1,233 |
+| XML (xml) | 631 | 443 | 6,481 | 3,225 |
+| Chemical database (nci) | 1,146 | 1,034 | 8,463 | 2,552 |
+| Database pages (osdb) | 791 | 521 | 7,670 | 1,996 |
+| Source code (samba) | 838 | 716 | 9,615 | 3,120 |
+| JSON logs (GH Archive) | 1,279 | 1,138 | 7,543 | 3,200 |
+
+Intel i7-3667U, MB/s:
+
+| Data | Compress: simdlz | LZ4 | Decompress: simdlz | LZ4 |
+|---|---:|---:|---:|---:|
+| English text (dickens) | 157 | 151 | 2,001 | 959 |
+| XML (xml) | 236 | 222 | 2,065 | 1,943 |
+| Chemical database (nci) | 497 | 500 | 2,745 | 1,825 |
+| Database pages (osdb) | 232 | 233 | 2,315 | 1,169 |
+| Source code (samba) | 318 | 323 | 2,579 | 1,831 |
+| JSON logs (GH Archive) | 483 | 473 | 2,448 | 1,990 |
+
+Compressed size, as a share of the original (the same on both machines):
+
+| Data | simdlz | LZ4 |
+|---|---:|---:|
+| English text (dickens) | 56.3% | 64.2% |
+| XML (xml) | 49.7% | 49.6% |
+| Chemical database (nci) | 17.3% | 19.5% |
+| Database pages (osdb) | 41.9% | 45.9% |
+| Source code (samba) | 61.2% | 62.0% |
+| JSON logs (GH Archive) | 20.6% | 22.3% |
+| **Average** | **37.0%** | **39.7%** |
+
+</details>
+
+LZ4 is slower at decompressing with a dictionary than without one, so this comparison suits `simdlz`. LZ4's dictionaries
+come from zstd's dictionary builder and `simdlz`'s from its own, both trained on data that is not part of the test.
+
+### Best and worst results
+
+This table shows `simdlz`'s time divided by the C library's time, so **lower is better, and below 1.00 `simdlz` is
+faster**. Each range runs from the best to the worst of the same six data sets and, where a dictionary is used, over
 16 KiB and 64 KiB dictionaries.
 
 | Time relative to the C library | Apple M-series (NEON) | Intel Ivy Bridge (SSE4.2) |
@@ -172,9 +229,9 @@ LZ4's time on the least favourable data, and decompression took up to 1.09x of Z
 into a buffer smaller than `decompressed_buffer_len` is slower than the table shows, by about 1.06–1.12x on Intel and
 1.5x on Apple.
 
-The figures come from laptops that were shared with other work, so treat differences of a few percent as noise. The
-Apple and Intel figures were taken on different versions of the crate, and the raw data is not published. The table
-compares time only, not compression ratio. To measure on your own machine, see
+The figures come from laptops that were shared with other work, so treat differences of a few percent as noise. They
+were taken on several versions of the code before the first release, and the raw data is not published. AVX2 speed has not
+been measured. To measure on your own machine, see
 [Benchmarks](https://github.com/maxpert/simdlz/blob/main/DESIGN.md#4-benchmarks).
 
 ## Safety
