@@ -344,21 +344,21 @@ fn memory_is_bounded_as_designed() {
         "Dict: {}",
         d.memory_bytes()
     );
-    // Compressor: 21.1-25.1 KiB at 4 KiB blocks, about 97 KiB at 64 KiB (+ RLE scratch <= raw_len).
+    // Compressor: 15,210 B at 4 KiB blocks (8 KiB of it the hash table), 125,802 B at 64 KiB (16 KiB).
     let mut c = Compressor::new();
     c.reserve(4096).unwrap();
     assert!(
-        c.memory_bytes() <= 32 * 1024,
+        c.memory_bytes() <= 15_210 + 512,
         "Compressor at 4 KiB: {}",
         c.memory_bytes()
     );
     c.reserve(MAX_BLOCK_SIZE).unwrap();
     assert!(
-        c.memory_bytes() <= 97 * 1024 + MAX_BLOCK_SIZE + 16 * 1024,
+        c.memory_bytes() <= 125_802 + 4096,
         "Compressor at 64 KiB: {}",
         c.memory_bytes()
     );
-    // Decompressor: 0 until the first RLE block; then <= raw_len + slack.
+    // Decompressor: 0 until the first RLE block or `reserve`; then raw_len + 160 B.
     assert!(
         Decompressor::new().memory_bytes() <= 1024,
         "Decompressor::new: {}",
@@ -367,15 +367,15 @@ fn memory_is_bounded_as_designed() {
     let mut dec = Decompressor::new();
     dec.reserve(4096).unwrap();
     assert!(
-        dec.memory_bytes() <= 2 * 4096 + 4096,
+        dec.memory_bytes() <= 4096 + 512,
         "Decompressor at 4 KiB: {}",
         dec.memory_bytes()
     );
-    // DictDecompressor: 72,273 B at 4 KiB blocks with a 65,535 B dictionary.
+    // DictDecompressor: 74,207 B at 4 KiB blocks with a 65,535 B dictionary, RLE buffer included.
     let mut dd = DictDecompressor::new(&d);
     dd.reserve(4096).unwrap();
     assert!(
-        dd.memory_bytes() >= t.len() + 4096 && dd.memory_bytes() <= 72_273 + 4096,
+        dd.memory_bytes() >= t.len() + 4096 && dd.memory_bytes() <= 74_207 + 512,
         "DictDecompressor at 4 KiB: {}",
         dd.memory_bytes()
     );
@@ -434,7 +434,7 @@ fn frame_decode_allocates_the_output_once() {
                 assert!(out.as_deref() == Ok(&src[..]), "{ctx}: round trip");
                 assert!(
                     big <= 1,
-                    "{ctx}: {big} allocations of >= {n} bytes: the output was reallocated (R11)"
+                    "{ctx}: {big} allocations of >= {n} bytes: the output was reallocated"
                 );
             }
         }
