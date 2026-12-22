@@ -116,8 +116,8 @@ SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block si
 
 The workspace's release profile uses fat LTO and one codegen unit. For each data set and codec, and then as a geometric
 mean over the data sets, it prints the compressed size as a fraction of the input and the speed of compression and
-decompression in MB/s. The README's comparison with LZ4 uses 31 passes for 4 KiB blocks and 11 for other block sizes;
-its table with zstd and ZXC uses 11.
+decompression in MB/s. The README's figures come from one run of each block size on each machine, with 31 passes
+for 4 KiB blocks and 11 for 1, 16 and 64 KiB.
 
 **Method.** Of the first 8 MiB of each file, 4 MiB train the dictionaries and the rest is the test data, cut into
 independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
@@ -128,16 +128,17 @@ every time. The first pass is discarded, and each figure is the median of the ot
 
 | Rows | Library calls | Dictionary |
 |---|---|---|
-| `simdlz`, `simdlz+dict` | `Compressor`, `Decompressor` and `DictDecompressor` | simdlz's trainer |
+| `simdlz` | `Compressor`, `Decompressor::decompress_block_into` | none |
+| `simdlz+dict` | `Compressor`, `DictDecompressor::decompress_block_ref` | simdlz's trainer |
 | `lz4` | `LZ4_compress_fast_extState`, `LZ4_decompress_safe` | none |
-| `lz4+dict` | The stream interface with an attached dictionary, `LZ4_decompress_safe_usingDict` | The content of one from zstd's builder, since LZ4 has no trainer |
+| `lz4+dict` | The stream interface with an attached dictionary; `LZ4_decompress_safe_usingDict`, writing directly behind a copy of the dictionary | The content of one from zstd's builder, since LZ4 has no trainer |
 | `zstd`, `zstd+dict` | Contexts that are reused, one frame per block, without the content size and dictionary ID | zstd's builder |
 | `zxc`, `zxc+dict` | The block interface, without checksums | ZXC's trainer |
 
-**LZ4's dictionary is in a separate buffer.** `LZ4_decompress_safe_usingDict` has a faster path for a dictionary that
-ends where the output begins, and `lz4.h` recommends that layout for speed. The benchmark does not use it, so the
-`lz4+dict` row does not show the fastest decompression LZ4 can reach. `DictDecompressor` uses such a layout internally
-(§6); its time in the benchmark includes copying the block from its own buffer to the destination.
+**With a dictionary, both decode in place.** `simdlz+dict` and `lz4+dict` write each block directly behind a copy of the
+dictionary and do not copy it out. This is the layout that `lz4.h` recommends for speed and the one that
+`DictDecompressor` keeps (§6). A caller who needs the bytes elsewhere pays for a copy with either. Every other row writes
+to the caller's buffer.
 
 ## 5. Instruction sets
 
