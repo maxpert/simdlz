@@ -145,9 +145,9 @@ it allocate.
 
 | Instruction set | Platform | Tested in CI | Speed measured |
 |---|---|---|---|
-| Scalar | any little-endian target with `std` | yes, on the platforms below | yes |
-| NEON | AArch64 | yes, on Linux and macOS | yes |
-| SSE4.2 | x86-64 | yes, on Linux | yes |
+| Scalar | any little-endian target with `std` | yes, on the platforms below and 32-bit x86 Linux | against NEON |
+| NEON | AArch64 | yes, on Linux and macOS | against scalar and LZ4 |
+| SSE4.2 | x86-64 | yes, on Linux | against LZ4 |
 | AVX2 (with BMI1, BMI2 and LZCNT) | x86-64 | yes, on Linux | no |
 
 The best instruction set is detected when a context is created; `with_isa` selects one explicitly. The tests check
@@ -158,98 +158,105 @@ that every instruction set the CPU supports produces the same output as the scal
 ### Compared with LZ4
 
 4 KiB blocks, one thread, against the LZ4 C library 1.10 at level 1. Speeds are in MB/s of uncompressed data. Averages
-are geometric means over six data sets. The Intel laptop is an Ivy Bridge from 2012 and uses SSE4.2.
+are geometric means over six data sets. The Apple M3 Pro uses NEON. The Intel i7-3667U (Ivy Bridge) is a laptop CPU from
+2012 and uses SSE4.2.
 
-**With a 64 KiB dictionary**, `simdlz` is faster in both directions and its output is 7% smaller:
-
-| Average | simdlz | LZ4 |
-|---|---:|---:|
-| Apple M3 Pro, compress | 791 MB/s | 633 MB/s |
-| Apple M3 Pro, decompress | 8,165 MB/s | 2,311 MB/s |
-| Intel i7-3667U, compress | 330 MB/s | 304 MB/s |
-| Intel i7-3667U, decompress | 2,770 MB/s | 1,748 MB/s |
-| Compressed size | 37.0% | 39.7% |
-
-**Without a dictionary**, `simdlz` decompresses faster, but its output is 6% larger. It compresses as fast as LZ4 on the
-M3 Pro and more slowly on the Intel laptop:
+**With a 64 KiB dictionary**, `simdlz` is faster in both directions and its output is 9% smaller:
 
 | Average | simdlz | LZ4 |
 |---|---:|---:|
-| Apple M3 Pro, compress | 926 MB/s | 933 MB/s |
-| Apple M3 Pro, decompress | 8,580 MB/s | 5,054 MB/s |
-| Intel i7-3667U, compress | 322 MB/s | 467 MB/s |
-| Intel i7-3667U, decompress | 3,023 MB/s | 2,715 MB/s |
-| Compressed size | 56.4% | 53.2% |
+| Apple M3 Pro, compress | 850 MB/s | 640 MB/s |
+| Apple M3 Pro, decompress | 8,516 MB/s | 2,376 MB/s |
+| Intel i7-3667U, compress | 361 MB/s | 296 MB/s |
+| Intel i7-3667U, decompress | 3,006 MB/s | 1,704 MB/s |
+| Compressed size | 36.1% | 39.7% |
+
+**Without a dictionary**, its output is 4% smaller, and it is faster in both directions, except that compression on the
+Intel laptop is level with LZ4:
+
+| Average | simdlz | LZ4 |
+|---|---:|---:|
+| Apple M3 Pro, compress | 1,140 MB/s | 946 MB/s |
+| Apple M3 Pro, decompress | 8,798 MB/s | 5,141 MB/s |
+| Intel i7-3667U, compress | 451 MB/s | 454 MB/s |
+| Intel i7-3667U, decompress | 2,891 MB/s | 2,652 MB/s |
+| Compressed size | 51.3% | 53.2% |
 
 The sizes do not include the dictionary, which is stored once and shared by all blocks. It is the same size for both.
 
+**Other block sizes.** Averages as above, each as `simdlz` / LZ4, with speeds in MB/s:
+
+| Block | Dictionary | M3 Pro: compress | decompress | i7-3667U: compress | decompress | Size |
+|---|---|---:|---:|---:|---:|---:|
+| 1 KiB | 64 KiB | 837 / 686 | 6,858 / 2,033 | 349 / 302 | 2,473 / 1,564 | 39.3% / 43.3% |
+| 16 KiB | 64 KiB | 824 / 818 | 9,201 / 3,020 | 378 / 329 | 3,342 / 2,167 | 33.5% / 37.2% |
+| 64 KiB | 64 KiB | 784 / 869 | 9,239 / 4,355 | 366 / 387 | 3,325 / 2,737 | 32.5% / 36.2% |
+| 1 KiB | none | 1,215 / 945 | 6,669 / 5,145 | 434 / 412 | 2,501 / 2,544 | 62.3% / 62.9% |
+| 16 KiB | none | 1,077 / 910 | 9,608 / 5,057 | 494 / 509 | 3,222 / 2,875 | 44.0% / 44.5% |
+| 64 KiB | none | 1,054 / 920 | 9,593 / 5,016 | 501 / 528 | 3,168 / 2,837 | 37.1% / 38.3% |
+
+LZ4 is faster in these cases:
+
+- compressing 64 KiB blocks with a dictionary, on both machines;
+- compressing 16 KiB and 64 KiB blocks without a dictionary, on the Intel laptop;
+- decompressing 1 KiB blocks without a dictionary, on the Intel laptop.
+
 <details>
-<summary>Results for each data set</summary>
+<summary>Results for each data set (4 KiB blocks)</summary>
 
 Apple M3 Pro, with a dictionary (MB/s):
 
 | Data | Compress: simdlz | LZ4 | Decompress: simdlz | LZ4 | Size: simdlz | LZ4 |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 430 | 349 | 9,168 | 1,142 | 56.3% | 64.3% |
-| XML (xml) | 622 | 443 | 6,621 | 3,250 | 49.7% | 49.7% |
-| Chemical database (nci) | 1,124 | 1,005 | 8,717 | 2,372 | 17.3% | 19.4% |
-| Database pages (osdb) | 774 | 515 | 7,855 | 1,877 | 41.9% | 45.6% |
-| Source code (samba) | 827 | 712 | 9,412 | 2,995 | 61.2% | 62.0% |
-| JSON logs (GH Archive) | 1,275 | 1,133 | 7,574 | 3,075 | 20.6% | 22.4% |
+| English text (dickens) | 464 | 353 | 8,907 | 1,157 | 55.8% | 64.3% |
+| XML (xml) | 712 | 448 | 6,712 | 3,262 | 47.9% | 49.7% |
+| Chemical database (nci) | 1,112 | 1,016 | 9,668 | 2,502 | 17.0% | 19.4% |
+| Database pages (osdb) | 829 | 519 | 8,258 | 1,938 | 41.5% | 45.6% |
+| Source code (samba) | 935 | 717 | 9,383 | 3,045 | 58.6% | 62.0% |
+| JSON logs (GH Archive) | 1,322 | 1,143 | 8,515 | 3,230 | 20.1% | 22.4% |
 
 Apple M3 Pro, without a dictionary (MB/s):
 
 | Data | Compress: simdlz | LZ4 | Decompress: simdlz | LZ4 | Size: simdlz | LZ4 |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 620 | 559 | 6,881 | 3,886 | 81.0% | 75.6% |
-| XML (xml) | 656 | 713 | 6,661 | 4,238 | 53.5% | 51.2% |
-| Chemical database (nci) | 1,070 | 1,306 | 10,293 | 6,093 | 28.5% | 27.1% |
-| Database pages (osdb) | 1,588 | 980 | 13,202 | 4,757 | 94.5% | 84.8% |
-| Source code (samba) | 886 | 1,089 | 8,679 | 6,286 | 68.6% | 66.2% |
-| JSON logs (GH Archive) | 1,030 | 1,186 | 7,380 | 5,552 | 40.3% | 38.5% |
+| English text (dickens) | 850 | 567 | 8,824 | 3,961 | 75.3% | 75.6% |
+| XML (xml) | 824 | 723 | 8,417 | 4,325 | 48.5% | 51.2% |
+| Chemical database (nci) | 1,391 | 1,349 | 10,321 | 6,203 | 24.5% | 27.1% |
+| Database pages (osdb) | 1,280 | 983 | 7,097 | 4,805 | 84.9% | 84.8% |
+| Source code (samba) | 1,314 | 1,102 | 9,512 | 6,381 | 65.0% | 66.2% |
+| JSON logs (GH Archive) | 1,337 | 1,195 | 8,963 | 5,665 | 36.8% | 38.5% |
 
 Intel i7-3667U, with a dictionary (MB/s):
 
 | Data | Compress: simdlz | LZ4 | Decompress: simdlz | LZ4 | Size: simdlz | LZ4 |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 185 | 172 | 2,398 | 1,006 | 56.3% | 64.3% |
-| XML (xml) | 248 | 224 | 2,312 | 1,997 | 49.7% | 49.7% |
-| Chemical database (nci) | 532 | 513 | 3,306 | 1,943 | 17.3% | 19.4% |
-| Database pages (osdb) | 300 | 239 | 2,731 | 1,548 | 41.9% | 45.6% |
-| Source code (samba) | 337 | 329 | 3,126 | 2,133 | 61.2% | 62.0% |
-| JSON logs (GH Archive) | 523 | 504 | 2,886 | 2,214 | 20.6% | 22.4% |
+| English text (dickens) | 207 | 168 | 2,588 | 989 | 55.8% | 64.3% |
+| XML (xml) | 290 | 221 | 2,447 | 1,979 | 47.9% | 49.7% |
+| Chemical database (nci) | 534 | 499 | 3,628 | 1,918 | 17.0% | 19.4% |
+| Database pages (osdb) | 341 | 230 | 3,047 | 1,498 | 41.5% | 45.6% |
+| Source code (samba) | 374 | 323 | 3,217 | 2,089 | 58.6% | 62.0% |
+| JSON logs (GH Archive) | 540 | 489 | 3,275 | 2,083 | 20.1% | 22.4% |
 
 Intel i7-3667U, without a dictionary (MB/s):
 
 | Data | Compress: simdlz | LZ4 | Decompress: simdlz | LZ4 | Size: simdlz | LZ4 |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 205 | 300 | 2,333 | 2,222 | 81.0% | 75.6% |
-| XML (xml) | 254 | 389 | 2,353 | 2,289 | 53.5% | 51.2% |
-| Chemical database (nci) | 427 | 684 | 3,664 | 3,202 | 28.5% | 27.1% |
-| Database pages (osdb) | 442 | 414 | 4,524 | 2,600 | 94.5% | 84.8% |
-| Source code (samba) | 316 | 555 | 3,123 | 3,242 | 68.6% | 66.2% |
-| JSON logs (GH Archive) | 362 | 568 | 2,684 | 2,916 | 40.3% | 38.5% |
+| English text (dickens) | 331 | 296 | 2,545 | 2,165 | 75.3% | 75.6% |
+| XML (xml) | 362 | 379 | 2,561 | 2,260 | 48.5% | 51.2% |
+| Chemical database (nci) | 611 | 668 | 3,413 | 3,151 | 24.5% | 27.1% |
+| Database pages (osdb) | 424 | 398 | 2,700 | 2,536 | 84.9% | 84.8% |
+| Source code (samba) | 528 | 544 | 3,182 | 3,182 | 65.0% | 66.2% |
+| JSON logs (GH Archive) | 515 | 539 | 3,055 | 2,793 | 36.8% | 38.5% |
 
 </details>
 
 LZ4's dictionaries come from zstd's dictionary builder and `simdlz`'s from its own, both trained on data that is not part
 of the test. LZ4 decompresses more slowly with a dictionary than without one.
 
-### Compared with ZXC
-
-`simdlz`'s decompression time divided by that of the ZXC C library on the same blocks. **Lower is better, and below 1.00
-`simdlz` is faster.** Each range runs from the best to the worst of the six data sets and, where a dictionary is used,
-over 16 KiB and 64 KiB dictionaries.
-
-| Decompression time relative to ZXC | Apple M-series (NEON) | Intel Ivy Bridge (SSE4.2) |
-|---|---|---|
-| With a dictionary | 0.91 – 1.00 | 0.97 – 1.09 |
-| Without a dictionary (padded buffer) | 0.77 – 0.92 | 0.98 – 1.05 |
-
 ### Notes
 
-Decompressing into a buffer smaller than `decompressed_buffer_len` is slower than these tables show, by about 1.06–1.12x
-on Intel and 1.5x on Apple.
+Decompressing into a buffer smaller than `decompressed_buffer_len` is slower than these tables show, by about 1.5x on the
+M3 Pro. It has not been measured on Intel with the current format.
 
 The laptops were shared with other work, so treat differences of a few percent as noise. The raw data is not published,
 and AVX2 speed has not been measured. To measure on your own machine, see

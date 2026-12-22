@@ -149,13 +149,16 @@ features enabled, so the primitives are inlined. A context calls it through one 
 are arranged differently on AArch64 and x86-64, because the compiler does better with one form or the other; this does
 not affect the output either.
 
-**Testing.** CI runs the test suite on x86-64 Linux with AVX2, AArch64 Linux and AArch64 macOS. The tests compare
-every level that the CPU supports with the scalar code. The speed of the AVX2 kernels has not been measured.
+**Testing.** CI runs the test suite on x86-64 Linux with AVX2, AArch64 Linux and AArch64 macOS, and most of it on 32-bit
+x86 Linux, which uses the scalar code. The tests compare every level that the CPU supports with the scalar code.
+
+**Measured speed.** NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy Bridge) have been measured against LZ4; the
+[README](README.md#compared-with-lz4) has the results. The speed of the AVX2 kernels has not been measured.
 
 **What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle
 turns the four tokens of a group and their extras into eight lengths. Elsewhere, most of the speed comes from the
-algorithm and the memory layout. This is the speed of the NEON level relative to the scalar code on an Apple M-series
-CPU, for 4 KiB blocks. SSE4.2 has not been measured with the current block format.
+algorithm and the memory layout. This is the speed of the NEON level relative to the scalar code on an Apple M3 Pro, for
+4 KiB blocks. SSE4.2 has not been compared with the scalar code in the current block format.
 
 | | Compression | Decompression |
 |---|---|---|
