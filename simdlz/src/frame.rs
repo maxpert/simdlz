@@ -92,6 +92,18 @@ enum Dec {
     Dict(DictDecompressor),
 }
 
+/// Checks the content size `cs` that a frame claims, before anything is allocated from it (the
+/// frame's "Limits" rule): at most `max_size`, at most what `body` bytes of blocks of `bs` bytes can
+/// hold, and small enough for the output and its working room to be one allocation.
+fn content_size(cs: u64, max_size: usize, body: usize, bs: usize) -> Result<usize, Error> {
+    let most = (body / (LEN_BYTES + MIN_BLOCK)) as u128 * bs as u128;
+    let limit = max_size.min(isize::MAX as usize - APPEND_ROOM);
+    if cs > limit as u64 || cs as u128 > most {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(cs as usize)
+}
+
 /// Decompresses one frame of at most `max_size` content bytes. `dict` is required when the
 /// frame names one (and must be it); it is ignored otherwise.
 pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Vec<u8>, Error> {
@@ -133,11 +145,7 @@ pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Ve
     };
     let tail = if flags & F_CHECK != 0 { 4 } else { 0 };
     let body = src.len().saturating_sub(hl + 1 + tail);
-    // Checked before allocating from content_size (the frame's "Limits" rule).
-    if cs > max_size as u64 || cs as u128 > (body / (LEN_BYTES + MIN_BLOCK)) as u128 * bs as u128 {
-        return Err(Error::LimitExceeded);
-    }
-    let cs = cs as usize;
+    let cs = content_size(cs, max_size, body, bs)?;
     // One allocation: the content plus the working room a block decode reserves past it.
     let mut out = Vec::with_capacity(cs + APPEND_ROOM);
     let mut p = hl + 1;
@@ -169,4 +177,49 @@ pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Ve
         return Err(Error::ChecksumMismatch);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The three limits of the content size, on both sides of each.
+    #[test]
+    fn content_size_limits() {
+        let room = isize::MAX as usize - APPEND_ROOM;
+        // The caller's.
+        assert_eq!(content_size(1000, 1000, usize::MAX, 65_536), Ok(1000));
+        let r = content_size(1001, 1000, usize::MAX, 65_536);
+        assert_eq!(r, Err(Error::LimitExceeded));
+        // What three blocks can hold.
+        assert_eq!(content_size(768, usize::MAX, 19, 256), Ok(768));
+        let r = content_size(769, usize::MAX, 19, 256);
+        assert_eq!(r, Err(Error::LimitExceeded));
+        // One allocation, working room included.
+        let r = content_size(room as u64, usize::MAX, usize::MAX, 65_536);
+        assert_eq!(r, Ok(room));
+        for cs in [
+            room as u64 + 1,
+            isize::MAX as u64,
+            usize::MAX as u64,
+            u64::MAX,
+        ] {
+            let r = content_size(cs, usize::MAX, usize::MAX, 65_536);
+            assert_eq!(r, Err(Error::LimitExceeded), "{cs}");
+        }
+    }
+
+    /// A frame can claim a content size that no allocation can hold, where addresses have 32 bits.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn content_size_past_the_largest_allocation() {
+        let mut f = Vec::new();
+        f.extend_from_slice(&MAGIC);
+        f.extend_from_slice(&[VERSION, 0, 16, 0]);
+        f.extend_from_slice(&(isize::MAX as u64).to_le_bytes());
+        f.push(xxh3_64(&f) as u8);
+        f.resize(200_000, 0);
+        let r = decompress(&f, None, usize::MAX);
+        assert_eq!(r, Err(Error::LimitExceeded));
+    }
 }

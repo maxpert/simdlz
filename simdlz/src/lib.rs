@@ -115,7 +115,8 @@ pub enum Error {
     /// Frame: the content checksum does not match.
     #[cfg(feature = "frame")]
     ChecksumMismatch,
-    /// Frame: the content is larger than the caller's limit or than the input can hold.
+    /// Frame: the content is larger than the caller's limit, than the input can hold or than one
+    /// allocation can be.
     #[cfg(feature = "frame")]
     LimitExceeded,
 }
