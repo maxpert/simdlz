@@ -223,8 +223,16 @@ pub(crate) static REPEAT16: Repeat16 = {
 
 /// `SPREAD[m][i]`: the number of bits set below bit `i` of `m` if bit `i` is set, else 0xFF (a
 /// shuffle index that gives 0). Moves the next extras bytes to the lengths that need them.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
 #[repr(align(64))]
 pub(crate) struct Spread(pub(crate) [[u8; 8]; 256]);
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
 pub(crate) static SPREAD: Spread = {
     let mut t = [[0xFFu8; 8]; 256];
     let mut m = 0;

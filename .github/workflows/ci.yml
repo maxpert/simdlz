@@ -31,6 +31,12 @@ jobs:
       - run: cargo test -p simdlz --release --features frame
         env:
           RUSTFLAGS: --cfg simdlz_internal
+      # 32-bit addresses, with the scalar code. (Two test files hold 64-bit constants.)
+      - if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-multilib
+          rustup target add i686-unknown-linux-gnu
+          cargo test -p simdlz --release --features frame --target i686-unknown-linux-gnu --lib --test exact_len --test format_model --test frame --test golden --test isa_diff --test memory --test roundtrip
 
   msrv:
     runs-on: ubuntu-24.04
