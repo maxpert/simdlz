@@ -315,6 +315,77 @@ fn large_block_small_dictionaries() {
     }
 }
 
+/// Compresses `src` with `dict` on every instruction set and checks that the format model and
+/// every decoder return it.
+fn check_large_block(src: &[u8], dict: &[u8], ctx: &str) {
+    let ed = EncoderDict::new(dict).unwrap();
+    for isa in isas() {
+        let ctx = format!("{ctx} ({isa:?})");
+        let mut c = Compressor::with_isa(isa).unwrap();
+        let b = encode_all(&mut c, src, Some(&ed), &ctx);
+        assert!(
+            model_decode(&b, dict, src.len()).as_deref() == Ok(src),
+            "{ctx}: the model does not decode the block to the input"
+        );
+        let r = Decoders::new(isa).run(&b, dict, src.len(), false, &ctx);
+        assert_all_ok(&r, src, &ctx);
+    }
+}
+
+/// Dictionary bytes exactly 65,536 back, one more than an offset can hold. In the 16 bits of a
+/// slot that distance is 0, which must not be taken for a match of the position with itself, nor for
+/// one past the end of the dictionary (that one only shows in a build with overflow checks). Eight
+/// random bytes after each piece keep the pieces apart.
+#[test]
+fn large_block_distance_65536() {
+    let n = 65_535;
+    let dict = gen("random", 0xD1C, n);
+    let mut src = gen("random", 77, 65_536);
+    // Position p + 1 of the block is n + 1 bytes after position p of the dictionary.
+    for p in (0..n - 40).step_by(40) {
+        src[p + 1..p + 33].copy_from_slice(&dict[p..p + 32]);
+    }
+    check_large_block(&src, &dict, "distance 65536");
+}
+
+/// Six bytes whose hash in the dictionary's index has the tag 0xFFFF, that of an empty slot. The
+/// hash is a multiplication by an odd number, so it can be inverted.
+fn empty_slot_tag(r: &mut Rng) -> [u8; 6] {
+    const P: u64 = 0x9E37_79B1_85EB_CA87;
+    // Newton's method: each step doubles the number of correct low bits, 3 at the start.
+    let mut inverse = P;
+    for _ in 0..5 {
+        inverse = inverse.wrapping_mul(2u64.wrapping_sub(P.wrapping_mul(inverse)));
+    }
+    assert_eq!(P.wrapping_mul(inverse), 1);
+    // The hash: 14 bits of slot number, 16 of tag, 18 of anything, and 16 zeros, because the six
+    // bytes are the high ones of the factor.
+    let random = (0..4).fold(0, |v, _| v << 8 | r.byte() as u64);
+    let hash = (random >> 18) << 50 | 0xFFFF << 34 | (random & 0x3_FFFF) << 16;
+    let bytes = hash.wrapping_mul(inverse).to_le_bytes();
+    assert_eq!(bytes[..2], [0, 0]);
+    *bytes.last_chunk().unwrap()
+}
+
+/// Strings that find empty slots of the index and match their tag. The position in such a slot is
+/// one before the first byte of the dictionary, which must not be read. Without that check in the
+/// encoder, this test fails only in a build with overflow checks: in others the encoder reads the
+/// byte before the dictionary, but finds no match there, and the block is still correct.
+#[test]
+fn large_block_empty_slot_tag() {
+    for len in [1usize, 1000] {
+        let dict = gen("random", 0xD1C, len);
+        for n in [16_385usize, 65_536] {
+            let mut r = Rng::new(n as u64);
+            let mut src: Vec<u8> = (0..n.div_ceil(6))
+                .flat_map(|_| empty_slot_tag(&mut r))
+                .collect();
+            src.truncate(n);
+            check_large_block(&src, &dict, &format!("{n} B, dictionary of {len} B"));
+        }
+    }
+}
+
 /// Incompressible data falls back to a raw block of exactly raw_len + 2 bytes.
 #[test]
 fn incompressible_is_raw_and_bounded() {
