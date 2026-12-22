@@ -253,6 +253,25 @@ Intel i7-3667U, without a dictionary (MB/s):
 LZ4's dictionaries come from zstd's dictionary builder and `simdlz`'s from its own, both trained on data that is not part
 of the test. LZ4 decompresses more slowly with a dictionary than without one.
 
+### Compared with zstd and ZXC
+
+The same six data sets in 4 KiB blocks on the Apple M3 Pro, from a separate run of the
+[benchmark](https://github.com/maxpert/simdlz/blob/main/DESIGN.md#4-benchmarks) with 11 passes. Speeds are in MB/s:
+
+| | Dictionary | Compress | Decompress | Size |
+|---|---|---:|---:|---:|
+| simdlz | 64 KiB | 888 | 8,721 | 36.1% |
+| LZ4 level 1 | 64 KiB | 670 | 2,503 | 39.7% |
+| zstd level 1 | 64 KiB | 514 | 1,213 | 29.1% |
+| ZXC level 3 | 64 KiB | 235 | 9,042 | 39.0% |
+| simdlz | none | 1,181 | 8,949 | 51.3% |
+| LZ4 level 1 | none | 956 | 5,377 | 53.2% |
+| zstd level 1 | none | 468 | 1,130 | 38.6% |
+| ZXC level 3 | none | 822 | 12,093 | 58.9% |
+
+`simdlz` compresses fastest. zstd makes the smallest output and decompresses about 7 to 8 times more slowly than
+`simdlz`. ZXC decompresses fastest, by a third without a dictionary, but its output is larger.
+
 ### Notes
 
 Decompressing into a buffer smaller than `decompressed_buffer_len` is slower than these tables show, by about 1.5x on the
