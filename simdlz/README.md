@@ -287,7 +287,7 @@ cargo test -p simdlz --release --features frame
 `simdlz` is available under the [MIT license](https://github.com/maxpert/simdlz/blob/main/LICENSE).
 
 The block format is derived from [ZXC](https://github.com/hellobertrand/zxc) 1.1.0 by Bertrand Lebonnois and
-contributors, and the decoder follows the structure of ZXC's decode loop. ZXC is licensed under the BSD 3-Clause
-license; its notice is in
+contributors, and the decoder for blocks with a dictionary follows the structure of ZXC's decode loop. ZXC is licensed
+under the BSD 3-Clause license; its notice is in
 [LICENSE-THIRD-PARTY](https://github.com/maxpert/simdlz/blob/main/LICENSE-THIRD-PARTY). `simdlz` contains no ZXC
 source code.

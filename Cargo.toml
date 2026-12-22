@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["simdlz", "simdlz-bench"]
-# The golden-vector generator builds the frozen reference sources; it is run by hand, never by the
-# workspace (simdlz/tests/golden/README.md).
+# The golden-vector generator is run by hand, never by the workspace
+# (simdlz/tests/golden/README.md).
 exclude = ["tools/golden-gen"]
 
 [workspace.package]

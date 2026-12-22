@@ -56,15 +56,15 @@ Use one per thread. The functions in `block` create a context on every call, whi
 it, and reserve the memory they need. `DictDecompressor::decompress_block_ref` returns a reference to the context's
 own buffer and so avoids a copy.
 
-**The caller supplies the decompressed length.** A block does not store it, because containers usually know it
-already. Asking for the wrong length is an error.
+**The caller supplies both lengths.** A block stores neither its compressed nor its decompressed length, because
+containers usually know them already. Passing a wrong one is an error.
 
 **Buffer sizes.** The functions return the following values today. Call them instead of relying on the numbers, which
 may change.
 
 | Function | Value | Meaning |
 |---|---|---|
-| `max_compressed_len(n)` | `n + 8` | The longest block for `n` input bytes |
+| `max_compressed_len(n)` | `n + 2` | The longest block for `n` input bytes |
 | `compressed_buffer_len(n)` | `n + 136` | The encoder can work directly in the destination |
 | `decompressed_buffer_len(n)` | `n + 192` | The decoder can work directly in the destination at full speed |
 
@@ -152,25 +152,28 @@ not affect the output either.
 **Testing.** CI runs the test suite on x86-64 Linux with AVX2, AArch64 Linux and AArch64 macOS. The tests compare
 every level that the CPU supports with the scalar code. The speed of the AVX2 kernels has not been measured.
 
-**What SIMD contributes.** Most of the speed comes from the algorithm and the memory layout, not from vector
-instructions. This is how much faster the SIMD levels are than the scalar code:
+**What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle
+turns the four tokens of a group and their extras into eight lengths. Elsewhere, most of the speed comes from the
+algorithm and the memory layout. This is the speed of the NEON level relative to the scalar code on an Apple M-series
+CPU, for 4 KiB blocks. SSE4.2 has not been measured with the current block format.
 
 | | Compression | Decompression |
 |---|---|---|
-| NEON (Apple M-series) | 1.01x | 1.01–1.02x |
-| SSE4.2 (Intel Ivy Bridge) | 1.05x | 1.06–1.11x |
+| Without a dictionary | 0.98x | 2.1x |
+| With a 64 KiB dictionary | 0.95x | 1.1x |
 
 ## 6. Memory
 
 | Object | Holds | Size |
 |---|---|---|
-| `Compressor` | Hash table of 16 KiB, and buffers sized for the largest block | 21.1–25.1 KiB for 4 KiB blocks; about 97 KiB for 64 KiB blocks, plus up to a block's length for run-length encoding |
+| `Compressor` | Hash table of 2, 8 or 16 KiB (§11), and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 125,802 bytes for 64 KiB blocks |
 | `EncoderDict` | Dictionary bytes, and a match index of 64 KiB | 131,135 bytes for a 65,535-byte dictionary |
 | `Dict` | Dictionary bytes | The dictionary's length |
 | `Decompressor` | Buffer for run-length encoded literals | Empty until needed, then about the length of the largest block |
-| `DictDecompressor` | Dictionary bytes, one block and working room | 72,273 bytes for 4 KiB blocks and a 65,535-byte dictionary; about 132 KiB for 64 KiB blocks |
+| `DictDecompressor` | Dictionary bytes, one block and working room | 74,207 bytes for 4 KiB blocks and a 65,535-byte dictionary; 197,087 bytes for 64 KiB blocks |
 
-The sizes for 64 KiB blocks are calculated; the others are measured.
+These are the values of `memory_bytes()` after `reserve`. `DictDecompressor` includes the buffer for run-length encoded
+literals.
 
 **`DictDecompressor` copies the dictionary.** The decoder is fastest when the dictionary sits directly before the
 output in memory, because a match can then be copied without checking which of the two it starts in. Each context
@@ -204,8 +207,8 @@ per hash value. When several positions in the dictionary share a hash value, one
 
 | Function | How it chooses | Compressed size on the benchmark data |
 |---|---|---|
-| `train_encoder_dictionary` | Replays the samples and keeps the position that gives the longest matches | 0.3699 of the original |
-| `EncoderDict::new` | Uses the dictionary bytes alone and keeps the position whose content is repeated most often | 0.3718 of the original |
+| `train_encoder_dictionary` | Replays the samples and keeps the position that gives the longest matches | 0.361 of the original |
+| `EncoderDict::new` | Uses the dictionary bytes alone and keeps the position whose content is repeated most often | 0.364 of the original |
 
 The first gives slightly smaller output but needs the samples. The second takes about 2 ms and needs only the
 dictionary. The choice affects only which matches the encoder finds: a decoder needs just the dictionary bytes, however
@@ -221,13 +224,13 @@ so damaged or hostile data results in an error and cannot make the encoder read 
 |---|---|
 | `simdlz/src/lib.rs` | Public API: contexts, errors, `Isa` |
 | `simdlz/src/dict.rs`, `simdlz/src/train.rs` | Dictionaries, their index and their saved form; training |
-| `simdlz/src/format.rs` | Block header and section parsing |
+| `simdlz/src/format.rs` | Block layout: constants, header and section parsing |
 | `simdlz/src/enc/`, `simdlz/src/dec/` | Encoder and decoder |
 | `simdlz/src/simd/` | Primitives for each instruction set, detection and dispatch |
 | `simdlz/src/frame.rs` | Frame format (feature `frame`) |
 | `simdlz/tests/` | Integration tests and [golden vectors](simdlz/tests/golden/README.md) |
 | `simdlz-bench/` | Benchmarks; not published |
-| `tools/golden-gen/` | Generator for the golden vectors; not published |
+| `tools/golden-gen/` | Generator for the golden vectors, which it takes from the crate and checks with the model decoder; not published |
 
 The crate depends only on `xxhash-rust`, for the checksums of frames and saved encoder dictionaries. The C libraries
 are dependencies of `simdlz-bench` alone.
@@ -259,7 +262,7 @@ simdlz only encodes and decodes blocks. Unless you use the frame format, your ap
 - detecting damaged data, for example with a checksum;
 - recording which dictionary a block was written with.
 
-A block that would not shrink is stored uncompressed with an 8-byte header. If your container can mark data as
+A block that would not shrink is stored uncompressed with a 2-byte header. If your container can mark data as
 uncompressed itself, it can avoid that overhead.
 
 ## 10. Versioning
@@ -267,40 +270,52 @@ uncompressed itself, it can avoid that overhead.
 | Item | Policy |
 |---|---|
 | API | Semantic versioning. Before 1.0, a breaking change raises the minor version. `Isa`, `Level` and `Error` are `#[non_exhaustive]`, so new variants are not breaking changes |
-| Block and frame formats | Version 1 is frozen from the first release. Any change to the bytes gets a new block type or frame version, which older decoders reject |
+| Block and frame formats | Version 1 is frozen from the first release. Any change to the bytes gets a new block tag or frame version, which older decoders reject |
 | Encoder output | May change between releases, and the [changelog](CHANGELOG.md) says when it does. The new output is still valid version 1 data |
 | Saved encoder dictionaries | They have their own version. A release either loads an older version or returns an error. The dictionary bytes can be recovered from any version |
 | Minimum Rust version | 1.95, raised only in a minor release. The decoder uses `core::hint::cold_path`, which that version stabilised |
 
 ## 11. Encoder and decoder
 
-**Finding matches.** The encoder makes one pass over the block. At each position it hashes the next 6 bytes and looks
-in two places: a table of earlier positions in the block, and the dictionary's index. Index entries hold 16 more bits
-of the hash, so most false candidates are rejected without reading the dictionary. After repeated misses the encoder
-starts to skip positions, which keeps it fast on data that does not compress.
+**Finding matches.** The encoder makes one pass over the block, in one of two loops. Without a dictionary, it hashes 5
+bytes at each position and looks in a table of earlier positions in the block. With a dictionary, it also looks in the
+dictionary's index, by a hash of 6 bytes, and takes the longer of the two matches; one multiplication gives both hashes.
+Index entries hold 16 more bits of the hash, so most false candidates are rejected without reading the dictionary. After
+repeated misses the encoder starts to skip positions, which keeps it fast on data that does not compress. It skips
+sooner without a dictionary.
 
-**Small state.** The table for positions in the block has 4,096 entries, so it fits in the CPU's first-level cache.
-The dictionary index is read-only and shared by all threads.
+**Small state.** The table for positions in the block is cleared for every block, so it is small for short ones: 1,024
+entries of 2 bytes for blocks of up to 1 KiB, 4,096 up to 4 KiB, and 8,192 above. The dictionary index is read-only and
+shared by all threads.
 
-**Minimum distance.** The encoder does not use matches within a block at distances below 32 bytes, so the decoder can
-copy them 32 bytes at a time. The format allows shorter distances, and the decoder supports them.
+**Short distances.** Matches may start at any distance from 1, so a run or a short repeating pattern becomes one match.
+The decoder builds the pattern in a register before it copies.
 
 **Writing the block.** Literals are written as the encoder finds them, directly into the destination if it is large
-enough. Literals with many repeated bytes are run-length encoded when that saves enough space. If the result is not
-smaller than the input, the block is stored uncompressed.
+enough. Literals with many repeated bytes are run-length encoded when that saves enough space. Offsets take 8, 12 or 16
+bits each, the least that holds every offset of the block. If the result is not smaller than the input, the block is
+stored uncompressed.
 
-**Decoding.** The main loop decodes four sequences at a time and copies in chunks of 16 or 32 bytes. These copies can
-run past the end of the data they are meant for. Instead of checking each copy, the decoder checks once per batch that
-there is enough room. The working room after the output exists for this reason, as does the padding at the end of a
-block ([FORMAT.md](FORMAT.md), §1.7).
+**Decoding without a dictionary** takes two steps. The first turns the tokens and extras of up to 128 groups into
+lengths, without a branch on the data, and adds them up. One comparison of the sums with the room left covers the whole
+batch. The second step copies. All lengths are known by then, so a mispredicted branch in a copy does not hold up the
+parsing.
 
-The decoder has three variants, which differ in the room they have after the output:
+**Decoding with a dictionary** takes one step: a loop parses and copies four sequences at a time. One check of the room
+covers all four, unless one of them has extras.
 
-| Variant | Used by | Behaviour |
+Both copy in chunks of 16 or 32 bytes, which can run past the end of the data they are meant for. Instead of checking
+each copy, the decoder checks that a batch has enough room behind it. The working room after the output exists for this
+reason. At the end of the literals the over-read lands in the block's other sections; where those are too short, the
+decoder copies exactly.
+
+The room after the output depends on the call:
+
+| Room | Used by | Behaviour |
 |---|---|---|
 | Own buffer | `DictDecompressor` with a dictionary | Decodes behind the dictionary in the context's buffer; `decompress_block_into` then copies the result out |
 | Padded | `_append` methods, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination. It never reads memory it has not written, so the memory may be uninitialised |
-| Exact | Shorter destinations | Uses the fast loop while there is room, then copies exactly up to the end |
+| Exact | Shorter destinations | The same loop while there is room, then exact copies up to the end |
 
-The exact variant is slower than the padded one: it takes about 1.06–1.12x the time on Intel Ivy Bridge and about 1.5x
-on Apple M-series CPUs. A `DictDecompressor` bound to an empty dictionary behaves like a `Decompressor`.
+The exact form is slower than the padded one: it takes about 1.5x the time on an Apple M-series CPU, for 4 KiB blocks. A
+`DictDecompressor` bound to an empty dictionary behaves like a `Decompressor`.

@@ -1,4 +1,3 @@
 /target
-/tools/golden-gen/reference/
 /tools/golden-gen/target/
 /tools/golden-gen/Cargo.lock
