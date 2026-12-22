@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86-64 Linux (AVX2), 64-bit ARM Linux and macOS (NEON).
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - name: CPU features
+        run: if [ "$(uname -s)" = Linux ]; then grep -oE "avx512f|avx2|sse4_2|asimd" /proc/cpuinfo | sort -u; else sysctl -n machdep.cpu.brand_string; fi
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p simdlz --all-targets --all-features -- -D warnings
+      - run: cargo test -p simdlz --release --features frame
+      # The internal tests compare every instruction set the CPU has with the scalar path.
+      - run: cargo test -p simdlz --release --features frame
+        env:
+          RUSTFLAGS: --cfg simdlz_internal
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95 --profile minimal && cargo +1.95 check -p simdlz --all-features

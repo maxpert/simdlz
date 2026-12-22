@@ -50,7 +50,8 @@ Version 0.1 needs `std` (no `no_std` build), and big-endian targets are neither 
 
 SIMD changes speed, never bytes: the test suite compares every level the CPU has with the scalar path. NEON,
 SSE4.2 and scalar have been run and timed on real hardware. The AVX2 kernels are compiled, reviewed and share their
-control flow with a scalar test path, but have not been run on real hardware.
+control flow with a scalar test path, have matched the scalar output under emulation, and have not
+been run on real hardware.
 
 ## Quick start
 
