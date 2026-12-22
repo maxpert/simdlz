@@ -42,11 +42,11 @@ With a 64 KiB dictionary, not counted in the size:
 | zstd 1.6 -1 | 29.1% | 494 | 1,123 | 200 | 645 |
 
 - With a dictionary, `simdlz` and LZ4 decode in place, directly behind the dictionary. zstd and ZXC do not.
-- On these six data sets, LZ4 compresses 64 KiB blocks without a dictionary 4% faster on the Intel laptop. It is
-  not more than 3% ahead in any other average.
+- On these six data sets, LZ4 is ahead in one average: 4% in compressing 64 KiB blocks without a dictionary, on the
+  Intel laptop. Differences of up to 3% are counted as level.
 - Both machines were shared with other work, so expect some noise. AVX2 has not been measured.
-- Results on seven files not used for tuning are in
-  [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#seven-more-files).
+- On [seven more files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#seven-more-files) that were not used
+  for tuning, LZ4 is ahead in three averages, by 3 to 7%, all with a dictionary.
 - Method, other block sizes and each data set: [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md)
 
 ## Installation
