@@ -125,9 +125,8 @@ impl Codec for SimdlzDict {
 extern "C" {
     fn LZ4_createStream() -> *mut c_void;
     fn LZ4_freeStream(stream: *mut c_void) -> c_int;
-    fn LZ4_loadDict(stream: *mut c_void, dict: *const c_char, len: c_int) -> c_int;
-    fn LZ4_attach_dictionary(working: *mut c_void, dictionary: *const c_void);
-    fn LZ4_resetStream_fast(stream: *mut c_void);
+    fn LZ4_sizeofState() -> c_int;
+    fn LZ4_loadDictSlow(stream: *mut c_void, dict: *const c_char, len: c_int) -> c_int;
     fn LZ4_compress_fast_continue(
         stream: *mut c_void,
         src: *const c_char,
@@ -137,6 +136,14 @@ extern "C" {
         acceleration: c_int,
     ) -> c_int;
     fn LZ4_compress_fast_extState(
+        state: *mut c_void,
+        src: *const c_char,
+        dst: *mut c_char,
+        src_len: c_int,
+        capacity: c_int,
+        acceleration: c_int,
+    ) -> c_int;
+    fn LZ4_compress_fast_extState_fastReset(
         state: *mut c_void,
         src: *const c_char,
         dst: *mut c_char,
@@ -184,7 +191,13 @@ impl Drop for Lz4Stream {
     }
 }
 
-/// LZ4 level 1 through `LZ4_compress_fast_extState`.
+/// The longest input for which `LZ4_compress_fast_extState_fastReset` is used. It clears the
+/// 16 KiB hash table only once in about 64 KiB of input, but the entries of earlier blocks cost
+/// time too: it is slightly faster at 1 KiB and slower at 2 KiB. From 4 KiB on it clears the table
+/// for every block, like `LZ4_compress_fast_extState`.
+const LZ4_FAST_RESET_MAX: usize = 1024;
+
+/// LZ4 level 1 without a dictionary.
 struct Lz4 {
     state: Lz4Stream,
 }
@@ -199,10 +212,15 @@ impl Lz4 {
 
 impl Codec for Lz4 {
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
-        // SAFETY: a stream object is a valid, aligned state; both buffers are passed with their
-        // lengths.
+        let compress = if src.len() <= LZ4_FAST_RESET_MAX {
+            LZ4_compress_fast_extState_fastReset
+        } else {
+            LZ4_compress_fast_extState
+        };
+        // SAFETY: a stream object is a valid, aligned and initialised state, and stays one after
+        // each call; both buffers are passed with their lengths.
         let n = unsafe {
-            LZ4_compress_fast_extState(
+            compress(
                 self.state.0,
                 src.as_ptr().cast(),
                 dst.as_mut_ptr().cast(),
@@ -216,65 +234,109 @@ impl Codec for Lz4 {
     }
     fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
         assert!(raw_len <= out.len());
-        // SAFETY: LZ4 reads `block.len()` bytes and writes at most `raw_len <= out.len()`.
+        // LZ4 is told the size of the whole buffer: it is faster while the end is far away.
+        // SAFETY: LZ4 reads `block.len()` bytes and writes at most `out.len()`.
         let n = unsafe {
             LZ4_decompress_safe(
                 block.as_ptr().cast(),
                 out.as_mut_ptr().cast(),
                 c_len(block.len()),
-                c_len(raw_len),
+                c_len(out.len()),
             )
         };
         &out[..usize::try_from(n).expect("LZ4 decompression failed")]
     }
 }
 
-/// LZ4 level 1 with an attached dictionary (the stream interface).
+/// A copy of a dictionary with room behind it. The room starts at 32 modulo 64, the place that
+/// simdlz chooses for the blocks in its own buffer.
+struct Lz4Prefix {
+    buf: Vec<u8>,
+    dict_at: usize,
+    room_at: usize,
+}
+
+impl Lz4Prefix {
+    fn new(dict: &[u8], room: usize) -> Self {
+        let mut buf = vec![0; 64 + dict.len() + room];
+        let unaligned = buf.as_ptr() as usize + dict.len();
+        let dict_at = (32 + 64 - unaligned % 64) % 64;
+        let room_at = dict_at + dict.len();
+        buf[dict_at..room_at].copy_from_slice(dict);
+        Lz4Prefix {
+            buf,
+            dict_at,
+            room_at,
+        }
+    }
+    fn dict(&self) -> &[u8] {
+        &self.buf[self.dict_at..self.room_at]
+    }
+}
+
+/// LZ4 level 1 with a dictionary (the stream interface).
+///
+/// Each block is copied behind the dictionary and compressed there, with a copy of a stream that
+/// has the dictionary loaded. LZ4 then sees one contiguous input and one hash table. At every
+/// block size from 1 to 64 KiB this is as fast as or faster than `LZ4_attach_dictionary`, and than
+/// a copied stream with the block left in place. The time includes both copies.
 struct Lz4Dict {
     working: Lz4Stream,
-    /// Holds pointers into `dict`.
+    /// Holds pointers into `plain`.
     loaded: Lz4Stream,
-    dict: Vec<u8>,
-    /// A copy of `dict` followed by room for one block: blocks are decompressed behind it.
-    near: Vec<u8>,
+    /// The dictionary and the block to compress.
+    plain: Lz4Prefix,
+    /// The dictionary and the decompressed block. Not `plain`, where a block that was just
+    /// compressed would hide a decompressor that writes nothing.
+    decoded: Lz4Prefix,
 }
 
 impl Lz4Dict {
     /// LZ4 has no trainer of its own: this takes the content of a dictionary from zstd's builder.
+    ///
+    /// It keeps 65,536 bytes, one more than simdlz's limit. No match reaches the first one, but
+    /// LZ4 has a faster loop for a full 64 KiB. `LZ4_loadDictSlow` is slower only here, where it is
+    /// not timed; its fuller table makes compression faster and the blocks smaller.
     fn new(training: &[u8], block: usize) -> Self {
-        let trained = train_zstd(training, MAX_DICT_SIZE + 1 + 1024);
+        const DICT_SIZE: usize = 1 << 16;
+        let trained = train_zstd(training, DICT_SIZE + 1024);
         // SAFETY: the pointer and length are those of `trained`.
         let header = unsafe {
             zstd_sys::ZDICT_getDictHeaderSize(trained.as_ptr().cast(), trained.len() as _)
         };
         let content = &trained[header..];
-        let dict = content[content.len().saturating_sub(MAX_DICT_SIZE)..].to_vec();
+        let dict = &content[content.len().saturating_sub(DICT_SIZE)..];
+        let plain = Lz4Prefix::new(dict, block);
         let loaded = Lz4Stream::new();
-        // SAFETY: `dict` lives as long as `loaded` and its heap buffer never moves.
-        unsafe { LZ4_loadDict(loaded.0, dict.as_ptr().cast(), c_len(dict.len())) };
-        let mut near = dict.clone();
-        near.resize(dict.len() + block, 0);
+        // SAFETY: `plain` lives as long as `loaded`, its heap buffer never moves, and the
+        // dictionary in it is never written again.
+        unsafe { LZ4_loadDictSlow(loaded.0, plain.dict().as_ptr().cast(), c_len(dict.len())) };
         Lz4Dict {
-            near,
             working: Lz4Stream::new(),
             loaded,
-            dict,
+            plain,
+            decoded: Lz4Prefix::new(dict, output_len(block)),
         }
     }
 }
 
 impl Codec for Lz4Dict {
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
-        // SAFETY: both streams are live, the dictionary behind `loaded` is owned by `self`, and
-        // both buffers are passed with their lengths.
+        let input = &mut self.plain.buf[self.plain.room_at..][..src.len()];
+        input.copy_from_slice(src);
+        // SAFETY: both streams are live, distinct and of the size that LZ4 reports. The dictionary
+        // behind `loaded` is owned by `self`, and both buffers are passed with their lengths.
         let n = unsafe {
-            LZ4_resetStream_fast(self.working.0);
-            LZ4_attach_dictionary(self.working.0, self.loaded.0);
+            std::ptr::copy_nonoverlapping(
+                self.loaded.0.cast::<u8>(),
+                self.working.0.cast::<u8>(),
+                LZ4_sizeofState() as usize,
+            );
             LZ4_compress_fast_continue(
                 self.working.0,
-                src.as_ptr().cast(),
+                input.as_ptr().cast(),
                 dst.as_mut_ptr().cast(),
-                c_len(src.len()),
+                c_len(input.len()),
                 c_len(dst.len()),
                 1,
             )
@@ -283,23 +345,28 @@ impl Codec for Lz4Dict {
         n as usize
     }
     fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, _: &'a mut [u8]) -> &'a [u8] {
-        let dict_len = self.dict.len();
-        assert!(raw_len <= self.near.len() - dict_len);
-        let start = self.near.as_mut_ptr();
-        // SAFETY: LZ4 reads `block` within its length and the `dict_len` bytes at `start`, and
-        // writes at most `raw_len` bytes directly behind them, all inside `near`.
+        let Lz4Prefix {
+            buf,
+            dict_at,
+            room_at,
+        } = &mut self.decoded;
+        let (dict_len, room) = (*room_at - *dict_at, buf.len() - *room_at);
+        assert!(raw_len <= room);
+        // SAFETY: LZ4 reads `block` within its length and the dictionary in `buf`, and writes at
+        // most `room` bytes directly behind the dictionary, up to the end of `buf`.
         let n = unsafe {
+            let dict = buf.as_mut_ptr().add(*dict_at);
             LZ4_decompress_safe_usingDict(
                 block.as_ptr().cast(),
-                start.add(dict_len).cast(),
+                dict.add(dict_len).cast(),
                 c_len(block.len()),
-                c_len(raw_len),
-                start.cast(),
+                c_len(room),
+                dict.cast(),
                 c_len(dict_len),
             )
         };
         let n = usize::try_from(n).expect("LZ4 decompression failed");
-        &self.near[dict_len..dict_len + n]
+        &buf[*room_at..][..n]
     }
 }
 
