@@ -112,7 +112,8 @@ run times both sides, and the result is the median of the per-run ratios. Everyt
 
 **C libraries.** For decompression, ZXC decodes the same blocks as simdlz. For compression, LZ4 uses its own
 dictionary of the same size, trained with zstd's dictionary builder. The last column of the output is simdlz's time
-divided by the C library's. The README lists the results.
+divided by the C library's. LZ4 goes through its dictionary interface here even without a dictionary, which is slower
+than its plain functions, so do not quote those figures. The README's comparison with LZ4 uses the plain functions.
 
 **Regression baseline.** The benchmark names each comparison with the baseline as follows. The crate must not be
 slower than the baseline, and for P6 to P8 it must also produce identical output.
