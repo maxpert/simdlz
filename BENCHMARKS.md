@@ -13,9 +13,11 @@ AVX2 has not been measured.
 
 - **Units:** speeds are in MB/s of uncompressed data, on one thread. Size is the compressed size as a share of the
   original.
-- **Data:** English text, XML, a chemical database, database pages and source code from the
+- **Data:** two groups, averaged separately with geometric means. The first six are English text, XML, a chemical
+  database, database pages and source code from the
   [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia), and JSON logs from
-  [GH Archive](https://www.gharchive.org/). Averages are geometric means over the six.
+  [GH Archive](https://www.gharchive.org/). The other [seven files](#seven-more-files) are the rest of the Silesia
+  corpus.
 - **Dictionaries:** up to 64 KiB, trained on data that is not part of the test, and not included in the sizes. LZ4 has
   no trainer, so it uses a dictionary made by zstd's.
 - **Decompression with a dictionary:** `simdlz` and LZ4 decode in place, directly behind the dictionary, which is the
@@ -27,57 +29,58 @@ To run the benchmark yourself, see [DESIGN.md](DESIGN.md#4-benchmarks).
 
 ## Averages, 4 KiB blocks
 
-Without a dictionary:
+Six data sets. Without a dictionary:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| simdlz | 51.3% | 1,106 | 8,418 | 424 | 2,759 |
-| LZ4 level 1 | 53.2% | 916 | 4,990 | 433 | 2,630 |
-| zstd level 1 | 38.6% | 441 | 1,054 | 161 | 417 |
-| ZXC level 3 | 58.9% | 785 | 11,471 | 301 | 3,593 |
+| simdlz | 51.3% | 1,111 | 8,281 | 478 | 3,087 |
+| LZ4 level 1 | 53.2% | 918 | 5,074 | 480 | 2,822 |
+| zstd level 1 | 38.6% | 445 | 1,063 | 183 | 473 |
+| ZXC level 3 | 58.9% | 789 | 11,555 | 343 | 3,991 |
 
 With a 64 KiB dictionary:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| simdlz | 36.1% | 827 | 8,715 | 339 | 3,080 |
-| LZ4 level 1 | 39.7% | 619 | 5,371 | 283 | 2,763 |
-| zstd level 1 | 29.1% | 491 | 919 | 175 | 566 |
-| ZXC level 3 | 39.0% | 214 | 8,393 | 81 | 2,487 |
+| simdlz | 36.1% | 833 | 8,783 | 381 | 3,459 |
+| LZ4 level 1 | 39.7% | 626 | 5,378 | 316 | 3,129 |
+| zstd level 1 | 29.1% | 494 | 1,123 | 200 | 645 |
+| ZXC level 3 | 39.0% | 216 | 8,613 | 93 | 2,768 |
 
 ## Other block sizes
 
-Each cell is `simdlz` / LZ4.
+Six data sets. Each cell is `simdlz` / LZ4.
 
 | Block | Dictionary | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---|---:|---:|---:|---:|---:|
-| 1 KiB | none | 62.3% / 62.9% | 1,210 / 944 | 6,592 / 5,112 | 463 / 431 | 2,539 / 2,641 |
-| 16 KiB | none | 44.0% / 44.5% | 1,051 / 886 | 9,013 / 4,974 | 436 / 454 | 2,939 / 2,494 |
-| 64 KiB | none | 37.1% / 38.3% | 1,048 / 914 | 9,398 / 4,988 | 446 / 464 | 2,805 / 2,454 |
-| 1 KiB | 64 KiB | 39.3% / 43.3% | 837 / 684 | 7,279 / 4,836 | 358 / 324 | 2,795 / 2,675 |
-| 16 KiB | 64 KiB | 33.5% / 37.2% | 804 / 803 | 9,473 / 5,583 | 343 / 294 | 3,509 / 2,800 |
-| 64 KiB | 64 KiB | 32.5% / 36.2% | 801 / 863 | 9,948 / 5,762 | 315 / 346 | 3,191 / 2,924 |
+| 1 KiB | none | 62.3% / 62.9% | 1,180 / 913 | 6,155 / 4,976 | 475 / 448 | 2,711 / 2,767 |
+| 16 KiB | none | 44.0% / 44.5% | 1,029 / 854 | 8,450 / 4,772 | 476 / 486 | 3,082 / 2,736 |
+| 64 KiB | none | 37.1% / 38.3% | 1,037 / 903 | 9,212 / 4,944 | 494 / 515 | 3,119 / 2,769 |
+| 1 KiB | 64 KiB | 39.3% / 43.3% | 796 / 665 | 6,940 / 4,683 | 379 / 331 | 2,880 / 2,756 |
+| 16 KiB | 64 KiB | 33.5% / 37.2% | 779 / 779 | 9,227 / 5,390 | 365 / 313 | 3,599 / 3,169 |
+| 64 KiB | 64 KiB | 33.2% / 36.2% | 868 / 854 | 9,943 / 5,710 | 431 / 380 | 3,945 / 3,277 |
 
 ## Where LZ4 is faster
 
-Averages:
+Differences of up to 3% are counted as level. This covers every average of both groups, at all block sizes:
 
-| What | Block | Dictionary | Machine | LZ4 ahead by |
-|---|---|---|---|---:|
-| Compression | 64 KiB | 64 KiB | Apple M3 Pro | 8% |
-| Compression | 64 KiB | 64 KiB | Intel i7-3667U | 10% |
-| Compression | 4 KiB | none | Intel i7-3667U | 2% |
-| Compression | 16 KiB | none | Intel i7-3667U | 4% |
-| Compression | 64 KiB | none | Intel i7-3667U | 4% |
-| Decompression | 1 KiB | none | Intel i7-3667U | 4% |
+| What | Files | Block | Dictionary | Machine | LZ4 ahead by |
+|---|---|---|---|---|---:|
+| Compression | six | 64 KiB | none | Intel i7-3667U | 4% |
+| Compression | seven | 16 KiB | 64 KiB | Apple M3 Pro | 7% |
+| Decompression | seven | 1 KiB | 64 KiB | Intel i7-3667U | 4% |
+| Decompression | seven | 16 KiB | 64 KiB | Intel i7-3667U | 3.2% |
 
-Single data sets, 4 KiB blocks, all on the Intel laptop:
+In no average is the LZ4 output more than 3% smaller.
 
-- Compression without a dictionary: XML, chemical database, source code and JSON logs
-- Compression with a dictionary: chemical database
-- Decompression without a dictionary: chemical database
+Single files where LZ4 leads by more than 3%, at 4 KiB blocks. For size, the figure is how much smaller the
+LZ4 output is.
 
-LZ4 output is also slightly smaller for the database pages without a dictionary (84.8% against 84.9%).
+- Compression without a dictionary, Intel i7-3667U: nci 7%, samba 4%, gh 6%, mozilla 4%
+- Decompression without a dictionary, Intel i7-3667U: mozilla 5%, mr 16%, reymont 5%
+- Decompression with a dictionary, Apple M3 Pro: x-ray 20%
+- Decompression with a dictionary, Intel i7-3667U: mozilla 10%, ooffice 9%, sao 12%, x-ray 21%
+- Size without a dictionary: sao 4%
 
 ## Each data set, 4 KiB blocks
 
@@ -87,23 +90,23 @@ Without a dictionary:
 
 | Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 75.3% | 75.6% | 829 | 549 | 8,802 | 3,940 |
-| XML (xml) | 48.5% | 51.2% | 783 | 692 | 7,882 | 4,125 |
-| Chemical database (nci) | 24.5% | 27.1% | 1,303 | 1,258 | 9,639 | 5,796 |
-| Database pages (osdb) | 84.9% | 84.8% | 1,254 | 969 | 6,860 | 4,689 |
-| Source code (samba) | 65.0% | 66.2% | 1,293 | 1,083 | 9,048 | 6,238 |
-| JSON logs (GH Archive) | 36.8% | 38.5% | 1,336 | 1,178 | 8,571 | 5,599 |
+| English text (dickens) | 75.3% | 75.6% | 828 | 542 | 7,963 | 3,941 |
+| XML (xml) | 48.5% | 51.2% | 816 | 709 | 8,296 | 4,321 |
+| Chemical database (nci) | 24.5% | 27.1% | 1,357 | 1,318 | 10,022 | 6,179 |
+| Database pages (osdb) | 84.9% | 84.8% | 1,263 | 983 | 6,645 | 4,704 |
+| Source code (samba) | 65.0% | 66.2% | 1,261 | 1,052 | 9,045 | 6,287 |
+| JSON logs (GH Archive) | 36.8% | 38.5% | 1,287 | 1,143 | 8,102 | 5,483 |
 
 With a 64 KiB dictionary:
 
 | Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 55.8% | 64.3% | 456 | 344 | 9,524 | 4,268 |
-| XML (xml) | 47.9% | 49.7% | 681 | 419 | 6,277 | 4,457 |
-| Chemical database (nci) | 17.0% | 19.4% | 1,055 | 961 | 9,787 | 5,969 |
-| Database pages (osdb) | 41.5% | 45.6% | 815 | 508 | 8,737 | 5,107 |
-| Source code (samba) | 58.6% | 62.0% | 921 | 703 | 9,380 | 6,643 |
-| JSON logs (GH Archive) | 20.1% | 22.4% | 1,303 | 1,135 | 9,140 | 6,235 |
+| English text (dickens) | 55.8% | 64.3% | 450 | 341 | 9,423 | 4,232 |
+| XML (xml) | 47.9% | 49.7% | 704 | 443 | 6,828 | 4,560 |
+| Chemical database (nci) | 17.0% | 19.4% | 1,112 | 1,006 | 10,217 | 6,247 |
+| Database pages (osdb) | 41.5% | 45.6% | 834 | 516 | 8,864 | 5,150 |
+| Source code (samba) | 58.6% | 62.0% | 916 | 699 | 9,117 | 6,412 |
+| JSON logs (GH Archive) | 20.1% | 22.4% | 1,240 | 1,093 | 8,641 | 6,075 |
 
 ### Intel i7-3667U
 
@@ -111,20 +114,110 @@ Without a dictionary:
 
 | Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 75.3% | 75.6% | 331 | 289 | 2,495 | 2,176 |
-| XML (xml) | 48.5% | 51.2% | 342 | 344 | 2,531 | 2,246 |
-| Chemical database (nci) | 24.5% | 27.1% | 508 | 616 | 2,785 | 3,071 |
-| Database pages (osdb) | 84.9% | 84.8% | 384 | 375 | 2,484 | 2,469 |
-| Source code (samba) | 65.0% | 66.2% | 510 | 525 | 3,191 | 3,157 |
-| JSON logs (GH Archive) | 36.8% | 38.5% | 516 | 551 | 3,167 | 2,827 |
+| English text (dickens) | 75.3% | 75.6% | 343 | 310 | 2,653 | 2,316 |
+| XML (xml) | 48.5% | 51.2% | 386 | 397 | 2,723 | 2,347 |
+| Chemical database (nci) | 24.5% | 27.1% | 646 | 689 | 3,578 | 3,347 |
+| Database pages (osdb) | 84.9% | 84.8% | 454 | 428 | 2,902 | 2,700 |
+| Source code (samba) | 65.0% | 66.2% | 564 | 585 | 3,451 | 3,441 |
+| JSON logs (GH Archive) | 36.8% | 38.5% | 545 | 575 | 3,343 | 2,991 |
 
 With a 64 KiB dictionary:
 
 | Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
 |---|---:|---:|---:|---:|---:|---:|
-| English text (dickens) | 55.8% | 64.3% | 203 | 169 | 2,798 | 2,539 |
-| XML (xml) | 47.9% | 49.7% | 263 | 205 | 2,615 | 2,394 |
-| Chemical database (nci) | 17.0% | 19.4% | 445 | 453 | 3,177 | 2,724 |
-| Database pages (osdb) | 41.5% | 45.6% | 317 | 206 | 2,891 | 2,482 |
-| Source code (samba) | 58.6% | 62.0% | 369 | 317 | 3,540 | 3,320 |
-| JSON logs (GH Archive) | 20.1% | 22.4% | 544 | 499 | 3,583 | 3,260 |
+| English text (dickens) | 55.8% | 64.3% | 215 | 180 | 2,899 | 2,695 |
+| XML (xml) | 47.9% | 49.7% | 311 | 238 | 2,815 | 2,691 |
+| Chemical database (nci) | 17.0% | 19.4% | 555 | 518 | 4,299 | 3,518 |
+| Database pages (osdb) | 41.5% | 45.6% | 361 | 247 | 3,508 | 2,910 |
+| Source code (samba) | 58.6% | 62.0% | 399 | 347 | 3,746 | 3,785 |
+| JSON logs (GH Archive) | 20.1% | 22.4% | 576 | 520 | 3,716 | 3,341 |
+
+## Seven more files
+
+The six data sets above were also used while choosing the compressor's settings. These seven were not, except that they
+were looked at when the block size for switching the dictionary search was confirmed. They are the first 8 MiB of each
+file, or all of it if it is shorter.
+
+One file needs a note. `x-ray` hardly compresses, and `simdlz` gets through it about three times as fast as LZ4
+in some modes, all of them with 16 or 64 KiB blocks. That pulls the compression means of the seven files up.
+
+Averages, 4 KiB blocks, without a dictionary:
+
+| Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
+|---|---:|---:|---:|---:|---:|
+| simdlz | 68.0% | 1,349 | 8,701 | 530 | 2,922 |
+| LZ4 level 1 | 70.0% | 913 | 5,211 | 456 | 2,632 |
+| zstd level 1 | 53.4% | 374 | 885 | 157 | 393 |
+| ZXC level 3 | 74.7% | 871 | 13,785 | 360 | 4,046 |
+
+With a 64 KiB dictionary:
+
+| Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
+|---|---:|---:|---:|---:|---:|
+| simdlz | 61.3% | 833 | 8,145 | 317 | 2,997 |
+| LZ4 level 1 | 64.9% | 519 | 5,985 | 254 | 3,084 |
+| zstd level 1 | 51.7% | 345 | 900 | 140 | 446 |
+| ZXC level 3 | 61.5% | 154 | 8,145 | 69 | 2,375 |
+
+Other block sizes. Each cell is `simdlz` / LZ4.
+
+| Block | Dictionary | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
+|---|---|---:|---:|---:|---:|---:|
+| 1 KiB | none | 75.1% / 75.8% | 1,414 / 916 | 7,281 / 5,270 | 527 / 424 | 3,038 / 2,661 |
+| 16 KiB | none | 65.5% / 65.7% | 1,198 / 776 | 8,692 / 4,481 | 510 / 434 | 3,053 / 2,490 |
+| 64 KiB | none | 62.2% / 63.0% | 1,071 / 730 | 8,744 / 4,227 | 432 / 379 | 2,712 / 2,161 |
+| 1 KiB | 64 KiB | 63.7% / 67.2% | 800 / 641 | 6,815 / 5,318 | 301 / 282 | 2,686 / 2,802 |
+| 16 KiB | 64 KiB | 59.5% / 63.4% | 768 / 821 | 8,251 / 6,016 | 303 / 264 | 3,149 / 3,249 |
+| 64 KiB | 64 KiB | 61.0% / 62.8% | 1,047 / 880 | 11,095 / 6,093 | 426 / 323 | 3,761 / 3,142 |
+
+### Apple M3 Pro, seven files
+
+Without a dictionary:
+
+| Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
+|---|---:|---:|---:|---:|---:|---:|
+| Tarred executables (mozilla) | 51.9% | 54.2% | 997 | 860 | 6,383 | 4,376 |
+| Medical image (mr) | 60.4% | 62.2% | 1,233 | 915 | 4,487 | 4,436 |
+| Windows DLL (ooffice) | 67.4% | 68.1% | 1,029 | 798 | 6,466 | 4,220 |
+| Polish PDF (reymont) | 55.4% | 62.5% | 630 | 473 | 6,722 | 3,364 |
+| Star catalogue (sao) | 98.2% | 94.7% | 2,191 | 822 | 10,169 | 4,155 |
+| Dictionary text (webster) | 58.6% | 60.8% | 780 | 636 | 9,276 | 4,348 |
+| X-ray image (x-ray) | 99.9% | 99.8% | 5,959 | 3,400 | 32,161 | 20,958 |
+
+With a 64 KiB dictionary:
+
+| Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
+|---|---:|---:|---:|---:|---:|---:|
+| Tarred executables (mozilla) | 53.0% | 54.0% | 882 | 595 | 5,516 | 4,882 |
+| Medical image (mr) | 54.5% | 56.8% | 823 | 487 | 8,398 | 5,179 |
+| Windows DLL (ooffice) | 65.8% | 67.7% | 806 | 489 | 5,744 | 4,789 |
+| Polish PDF (reymont) | 42.1% | 49.2% | 425 | 407 | 7,413 | 3,723 |
+| Star catalogue (sao) | 91.7% | 94.6% | 855 | 318 | 9,524 | 7,237 |
+| Dictionary text (webster) | 44.5% | 50.6% | 501 | 429 | 7,885 | 4,392 |
+| X-ray image (x-ray) | 99.6% | 99.3% | 2,614 | 1,292 | 16,047 | 19,211 |
+
+### Intel i7-3667U, seven files
+
+Without a dictionary:
+
+| Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
+|---|---:|---:|---:|---:|---:|---:|
+| Tarred executables (mozilla) | 51.9% | 54.2% | 456 | 473 | 2,125 | 2,237 |
+| Medical image (mr) | 60.4% | 62.2% | 498 | 478 | 2,075 | 2,401 |
+| Windows DLL (ooffice) | 67.4% | 68.1% | 432 | 406 | 2,357 | 2,189 |
+| Polish PDF (reymont) | 55.4% | 62.5% | 291 | 282 | 1,819 | 1,912 |
+| Star catalogue (sao) | 98.2% | 94.7% | 656 | 358 | 3,962 | 2,018 |
+| Dictionary text (webster) | 58.6% | 60.8% | 339 | 339 | 2,667 | 2,296 |
+| X-ray image (x-ray) | 99.9% | 99.8% | 1,859 | 1,300 | 9,111 | 8,407 |
+
+With a 64 KiB dictionary:
+
+| Data | simdlz size | LZ4 size | simdlz compress | LZ4 compress | simdlz decompress | LZ4 decompress |
+|---|---:|---:|---:|---:|---:|---:|
+| Tarred executables (mozilla) | 53.0% | 54.0% | 350 | 290 | 2,257 | 2,490 |
+| Medical image (mr) | 54.5% | 56.8% | 322 | 249 | 2,978 | 2,878 |
+| Windows DLL (ooffice) | 65.8% | 67.7% | 312 | 231 | 2,287 | 2,488 |
+| Polish PDF (reymont) | 42.1% | 49.2% | 216 | 219 | 2,604 | 2,261 |
+| Star catalogue (sao) | 91.7% | 94.6% | 250 | 153 | 2,959 | 3,303 |
+| Dictionary text (webster) | 44.5% | 50.6% | 236 | 211 | 2,827 | 2,545 |
+| X-ray image (x-ray) | 99.6% | 99.3% | 721 | 581 | 6,483 | 7,825 |

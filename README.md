@@ -27,23 +27,26 @@ Without a dictionary:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| **simdlz** | **51.3%** | **1,106** | **8,418** | **424** | **2,759** |
-| LZ4 1.10 -1 | 53.2% | 916 | 4,990 | 433 | 2,630 |
-| ZXC 1.1 -3 | 58.9% | 785 | 11,471 | 301 | 3,593 |
-| zstd 1.6 -1 | 38.6% | 441 | 1,054 | 161 | 417 |
+| **simdlz** | **51.3%** | **1,111** | **8,281** | **478** | **3,087** |
+| LZ4 1.10 -1 | 53.2% | 918 | 5,074 | 480 | 2,822 |
+| ZXC 1.1 -3 | 58.9% | 789 | 11,555 | 343 | 3,991 |
+| zstd 1.6 -1 | 38.6% | 445 | 1,063 | 183 | 473 |
 
 With a 64 KiB dictionary, not counted in the size:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| **simdlz** | **36.1%** | **827** | **8,715** | **339** | **3,080** |
-| LZ4 1.10 -1 | 39.7% | 619 | 5,371 | 283 | 2,763 |
-| ZXC 1.1 -3 | 39.0% | 214 | 8,393 | 81 | 2,487 |
-| zstd 1.6 -1 | 29.1% | 491 | 919 | 175 | 566 |
+| **simdlz** | **36.1%** | **833** | **8,783** | **381** | **3,459** |
+| LZ4 1.10 -1 | 39.7% | 626 | 5,378 | 316 | 3,129 |
+| ZXC 1.1 -3 | 39.0% | 216 | 8,613 | 93 | 2,768 |
+| zstd 1.6 -1 | 29.1% | 494 | 1,123 | 200 | 645 |
 
 - With a dictionary, `simdlz` and LZ4 decode in place, directly behind the dictionary. zstd and ZXC do not.
-- LZ4 compresses 64 KiB blocks 8 to 10% faster with a dictionary, and is up to 4% ahead in some Intel cases without.
+- On these six data sets, LZ4 compresses 64 KiB blocks without a dictionary 4% faster on the Intel laptop. It is
+  not more than 3% ahead in any other average.
 - Both machines were shared with other work, so expect some noise. AVX2 has not been measured.
+- Results on seven files not used for tuning are in
+  [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#seven-more-files).
 - Method, other block sizes and each data set: [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md)
 
 ## Installation
