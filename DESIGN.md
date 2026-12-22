@@ -179,7 +179,7 @@ Pro, for 4 KiB blocks. There is no such measurement for SSE4.2.
 
 | Object | Holds | Size |
 |---|---|---|
-| `Compressor` | Hash table of 2, 8 or 16 KiB (§11), and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 125,802 bytes for 64 KiB blocks |
+| `Compressor` | Hash table of 2, 8 or 16 KiB, a 64 KiB working copy of a dictionary's index (§11), and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 191,338 bytes for 64 KiB blocks |
 | `EncoderDict` | Dictionary bytes, and a match index of 64 KiB | 131,135 bytes for a 65,535-byte dictionary |
 | `Dict` | Dictionary bytes | The dictionary's length |
 | `Decompressor` | Buffer for run-length encoded literals | Empty until needed, then about the length of the largest block |
@@ -187,6 +187,11 @@ Pro, for 4 KiB blocks. There is no such measurement for SSE4.2.
 
 These are the values of `memory_bytes()` after `reserve`. `DictDecompressor` includes the buffer for run-length encoded
 literals.
+
+**The working copy of the index** is only for blocks above 16 KiB with a dictionary. Without `reserve`, a `Compressor`
+allocates it for the first such block. `reserve` does not know whether a dictionary will be used, so it allocates the
+copy whenever the size it is given is above 16 KiB. A `Compressor` that never sees such a block and is not reserved for
+one does without it: 125,802 bytes for 64 KiB blocks.
 
 **`DictDecompressor` copies the dictionary.** The decoder is fastest when the dictionary sits directly before the
 output in memory, because a match can then be copied without checking which of the two it starts in. Each context
@@ -293,16 +298,26 @@ piece of variable size, so the position of the next token depends on the lengths
 and offsets are in groups of a fixed size behind the literals and the extras. The next group is always at a known
 position, and the four tokens of a group can be loaded together.
 
-**Finding matches.** The encoder makes one pass over the block, in one of two loops. Without a dictionary, it hashes 5
-bytes at each position and looks in a table of earlier positions in the block. With a dictionary, it also looks in the
-dictionary's index, by a hash of 6 bytes, and takes the longer of the two matches; one multiplication gives both hashes.
-Index entries hold 16 more bits of the hash, so most false candidates are rejected without reading the dictionary. After
+**Finding matches.** The encoder makes one pass over the block, in one of three loops:
+
+- Without a dictionary, it hashes 5 bytes at each position and looks in a table of earlier positions in the block.
+- With a dictionary and a block of up to 16 KiB, it also looks in the dictionary's index, by a hash of 6 bytes, and
+  takes the longer of the two matches. One multiplication gives both hashes.
+- With a dictionary and a larger block, it copies the index first and looks only in the copy. Positions in the block are
+  entered there too, and replace those of the dictionary.
+
+Index entries hold 16 more bits of the hash, so most false candidates are rejected without reading the bytes. After
 repeated misses the encoder starts to skip positions, which keeps it fast on data that does not compress. It skips
 sooner without a dictionary.
 
+**Why large blocks use a copy.** One lookup at each position is faster than two, but the copy takes time for every
+block, which only a large one makes up for. Offsets are at most 65,535, so the part of a large dictionary that is in
+reach also shrinks along the block, and a separate lookup finds less there. The price is a slightly larger result,
+because a position in the block can replace one in the dictionary that would have given a longer match.
+
 **Small state.** The table for positions in the block is cleared for every block, so it is small for short ones: 1,024
 entries of 2 bytes for blocks of up to 1 KiB, 4,096 up to 4 KiB, and 8,192 above. The dictionary index is read-only and
-shared by all threads.
+shared by all threads; the working copy belongs to the `Compressor`.
 
 **Short distances.** Matches may start at any distance from 1, so a run or a short repeating pattern becomes one match.
 The decoder builds the pattern in a register before it copies.
