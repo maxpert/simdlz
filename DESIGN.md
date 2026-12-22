@@ -132,20 +132,26 @@ passes. Each one compresses and then decompresses all blocks with each codec in 
 every time. One extra pass comes first and is discarded, and each figure is the median of the others. Everything runs on
 one thread.
 
-**Codecs.** Dictionaries hold at most 65,535 bytes.
+**Codecs.** Each library is called in the fastest way we found. Dictionaries hold at most 65,535 bytes, except that the
+one for LZ4 has 65,536, because LZ4 has a faster loop for exactly that size.
 
 | Rows | Library calls | Dictionary |
 |---|---|---|
 | `simdlz` | `Compressor`, `Decompressor::decompress_block_into` | none |
 | `simdlz+dict` | `Compressor`, `DictDecompressor::decompress_block_ref` | simdlz's trainer |
-| `lz4` | `LZ4_compress_fast_extState`, `LZ4_decompress_safe` | none |
-| `lz4+dict` | The stream interface with an attached dictionary; `LZ4_decompress_safe_usingDict`, writing directly behind a copy of the dictionary | The content of one from zstd's builder, since LZ4 has no trainer |
-| `zstd`, `zstd+dict` | Contexts that are reused, one frame per block, without the content size and dictionary ID | zstd's builder |
-| `zxc`, `zxc+dict` | The block interface, without checksums | ZXC's trainer |
+| `lz4` | `LZ4_compress_fast_extState`, or `LZ4_compress_fast_extState_fastReset` for blocks of up to 1 KiB; `LZ4_decompress_safe` | none |
+| `lz4+dict` | `LZ4_loadDictSlow` once; then, for each block, `LZ4_compress_fast_continue` with a copy of that stream, on a copy of the block directly behind the dictionary; `LZ4_decompress_safe_usingDict` | The content of one from zstd's builder, since LZ4 has no trainer |
+| `zstd` | Contexts that are reused, one frame per block, without the content size and dictionary ID | none |
+| `zstd+dict` | The same, with the dictionary loaded once; `ZSTD_decompress_usingDDict` with a dictionary made by `ZSTD_createDDict_byReference` | zstd's builder |
+| `zxc`, `zxc+dict` | The block interface, without checksums | none; ZXC's trainer |
 
-**Where the output goes.** `simdlz+dict` and `lz4+dict` write each block directly behind a copy of the dictionary, which
-is the fastest layout for both (§6), and the time does not include copying it anywhere else. Every other row,
-`zstd+dict` and `zxc+dict` included, writes to a separate output buffer.
+**Where the output goes.** `simdlz+dict`, `lz4+dict` and `zstd+dict` write each block directly behind a copy of the
+dictionary, which is the fastest layout for all three (§6), and the time does not include copying it anywhere else.
+Every other row writes to a separate output buffer. `zxc+dict` does too, but ZXC first decodes into a buffer of its own
+and then copies the block, and it has no call that avoids this.
+
+**Copies when compressing.** The time of `lz4+dict` includes copying the 16 KiB hash table and the block. This is faster
+than `LZ4_attach_dictionary`, which avoids both copies but has to look in two tables.
 
 ## 5. Instruction sets
 
