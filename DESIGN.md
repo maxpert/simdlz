@@ -1,8 +1,8 @@
 # simdlz design
 
-This document explains how simdlz works and why it is built this way. It is meant for contributors and for users who
-want to know what the crate guarantees. The [README](README.md) shows how to use the crate, and
-[FORMAT.md](FORMAT.md) specifies the bytes it writes.
+This document describes what simdlz guarantees, how the code is organised and why the main choices were made. It is
+meant for contributors and for users who want to know more than the API documentation says. The [README](README.md)
+shows how to use the crate, and [FORMAT.md](FORMAT.md) specifies the bytes it writes.
 
 1. [Scope](#1-scope)
 2. [Public API](#2-public-api)
@@ -25,8 +25,8 @@ The following are out of scope for 0.1:
 
 - blocks over 65,536 bytes, and matches that cross a block boundary;
 - streaming. The frame header holds the content size, so a streaming encoder needs a new frame version;
-- entropy coding, and the ZXC block types that use it;
-- byte compatibility with ZXC, LZ4 or any other format;
+- entropy coding, which makes blocks smaller but slower to decompress;
+- compatibility with the formats of LZ4, zstd, ZXC or any other library;
 - `no_std`, big-endian targets, AVX-512 and SVE.
 
 ## 2. Public API
@@ -57,10 +57,11 @@ it, and reserve the memory they need. `DictDecompressor::decompress_block_ref` r
 own buffer and so avoids a copy.
 
 **The caller supplies both lengths.** A block stores neither its compressed nor its decompressed length, because
-containers usually know them already. Passing a wrong one is an error.
+containers usually know them already. A wrong decompressed length is always an error. A wrong compressed length is
+caught by the one-byte check of the header, except by chance.
 
-**Buffer sizes.** The functions return the following values today. Call them instead of relying on the numbers, which
-may change.
+**Buffer sizes.** These are the values in this version. Call the functions instead of relying on the numbers, which may
+change.
 
 | Function | Value | Meaning |
 |---|---|---|
@@ -75,8 +76,6 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 
 ## 3. Guarantees
 
-The tests refer to these guarantees by number.
-
 | # | Guarantee | Details |
 |---|---|---|
 | G1 | **No panics** | No public call panics, for any arguments and any input. Invalid sizes, parameters and data are returned as errors |
@@ -86,12 +85,12 @@ The tests refer to these guarantees by number.
 | G5 | **Compatible decoding** | Every release decodes every version 1 block and frame written by an earlier release. This starts with 0.1.0 (§10) |
 | G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, except that `_append` may grow the caller's `Vec` |
 | G7 | **Decoding is not an integrity check** | A damaged block can decode to wrong bytes without an error. Use the frame's checksum, or your own |
-| G8 | **Documented `unsafe`** | `unsafe` code is limited to the encoder, the decoder, the SIMD kernels and the code that calls them. Every `unsafe` block has a `// SAFETY:` comment |
+| G8 | **Documented `unsafe`** | `unsafe` code is limited to the encoder, the decoder, the dictionary index, the SIMD kernels and the code that calls them. Training and the frame have none. Every `unsafe` block has a `// SAFETY:` comment |
 
 ## 4. Benchmarks
 
-`simdlz-bench` compares simdlz with three C libraries: LZ4 1.10 at level 1, zstd at level 1 and ZXC at level 3, each
-writing its own format. It uses only the public API of simdlz. It needs a C compiler and is not published.
+`simdlz-bench` compares simdlz with three C libraries: LZ4 1.10 at level 1, zstd 1.6 at level 1 and ZXC 1.1 at level 3,
+each writing its own format. It uses only the public API of simdlz. Building it needs a C compiler.
 
 **Data.** It reads six files from the directory named by `SIMDLZ_DATA`:
 
@@ -114,15 +113,16 @@ SIMDLZ_DATA=data cargo run -p simdlz-bench --release                  # 4 KiB bl
 SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block size, passes
 ```
 
-The workspace's release profile uses fat LTO and one codegen unit. For each data set and codec, and then as a geometric
-mean over the data sets, it prints the compressed size as a fraction of the input and the speed of compression and
-decompression in MB/s. The figures in [BENCHMARKS.md](BENCHMARKS.md) come from one run of each block size on each
+For each data set and codec, and then as a geometric mean over the data sets, the benchmark prints the compressed size
+as a fraction of the input and the speed of compression and decompression in MB/s. The workspace's release profile uses
+fat LTO and one codegen unit. The figures in [BENCHMARKS.md](BENCHMARKS.md) come from one run of each block size on each
 machine, with 31 passes for 4 KiB blocks and 11 for 1, 16 and 64 KiB.
 
 **Method.** Of the first 8 MiB of each file, 4 MiB train the dictionaries and the rest is the test data, cut into
 independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
 passes. Each one compresses and then decompresses all blocks with each codec in turn, starting with a different codec
-every time. The first pass is discarded, and each figure is the median of the others. Everything runs on one thread.
+every time. One extra pass comes first and is discarded, and each figure is the median of the others. Everything runs on
+one thread.
 
 **Codecs.** Dictionaries hold at most 65,535 bytes.
 
@@ -135,10 +135,9 @@ every time. The first pass is discarded, and each figure is the median of the ot
 | `zstd`, `zstd+dict` | Contexts that are reused, one frame per block, without the content size and dictionary ID | zstd's builder |
 | `zxc`, `zxc+dict` | The block interface, without checksums | ZXC's trainer |
 
-**With a dictionary, both decode in place.** `simdlz+dict` and `lz4+dict` write each block directly behind a copy of the
-dictionary and do not copy it out. This is the layout that `lz4.h` recommends for speed and the one that
-`DictDecompressor` keeps (§6). A caller who needs the bytes elsewhere pays for a copy with either. Every other row writes
-to the caller's buffer.
+**Where the output goes.** `simdlz+dict` and `lz4+dict` write each block directly behind a copy of the dictionary, which
+is the fastest layout for both (§6), and the time does not include copying it anywhere else. Every other row,
+`zstd+dict` and `zxc+dict` included, writes to a separate output buffer.
 
 ## 5. Instruction sets
 
@@ -157,19 +156,19 @@ as a 32-byte copy or a comparison of two byte strings. The code is compiled once
 features enabled, so the primitives are inlined. A context calls it through one function pointer per block.
 
 **The scalar code defines the output.** All levels make the same decisions, so they write the same bytes. A few loops
-are arranged differently on AArch64 and x86-64, because the compiler does better with one form or the other; this does
-not affect the output either.
+are arranged differently on AArch64 and x86-64, because the compiler produces faster code for one form or the other.
+This does not affect the output.
 
 **Testing.** CI runs the test suite on x86-64 Linux with AVX2, AArch64 Linux and AArch64 macOS, and most of it on 32-bit
 x86 Linux, which uses the scalar code. The tests compare every level that the CPU supports with the scalar code.
 
-**Measured speed.** NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy Bridge) have been measured against LZ4; the
-[BENCHMARKS.md](BENCHMARKS.md) has the results. The speed of the AVX2 kernels has not been measured.
+**Measured speed.** [BENCHMARKS.md](BENCHMARKS.md) has results for NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy
+Bridge). The speed of the AVX2 kernels has not been measured.
 
 **What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle adds
 the extras of a group to its four tokens and so gives eight lengths (§11). Elsewhere, most of the speed comes from the
-algorithm and the memory layout. This is the speed of the NEON level relative to the scalar code on an Apple M3 Pro, for
-4 KiB blocks. SSE4.2 has not been compared with the scalar code in the current block format.
+algorithm and the memory layout. The table gives the speed of the NEON level relative to the scalar code on an Apple M3
+Pro, for 4 KiB blocks. There is no such measurement for SSE4.2.
 
 | | Compression | Decompression |
 |---|---|---|
@@ -243,30 +242,24 @@ so damaged or hostile data results in an error and cannot make the encoder read 
 | `simdlz/src/simd/` | Primitives for each instruction set, detection and dispatch |
 | `simdlz/src/frame.rs` | Frame format (feature `frame`) |
 | `simdlz/tests/` | Integration tests and [golden vectors](simdlz/tests/golden/README.md) |
-| `simdlz-bench/` | Benchmarks; not published |
-| `tools/golden-gen/` | Generator for the golden vectors, which it takes from the crate and checks with the model decoder; not published |
+| `simdlz-bench/` | Benchmarks (§4) |
+| `tools/golden-gen/` | Generator for the golden vectors |
 
-The crate depends only on `xxhash-rust`, for the checksums of frames and saved encoder dictionaries. The C libraries
-are dependencies of `simdlz-bench` alone.
+Only `simdlz` is published. It depends on `xxhash-rust` alone, for the hashes in frames and saved encoder dictionaries.
+The C libraries are dependencies of `simdlz-bench`.
 
 The tests cover:
 
 - round trips, and golden vectors that pin the format and the encoder's output;
-- identical results on every instruction set;
+- identical results on every instruction set that the CPU supports;
 - truncated and corrupted input to every decoder, with guard bytes around the output;
-- a comparison of the decoders with a simple model decoder;
+- agreement with a model decoder, a slow and simple one written from FORMAT.md that shares no code with the crate;
 - memory use, buffer sizes and the public API.
 
-```sh
-cargo test -p simdlz --release --features frame
-```
+Some tests need access to internals, which the compiler flag `--cfg simdlz_internal` exposes. It is a flag and not a
+Cargo feature so that a dependent crate cannot turn it on. What it exposes is not covered by semantic versioning.
 
-Some tests need access to internals, which a compiler flag exposes. It is a flag and not a Cargo feature so that a
-dependent crate cannot turn it on. What it exposes is not covered by semantic versioning.
-
-```sh
-RUSTFLAGS="--cfg simdlz_internal" cargo test -p simdlz --release --features frame
-```
+[CONTRIBUTING.md](CONTRIBUTING.md) has the commands for building and testing.
 
 ## 9. What the caller provides
 
@@ -287,7 +280,7 @@ uncompressed itself, it can avoid that overhead.
 | Block and frame formats | Until 0.1.0 is released, the formats can change without a new version number, and data written by one commit may be unreadable to another. Version 1 is frozen from that release on. Any change to the bytes gets a new block tag or frame version, which older decoders reject |
 | Encoder output | May change between releases, and the [changelog](CHANGELOG.md) says when it does. The new output is still valid version 1 data |
 | Saved encoder dictionaries | They have their own version. A release either loads an older version or returns an error. The dictionary bytes can be recovered from any version |
-| Minimum Rust version | 1.95, raised only in a minor release. The decoder uses `core::hint::cold_path`, which that version stabilised |
+| Minimum Rust version | 1.95, for `core::hint::cold_path`. Raised only in a minor release |
 
 ## 11. Encoder and decoder
 
@@ -314,34 +307,35 @@ shared by all threads.
 **Short distances.** Matches may start at any distance from 1, so a run or a short repeating pattern becomes one match.
 The decoder builds the pattern in a register before it copies.
 
-**Writing the block.** Literals are written as the encoder finds them, directly into the destination if it is large
-enough. Literals with many repeated bytes are run-length encoded when that saves enough space. Offsets take 8, 12 or 16
-bits each, the least that holds every offset of the block. If the result is not smaller than the input, the block is
+**Writing the block.** The encoder writes literals as it finds them, directly into the destination if that is large
+enough. At the end it run-length encodes them if that saves more than a sixteenth of their size. Offsets take 8, 12 or
+16 bits each, the least that holds every offset of the block. If the result is not smaller than the input, the block is
 stored uncompressed.
 
-**Decoding without a dictionary** takes two steps. The first turns the tokens and extras of up to 128 groups (512
-sequences) into lengths and adds them up. One shuffle per group moves the extras to the lengths that need them, so there
-is no branch for each length. The step stops at a group with an extra of more than one byte, and that group is decoded
-one sequence at a time. One comparison of the sums with the room left covers the whole batch. The second step copies.
-All lengths are known by then, so a mispredicted branch in a copy does not hold up the parsing.
+**Decoding without a dictionary** works on batches of up to 128 groups (512 sequences), in two steps:
+
+1. Turn the tokens and extras of the batch into lengths, and add them up. One shuffle per group moves the extras to the
+   lengths that need them, so there is no branch for each length. A group with an extra of more than one byte ends the
+   batch and is decoded one sequence at a time.
+2. Compare the sums with the room left, once for the whole batch, and copy the literals and matches. All lengths are
+   known by then, so a mispredicted branch in a copy does not hold up the parsing.
 
 **Decoding with a dictionary** takes one step. A loop loads the four tokens of a group, then parses and copies its
 sequences one after the other, with a branch for lengths that have extras. One check of the room covers all four
 sequences, unless one of them has extras. Matches in the dictionary and in the block are copied in the same way, because
 the dictionary lies directly before the output (§6).
 
-Both copy in chunks of 16 or 32 bytes, which can run past the end of the data they are meant for. Instead of checking
-each copy, the decoder checks that a batch has enough room behind it. The working room after the output exists for this
-reason. At the end of the literals the over-read lands in the block's other sections; where those are too short, the
-decoder copies exactly.
+**Copying in chunks.** Both decoders copy 16 or 32 bytes at a time, which can run past the end of a literal run or
+match. The checks above therefore include some room for this. After the output it is the working room of the buffer.
+After the literals it is the rest of the block. Where there is too little of either, the decoder copies exactly.
 
 The room after the output depends on the call:
 
 | Room | Used by | Behaviour |
 |---|---|---|
 | Own buffer | `DictDecompressor` with a dictionary | Decodes behind the dictionary in the context's buffer; `decompress_block_into` then copies the result out |
-| Padded | `_append` methods, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination. It never reads memory it has not written, so the memory may be uninitialised |
+| Padded | `Decompressor::decompress_block_append`, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination. It never reads memory it has not written, so the memory may be uninitialised |
 | Exact | Shorter destinations | The same loop while there is room, then exact copies up to the end |
 
 The exact form is slower than the padded one: it takes about 1.5x the time on an Apple M-series CPU, for 4 KiB blocks. A
-`DictDecompressor` bound to an empty dictionary behaves like a `Decompressor`.
+`DictDecompressor` bound to an empty dictionary uses the padded or exact form, like a `Decompressor`.

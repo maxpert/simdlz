@@ -1,5 +1,8 @@
-//! Compression of small blocks: each block of 1 to 65,536 bytes is compressed on its own and can
-//! be decompressed on its own, optionally with a shared dictionary of up to 65,535 bytes.
+//! Compression for small blocks, with optional shared dictionaries.
+//!
+//! Each block holds 1 to 65,536 bytes of input and can be decompressed on its own. The block
+//! format is specified in [FORMAT.md](https://github.com/maxpert/simdlz/blob/main/FORMAT.md). It
+//! is not compatible with LZ4 or any other format.
 //!
 //! ```
 //! let data = b"hello hello hello hello hello hello hello hello hello hello";
@@ -12,22 +15,62 @@
 //! # Ok::<(), simdlz::Error>(())
 //! ```
 //!
-//! - [`block`] has one-call functions, which build a context on every call.
-//! - [`Compressor`] writes blocks; [`Decompressor`] and [`DictDecompressor`] read them, without and
-//!   with a dictionary. Create one per thread and reuse it.
-//! - [`train_encoder_dictionary`] builds a dictionary from samples. [`EncoderDict`] is the form
-//!   for compression and [`Dict`] the form for decompression. Both are immutable and can be shared
-//!   between threads. Keep the dictionary's bytes: its blocks cannot be decompressed without them.
-//! - `frame` (feature `frame`) is a container that stores the length, a checksum and the
-//!   dictionary's identifier.
+//! # Which API to use
 //!
-//! No call panics on any input: a block that is not valid gives an [`Error`]. A damaged block can
-//! still decode to wrong bytes without an error, because blocks have no checksum of their
-//! content. Use the frame's checksum, or your own.
+//! - [`block`]: one-call functions, for a few blocks.
+//! - [`Compressor`] and [`Decompressor`]: for many blocks. They keep their working memory between
+//!   calls. Use one of each per thread.
+//! - [`EncoderDict`] and [`DictDecompressor`]: for blocks that share a dictionary.
+//! - `simdlz::frame` (feature `frame`): for data of any length. A frame stores the lengths and, by
+//!   default, a checksum.
 //!
-//! The fastest instruction set of the CPU (NEON, SSE4.2, AVX2 or portable code) is chosen at run
-//! time; see [`Isa`]. All of them write the same bytes. The block format is specified in
-//! `FORMAT.md`.
+//! # Dictionaries
+//!
+//! A small block has little earlier data to refer back to. A dictionary holds content that is
+//! common to many blocks, and usually makes them smaller. Train it on samples of your data, and
+//! keep its bytes: blocks compressed with a dictionary cannot be decompressed without it.
+//!
+//! ```
+//! use simdlz::{Compressor, Dict, DictDecompressor};
+//!
+//! let records: Vec<String> = (0..2000)
+//!     .map(|i| format!(r#"{{"id":{i},"status":"active","country":"NL","visits":{}}}"#, i % 97))
+//!     .collect();
+//! let samples: Vec<&[u8]> = records.iter().map(|r| r.as_bytes()).collect();
+//!
+//! let encoder_dict = simdlz::train_encoder_dictionary(&samples, 16 * 1024)?;
+//! let mut compressor = Compressor::new();
+//! let mut block = Vec::new();
+//! compressor.compress_block_append(samples[42], Some(&encoder_dict), &mut block)?;
+//! assert!(block.len() < samples[42].len());
+//!
+//! // The decompressing side needs only the bytes of the dictionary.
+//! let dict = Dict::new(encoder_dict.as_bytes())?;
+//! let mut decompressor = DictDecompressor::new(&dict);
+//! let back = decompressor.decompress_block_ref(&block, samples[42].len())?;
+//! assert_eq!(back, samples[42]);
+//! # Ok::<(), simdlz::Error>(())
+//! ```
+//!
+//! # What the caller keeps
+//!
+//! A block does not store its compressed length, its decompressed length or its dictionary. Pass
+//! the decompressor exactly the bytes of the block and the exact decompressed length; a wrong
+//! length is an error.
+//!
+//! Blocks have no checksum of their content. A damaged block, or one that is decompressed with
+//! the wrong dictionary, can give wrong bytes without an error. Use a checksum of your own, or a
+//! frame. Invalid input never causes a panic.
+//!
+//! # Instruction sets
+//!
+//! The best of AVX2, SSE4.2, NEON and portable code is selected at run time; see [`Isa`]. The
+//! compressed bytes are the same with all of them.
+//!
+//! # Features
+//!
+//! - `std` (default): required. The crate does not build without it.
+//! - `frame`: the `simdlz::frame` module.
 #![deny(missing_docs)]
 #![deny(unreachable_pub)]
 
@@ -60,81 +103,121 @@ use simd::Kernels;
 
 // ------------------------------------------------------------------ limits
 
-/// Largest block: `raw_len` is in `1..=MAX_BLOCK_SIZE`.
+/// The largest input of one block, in bytes.
 pub const MAX_BLOCK_SIZE: usize = 65_536;
 
-/// Largest dictionary, in bytes.
+/// The largest dictionary, in bytes.
 pub const MAX_DICT_SIZE: usize = 65_535;
 
-/// The longest block the encoder writes for `raw_len` input bytes: `raw_len + 2` (a block that
-/// would not be shorter is stored raw behind its 2-byte header). A destination of this size
-/// always suffices for [`Compressor::compress_block_into`]. Monotonic; saturates at
-/// `usize::MAX`.
+/// The length of the longest block that `raw_len` bytes of input can compress to.
+///
+/// A destination of this size is always large enough for [`Compressor::compress_block_into`]. The
+/// result is slightly more than `raw_len`, because input that does not get smaller is stored
+/// uncompressed behind a short header.
+///
+/// Saturates at `usize::MAX`.
+///
+/// ```
+/// let data = [7u8; 1000];
+/// let mut dst = vec![0; simdlz::max_compressed_len(data.len())];
+/// let n = simdlz::block::compress_into(&data, &mut dst)?;
+/// let block = &dst[..n];
+/// # assert!(block.len() < 1000);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub const fn max_compressed_len(raw_len: usize) -> usize {
     raw_len.saturating_add(RAW_HEADER)
 }
 
-/// The `dst` capacity at which [`Compressor::compress_block_into`] encodes straight into `dst`
-/// (no internal copy): at least [`max_compressed_len`]`(src_len)`. Monotonic; saturates at
-/// `usize::MAX`.
+/// The destination size at which [`Compressor::compress_block_into`] is fastest for `src_len`
+/// bytes of input.
+///
+/// With at least this many bytes the compressor works directly in the destination. With fewer it
+/// works in its own memory and then copies the block. This is a little more than
+/// [`max_compressed_len`], which is enough for the block to fit.
+///
+/// Saturates at `usize::MAX`.
 pub const fn compressed_buffer_len(src_len: usize) -> usize {
     src_len.saturating_add(DIRECT_ROOM)
 }
 
-/// The `dst` capacity at which the slice decode entries (`decompress_block_into`,
-/// [`block::decompress_into`]) decode a block of `raw_len` bytes straight into `dst` at full
-/// speed: `raw_len` plus the decoder's working room. Any `dst.len() >= raw_len` is accepted;
-/// a shorter one than this takes the exact (slower) path. Monotonic; saturates at `usize::MAX`.
+/// The destination size at which [`Decompressor::decompress_block_into`] is fastest for a block of
+/// `raw_len` decompressed bytes.
+///
+/// It is `raw_len` plus some room that the decompressor may overwrite. A destination of `raw_len`
+/// bytes also works, but takes a slower path. The extra room makes no difference to a
+/// [`DictDecompressor`] with a non-empty dictionary.
+///
+/// Saturates at `usize::MAX`.
+///
+/// ```
+/// use simdlz::{decompressed_buffer_len, Decompressor};
+///
+/// let data = [7u8; 1000];
+/// let block = simdlz::block::compress(&data)?;
+///
+/// let mut dst = vec![0; decompressed_buffer_len(data.len())];
+/// let n = Decompressor::new().decompress_block_into(&block, data.len(), &mut dst)?;
+/// assert_eq!(&dst[..n], data);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub const fn decompressed_buffer_len(raw_len: usize) -> usize {
     raw_len.saturating_add(ZPAD)
 }
 
 // ------------------------------------------------------------------ errors
 
-/// Every error a public call can return. No public call panics.
+/// The errors of this crate.
+///
+/// For damaged data, the variant says which check failed first. Do not rely on getting a
+/// particular one.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// Compress: `src` is empty. Decompress: `raw_len` is 0.
+    /// The input to compress is empty, or `raw_len` is 0. A block holds at least one byte.
     EmptyInput,
-    /// `raw_len > MAX_BLOCK_SIZE`, or a block longer than the format allows.
+    /// The input, `raw_len` or the length to reserve is more than [`MAX_BLOCK_SIZE`], or a block is
+    /// longer than any block of `raw_len` bytes can be.
     InputTooLarge,
-    /// A dictionary longer than [`MAX_DICT_SIZE`].
+    /// A dictionary, or the size requested for one, is more than [`MAX_DICT_SIZE`].
     DictTooLarge,
-    /// Compress: `dst` cannot hold the block. Decompress into a slice: `dst` is shorter than
-    /// `raw_len`.
+    /// The destination is too small: for the block when compressing, or for `raw_len` bytes when
+    /// decompressing.
     OutputTooSmall,
-    /// Bad training parameters or frame options.
+    /// A training parameter or a frame option is out of range.
     InvalidParams,
-    /// The instruction set is not available on this CPU.
+    /// This CPU, or this build, does not support the requested instruction set.
     IsaUnavailable(Isa),
-    /// A header that is cut short or fails its check, or lengths that do not add up.
+    /// The header of a block, a frame or a saved [`EncoderDict`] is cut short or damaged. For a
+    /// block, this is also the usual result of passing too few or too many bytes.
     BadHeader,
-    /// A block tag this version does not define.
+    /// The first byte is not that of a block that this version can read.
     Unsupported,
-    /// Malformed input not covered by a more specific error.
+    /// The data is damaged in a way that no other variant describes.
     Corrupt,
-    /// A match before the start of the dictionary.
+    /// The block refers to data before the start of the dictionary, or before the start of the
+    /// block if there is no dictionary. The block is damaged, or it was compressed with another
+    /// dictionary.
     BadOffset,
-    /// The block does not decode to exactly `raw_len` bytes.
+    /// The block does not decompress to exactly `raw_len` bytes.
     LengthMismatch,
-    /// Frame: the magic bytes are wrong.
+    /// The data is not a frame: it does not start with the magic bytes.
     #[cfg(feature = "frame")]
     BadMagic,
-    /// A format version (of a frame or an encoder-dictionary blob), or a configuration inside
-    /// one, that this release does not read. Carries the version byte.
+    /// A frame or a saved [`EncoderDict`] uses a format that this release cannot read. Holds the
+    /// version number that was found.
     UnsupportedVersion(u8),
-    /// Frame: the frame names a dictionary and none was given.
+    /// The frame was compressed with a dictionary, and none was given.
     #[cfg(feature = "frame")]
     DictRequired,
-    /// Frame: the given dictionary is not the one the frame names.
+    /// The frame was compressed with a dictionary other than the one given.
     #[cfg(feature = "frame")]
     DictMismatch,
-    /// Frame: the content checksum does not match.
+    /// The decompressed content does not match the frame's checksum.
     #[cfg(feature = "frame")]
     ChecksumMismatch,
-    /// Frame: the content is larger than the caller's limit, than the input can hold or than one
-    /// allocation can be.
+    /// The content size stored in the frame is more than the caller's limit, more than a frame of
+    /// this length can hold, or more than can be allocated.
     #[cfg(feature = "frame")]
     LimitExceeded,
 }
@@ -174,33 +257,45 @@ impl std::error::Error for Error {}
 
 // ------------------------------------------------------------------ instruction sets
 
-/// An instruction-set level. Every level produces the same bytes.
+/// An instruction set.
+///
+/// `new` selects the best one that the CPU supports, so most programs do not need this type. Use it
+/// with the `with_isa` constructors, for example to test or measure one instruction set. The
+/// compressed bytes do not depend on the choice.
+///
+/// ```
+/// use simdlz::{Compressor, Isa};
+///
+/// let compressor = Compressor::with_isa(Isa::Scalar)?;
+/// assert_eq!(compressor.isa().name(), "scalar");
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isa {
-    /// Portable code; defines the bytes.
+    /// Portable code without SIMD instructions. Always available.
     Scalar,
-    /// AArch64 Advanced SIMD.
+    /// NEON, on 64-bit ARM.
     Neon,
-    /// x86-64-v2 (SSE4.2, POPCNT).
+    /// SSE4.2 and POPCNT, on x86-64.
     Sse42,
-    /// x86-64-v3 (AVX2, BMI1, BMI2, LZCNT).
+    /// AVX2, BMI1, BMI2 and LZCNT, on x86-64.
     Avx2,
 }
 
 impl Isa {
-    /// The best level available on this CPU (AVX2, SSE4.2, NEON, scalar).
+    /// Returns the best instruction set that this CPU supports.
     pub fn detect() -> Isa {
         [Isa::Avx2, Isa::Sse42, Isa::Neon]
             .into_iter()
             .find(|i| i.is_available())
             .unwrap_or(Isa::Scalar)
     }
-    /// Whether this CPU can run the level.
+    /// Returns whether this CPU, and this build of the crate, support the instruction set.
     pub fn is_available(self) -> bool {
         simd::is_available(self)
     }
-    /// `"scalar"`, `"neon"`, `"sse4.2"` or `"avx2"`.
+    /// Returns the name: `"scalar"`, `"neon"`, `"sse4.2"` or `"avx2"`.
     pub fn name(self) -> &'static str {
         match self {
             Isa::Scalar => "scalar",
@@ -211,38 +306,77 @@ impl Isa {
     }
 }
 
-/// Encoder configuration, set with [`Compressor::with_level`]. One configuration in 0.1.
+/// The compression level, set with [`Compressor::with_level`]. There is only one so far.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Level {
-    /// The default configuration.
+    /// The default level.
     #[default]
     Default,
 }
 
 // ------------------------------------------------------------------ dictionaries
 
-/// Trains a dictionary of at most `max_size` (1..=[`MAX_DICT_SIZE`]) bytes from `samples`,
-/// with the default [`TrainParams`]. The samples are used concatenated in order.
+/// Trains a dictionary of at most `max_size` bytes on `samples`.
+///
+/// The samples should look like the data to compress: typical blocks, records or messages. They are
+/// copied into one buffer in the order given. The dictionary is made of pieces of them, and can be
+/// shorter than `max_size`. If the samples are not much longer than one segment
+/// ([`TrainParams::segment`]) in total, the dictionary is simply the start of them.
+///
+/// To compress, pass the result to [`EncoderDict::new`]. [`train_encoder_dictionary`] does both
+/// steps and usually gives slightly smaller blocks.
+///
+/// # Errors
+///
+/// [`Error::InvalidParams`] if `max_size` is 0, and [`Error::DictTooLarge`] if it is more than
+/// [`MAX_DICT_SIZE`].
+///
+/// ```
+/// let samples: Vec<Vec<u8>> = (0..500)
+///     .map(|i| format!("user={i} action=login result=ok\n").into_bytes())
+///     .collect();
+/// let samples: Vec<&[u8]> = samples.iter().map(|s| &s[..]).collect();
+///
+/// let dictionary = simdlz::train_dictionary(&samples, 4096)?;
+/// assert!(!dictionary.is_empty() && dictionary.len() <= 4096);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub fn train_dictionary(samples: &[&[u8]], max_size: usize) -> Result<Vec<u8>, Error> {
     train_dictionary_with(samples, &TrainParams::new(max_size)?)
 }
 
-/// Trains a dictionary with explicit parameters.
+/// Like [`train_dictionary`], with the given parameters.
+///
+/// # Errors
+///
+/// None at present: [`TrainParams`] checks the parameters when they are set.
 pub fn train_dictionary_with(samples: &[&[u8]], params: &TrainParams) -> Result<Vec<u8>, Error> {
     Ok(train::train(&train::concat(samples), params))
 }
 
-/// Trains a dictionary (as [`train_dictionary`]) and builds its encoder index by replaying
-/// `samples` over it. The result encodes data like the samples better than [`EncoderDict::new`]
-/// of the same bytes; its [`EncoderDict::as_bytes`] is the dictionary a decoder needs, and
-/// [`EncoderDict::to_bytes`] saves the index with it.
+/// Trains a dictionary on `samples`, as [`train_dictionary`] does, and prepares it for compression.
+///
+/// The samples are also used to choose which parts of the dictionary the compressor will find. For
+/// data like the samples, this usually gives slightly smaller blocks than [`EncoderDict::new`] with
+/// the same bytes.
+///
+/// Store the bytes from [`EncoderDict::as_bytes`]: they are needed to decompress. To use the
+/// result again without the samples, save it with [`EncoderDict::to_bytes`].
+///
+/// # Errors
+///
+/// [`Error::InvalidParams`] if `max_size` is 0, and [`Error::DictTooLarge`] if it is more than
+/// [`MAX_DICT_SIZE`].
 pub fn train_encoder_dictionary(samples: &[&[u8]], max_size: usize) -> Result<EncoderDict, Error> {
     train_encoder_dictionary_on(Kernels::detect(), samples, &TrainParams::new(max_size)?)
 }
 
-/// [`train_encoder_dictionary`] with explicit parameters: the encoder dictionary of
-/// [`train_dictionary_with`]`(samples, params)`.
+/// Like [`train_encoder_dictionary`], with the given parameters.
+///
+/// # Errors
+///
+/// None at present: [`TrainParams`] checks the parameters when they are set.
 pub fn train_encoder_dictionary_with(
     samples: &[&[u8]],
     params: &TrainParams,
@@ -262,8 +396,25 @@ fn train_encoder_dictionary_on(
 
 // ------------------------------------------------------------------ contexts
 
-/// Compression context: one per thread, reusable. Holds scratch for the largest block seen or
-/// reserved.
+/// Compresses blocks, with or without a dictionary.
+///
+/// It keeps its working memory between calls, so reuse one for many blocks. The memory grows to fit
+/// the largest block so far. A block does not depend on the blocks before it.
+///
+/// ```
+/// use simdlz::Compressor;
+///
+/// let blocks = [vec![1u8; 4096], vec![2u8; 4096]];
+///
+/// let mut compressor = Compressor::new();
+/// let mut out = Vec::new();
+/// let mut lengths = Vec::new();
+/// for block in &blocks {
+///     lengths.push(compressor.compress_block_append(block, None, &mut out)?);
+/// }
+/// assert_eq!(out.len(), lengths.iter().sum::<usize>());
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub struct Compressor {
     k: &'static Kernels,
     s: EncScratch,
@@ -271,16 +422,21 @@ pub struct Compressor {
 }
 
 impl Compressor {
-    /// A context on [`Isa::detect`].
+    /// Creates a compressor that uses the best instruction set of this CPU. Allocates nothing until
+    /// the first block, or [`Compressor::reserve`].
     #[allow(clippy::new_without_default)]
     pub fn new() -> Compressor {
         Compressor::on(Kernels::detect())
     }
-    /// A context on `isa`; `Err(IsaUnavailable)` if this CPU cannot run it.
+    /// Creates a compressor that uses `isa`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IsaUnavailable`] if `isa` is not available.
     pub fn with_isa(isa: Isa) -> Result<Compressor, Error> {
         Ok(Compressor::on(Kernels::for_isa(isa)?))
     }
-    /// The context with the encoder configuration `level` (builder; the ISA is kept).
+    /// Sets the compression level.
     pub fn with_level(mut self, level: Level) -> Compressor {
         self.level = level;
         self
@@ -292,8 +448,13 @@ impl Compressor {
             level: Level::Default,
         }
     }
-    /// Preallocates scratch for blocks of up to `max_raw_len` bytes: later calls within it do
-    /// not allocate.
+    /// Allocates the working memory for blocks of up to `max_raw_len` bytes of input. Later calls
+    /// for such blocks allocate nothing, except to grow the output of
+    /// [`Compressor::compress_block_append`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE`].
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
         if max_raw_len > MAX_BLOCK_SIZE {
             return Err(Error::InputTooLarge);
@@ -301,10 +462,28 @@ impl Compressor {
         self.s.reserve(max_raw_len);
         Ok(())
     }
-    /// Writes one block to `dst[..n]` and returns `n`. Bytes of `dst` past `n` are unspecified.
-    /// A `dst` of [`max_compressed_len`]`(src.len())` bytes always suffices; a smaller one works
-    /// if the block fits (`Err(OutputTooSmall)` if not). With [`compressed_buffer_len`]`(src.len())`
-    /// bytes or more, the encoder works in `dst` directly and saves one internal copy.
+    /// Compresses `src` into one block at the start of `dst`, and returns the length of the block.
+    ///
+    /// [`max_compressed_len`]`(src.len())` bytes are always enough for `dst`. A smaller `dst` works
+    /// if the block fits. [`compressed_buffer_len`]`(src.len())` bytes avoid an internal copy. The
+    /// bytes of `dst` after the block, and all of `dst` after an error, are unspecified.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptyInput`] if `src` is empty.
+    /// - [`Error::InputTooLarge`] if `src` is longer than [`MAX_BLOCK_SIZE`].
+    /// - [`Error::OutputTooSmall`] if the block does not fit in `dst`.
+    ///
+    /// ```
+    /// use simdlz::{compressed_buffer_len, Compressor};
+    ///
+    /// let data = b"abcdefgh".repeat(100);
+    /// let mut dst = vec![0; compressed_buffer_len(data.len())];
+    /// let n = Compressor::new().compress_block_into(&data, None, &mut dst)?;
+    ///
+    /// assert_eq!(simdlz::block::decompress(&dst[..n], data.len())?, data);
+    /// # Ok::<(), simdlz::Error>(())
+    /// ```
     pub fn compress_block_into(
         &mut self,
         src: &[u8],
@@ -341,8 +520,14 @@ impl Compressor {
             }
         }
     }
-    /// Appends one block to `out` (never clears it) and returns its length. On error `out` is
-    /// unchanged.
+    /// Compresses `src` into one block, appends it to `out` and returns the length of the block.
+    ///
+    /// The existing contents of `out` are kept. After an error they are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptyInput`] if `src` is empty.
+    /// - [`Error::InputTooLarge`] if `src` is longer than [`MAX_BLOCK_SIZE`].
     pub fn compress_block_append(
         &mut self,
         src: &[u8],
@@ -361,11 +546,11 @@ impl Compressor {
         unsafe { out.set_len(len + k) };
         Ok(k)
     }
-    /// The context's instruction set.
+    /// Returns the instruction set in use.
     pub fn isa(&self) -> Isa {
         self.k.isa
     }
-    /// Heap bytes held.
+    /// Returns the heap memory in use, in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.s.bytes()
     }
@@ -433,14 +618,30 @@ fn dec_slice<P: PathSink>(
     unsafe { (k.dec_plain)(rle, src, n, dst.as_mut_ptr(), cap) }
 }
 
-/// Decompression context for blocks without a dictionary.
+/// Decompresses blocks that were compressed without a dictionary.
+///
+/// Reuse one for many blocks: it keeps its working memory between calls. For blocks compressed with
+/// a dictionary, use [`DictDecompressor`].
+///
+/// ```
+/// use simdlz::Decompressor;
+///
+/// let data = b"abcdefgh".repeat(100);
+/// let block = simdlz::block::compress(&data)?;
+///
+/// let mut decompressor = Decompressor::new();
+/// let mut out = Vec::new();
+/// decompressor.decompress_block_append(&block, data.len(), &mut out)?;
+/// assert_eq!(out, data);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub struct Decompressor {
     k: &'static Kernels,
     rle: Vec<u8>,
 }
 
 impl Decompressor {
-    /// A context on [`Isa::detect`].
+    /// Creates a decompressor that uses the best instruction set of this CPU.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Decompressor {
         Decompressor {
@@ -448,15 +649,24 @@ impl Decompressor {
             rle: Vec::new(),
         }
     }
-    /// A context on `isa`; `Err(IsaUnavailable)` if this CPU cannot run it.
+    /// Creates a decompressor that uses `isa`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IsaUnavailable`] if `isa` is not available.
     pub fn with_isa(isa: Isa) -> Result<Decompressor, Error> {
         Ok(Decompressor {
             k: Kernels::for_isa(isa)?,
             rle: Vec::new(),
         })
     }
-    /// Preallocates scratch for blocks of up to `max_raw_len` bytes:
-    /// [`Decompressor::decompress_block_into`] within it does not allocate.
+    /// Allocates the working memory for blocks of up to `max_raw_len` decompressed bytes. Later
+    /// calls for such blocks allocate nothing, except to grow the output of
+    /// [`Decompressor::decompress_block_append`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE`].
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
         if max_raw_len > MAX_BLOCK_SIZE {
             return Err(Error::InputTooLarge);
@@ -464,11 +674,19 @@ impl Decompressor {
         reserve_rle(&mut self.rle, max_raw_len);
         Ok(())
     }
-    /// Decodes a block of exactly `raw_len` bytes into `dst[..raw_len]` and returns `raw_len`.
-    /// `dst.len()` must be at least `raw_len` (`Err(OutputTooSmall)` if not); with
-    /// [`decompressed_buffer_len`]`(raw_len)` bytes the decode runs straight in `dst` at full
-    /// speed. Bytes of `dst` past `raw_len`, and all of `dst` on error, are unspecified. Never
-    /// writes outside `dst`.
+    /// Decompresses the block `src` into `dst[..raw_len]` and returns `raw_len`.
+    ///
+    /// `src` must be exactly one block, and `raw_len` its exact decompressed length. `dst` needs at
+    /// least `raw_len` bytes; with [`decompressed_buffer_len`]`(raw_len)` bytes, decompression is
+    /// fastest. The bytes of `dst` after `raw_len`, and all of `dst` after an error, are
+    /// unspecified.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptyInput`] if `raw_len` is 0, and [`Error::InputTooLarge`] if it is more than
+    ///   [`MAX_BLOCK_SIZE`].
+    /// - [`Error::OutputTooSmall`] if `dst` is shorter than `raw_len`.
+    /// - Another [`Error`] if `src` is not a valid block of `raw_len` bytes.
     #[inline]
     pub fn decompress_block_into(
         &mut self,
@@ -491,8 +709,17 @@ impl Decompressor {
         dec_slice(self.k, &mut self.rle, src, raw_len, dst, path)?;
         Ok(raw_len)
     }
-    /// Appends exactly `raw_len` decoded bytes to `out`. On error `out.len()` and its contents
-    /// are unchanged (its capacity may grow).
+    /// Decompresses the block `src` and appends its `raw_len` bytes to `out`.
+    ///
+    /// `src` must be exactly one block, and `raw_len` its exact decompressed length. The existing
+    /// contents of `out` are kept. After an error they are unchanged, but the capacity may have
+    /// grown.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptyInput`] if `raw_len` is 0, and [`Error::InputTooLarge`] if it is more than
+    ///   [`MAX_BLOCK_SIZE`].
+    /// - Another [`Error`] if `src` is not a valid block of `raw_len` bytes.
     pub fn decompress_block_append(
         &mut self,
         src: &[u8],
@@ -512,15 +739,16 @@ impl Decompressor {
         unsafe { out.set_len(len + raw_len) };
         Ok(())
     }
-    /// Binds this context to a dictionary (one copy of it).
+    /// Turns this decompressor into one for blocks compressed with `dict`. It keeps the instruction
+    /// set, and copies the dictionary.
     pub fn with_dict(self, dict: &Dict) -> DictDecompressor {
         DictDecompressor::on(self.k, self.rle, dict.as_bytes())
     }
-    /// The context's instruction set.
+    /// Returns the instruction set in use.
     pub fn isa(&self) -> Isa {
         self.k.isa
     }
-    /// Heap bytes held.
+    /// Returns the heap memory in use, in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.rle.capacity()
     }
@@ -534,7 +762,28 @@ const LINE: usize = 64;
 /// slower on Apple M-series cores).
 const BLOCK_LINE_OFFSET: usize = 32;
 
-/// Decompression context bound to one dictionary; owns `[dictionary | block | working room]`.
+/// Decompresses blocks that were compressed with a dictionary.
+///
+/// It holds a copy of one dictionary, which [`DictDecompressor::rebind`] replaces. Reuse one for
+/// many blocks. Blocks compressed without a dictionary decompress correctly too.
+///
+/// A block does not record its dictionary. With the wrong one, the result can be wrong bytes
+/// without an error.
+///
+/// ```
+/// use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict};
+///
+/// let dictionary = b"the quick brown fox jumps over the lazy dog";
+/// let data = b"the lazy dog jumps over the quick brown fox";
+///
+/// let mut block = Vec::new();
+/// let encoder_dict = EncoderDict::new(dictionary)?;
+/// Compressor::new().compress_block_append(data, Some(&encoder_dict), &mut block)?;
+///
+/// let mut decompressor = DictDecompressor::new(&Dict::new(dictionary)?);
+/// assert_eq!(decompressor.decompress_block_ref(&block, data.len())?, data);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub struct DictDecompressor {
     k: &'static Kernels,
     rle: Vec<u8>,
@@ -547,11 +796,17 @@ pub struct DictDecompressor {
 }
 
 impl DictDecompressor {
-    /// A context on [`Isa::detect`] bound to `dict` (one copy of the dictionary).
+    /// Creates a decompressor for blocks compressed with `dict`, using the best instruction set of
+    /// this CPU. Copies the dictionary.
     pub fn new(dict: &Dict) -> DictDecompressor {
         DictDecompressor::on(Kernels::detect(), Vec::new(), dict.as_bytes())
     }
-    /// A context on `isa` bound to `dict`.
+    /// Creates a decompressor for blocks compressed with `dict` that uses `isa`. Copies the
+    /// dictionary.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IsaUnavailable`] if `isa` is not available.
     pub fn with_isa(dict: &Dict, isa: Isa) -> Result<DictDecompressor, Error> {
         Ok(DictDecompressor::on(
             Kernels::for_isa(isa)?,
@@ -602,8 +857,12 @@ impl DictDecompressor {
             self.place(&dict);
         }
     }
-    /// Preallocates the buffer for blocks of up to `max_raw_len` bytes: later calls within it
-    /// do not allocate.
+    /// Allocates the working memory for blocks of up to `max_raw_len` decompressed bytes. Later
+    /// calls for such blocks allocate nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE`].
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
         if max_raw_len > MAX_BLOCK_SIZE {
             return Err(Error::InputTooLarge);
@@ -612,14 +871,26 @@ impl DictDecompressor {
         reserve_rle(&mut self.rle, max_raw_len);
         Ok(())
     }
-    /// Switches to another dictionary: one copy of it. Does not allocate when the buffer holds
-    /// the new dictionary and the largest block reserved, or seen by a dictionary decode.
+    /// Replaces the dictionary with a copy of `dict`.
+    ///
+    /// Allocates only if the current buffer is too small for `dict` together with the largest block
+    /// reserved or decompressed so far.
     pub fn rebind(&mut self, dict: &Dict) {
         self.place(dict.as_bytes());
     }
-    /// Decodes a block of exactly `raw_len` bytes into `dst[..raw_len]` and returns `raw_len`,
-    /// as [`Decompressor::decompress_block_into`] (`dst.len() >= raw_len`; bytes past `raw_len`
-    /// unspecified). Never writes outside `dst`.
+    /// Decompresses the block `src` into `dst[..raw_len]` and returns `raw_len`.
+    ///
+    /// `src` must be exactly one block, and `raw_len` its exact decompressed length. `dst` needs
+    /// `raw_len` bytes. The block is decompressed in internal memory and then copied, unless the
+    /// dictionary is empty; [`DictDecompressor::decompress_block_ref`] avoids the copy. The bytes
+    /// of `dst` after `raw_len`, and all of `dst` after an error, are unspecified.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptyInput`] if `raw_len` is 0, and [`Error::InputTooLarge`] if it is more than
+    ///   [`MAX_BLOCK_SIZE`].
+    /// - [`Error::OutputTooSmall`] if `dst` is shorter than `raw_len`.
+    /// - Another [`Error`] if `src` is not a valid block of `raw_len` bytes.
     #[inline]
     pub fn decompress_block_into(
         &mut self,
@@ -662,8 +933,16 @@ impl DictDecompressor {
         }?;
         Ok(raw_len)
     }
-    /// Decodes into the context's own buffer and lends exactly `raw_len` bytes until the next
-    /// call.
+    /// Decompresses the block `src` in internal memory and returns the `raw_len` bytes, which stay
+    /// valid until the decompressor is used again.
+    ///
+    /// `src` must be exactly one block, and `raw_len` its exact decompressed length.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptyInput`] if `raw_len` is 0, and [`Error::InputTooLarge`] if it is more than
+    ///   [`MAX_BLOCK_SIZE`].
+    /// - Another [`Error`] if `src` is not a valid block of `raw_len` bytes.
     pub fn decompress_block_ref(&mut self, src: &[u8], raw_len: usize) -> Result<&[u8], Error> {
         check_raw_len(raw_len)?;
         self.ensure(raw_len);
@@ -672,11 +951,11 @@ impl DictDecompressor {
         unsafe { (self.k.dec_own_ref)(&mut self.rle, &mut self.buf[lead..], dn, src, raw_len) }?;
         Ok(&self.buf[lead + dn..lead + dn + raw_len])
     }
-    /// The context's instruction set.
+    /// Returns the instruction set in use.
     pub fn isa(&self) -> Isa {
         self.k.isa
     }
-    /// Heap bytes held.
+    /// Returns the heap memory in use, in bytes, including the copy of the dictionary.
     pub fn memory_bytes(&self) -> usize {
         self.buf.capacity() + self.rle.capacity()
     }
@@ -715,29 +994,63 @@ impl fmt::Debug for DictDecompressor {
 
 // ------------------------------------------------------------------ one-call convenience
 
-/// One-call compression and decompression without a dictionary. Each call builds a context
-/// (and its scratch); reuse a [`Compressor`] / [`Decompressor`] for many blocks.
+/// Functions that compress or decompress one block without a dictionary.
+///
+/// Each call allocates its working memory. For many blocks, reuse a [`Compressor`] and a
+/// [`Decompressor`].
+///
+/// ```
+/// use simdlz::block;
+///
+/// let data = b"abcdefgh".repeat(100);
+/// let packed = block::compress(&data)?;
+/// assert!(packed.len() < data.len());
+/// assert_eq!(block::decompress(&packed, data.len())?, data);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub mod block {
     use crate::{Compressor, Decompressor, Error};
 
-    /// Compresses one block.
+    /// Compresses `src` into one block.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptyInput`] if `src` is empty.
+    /// - [`Error::InputTooLarge`] if `src` is longer than
+    ///   [`MAX_BLOCK_SIZE`](crate::MAX_BLOCK_SIZE).
     pub fn compress(src: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         Compressor::new().compress_block_append(src, None, &mut out)?;
         Ok(out)
     }
-    /// Compresses one block into `dst` and returns its length.
+    /// Compresses `src` into one block at the start of `dst`, and returns the length of the block.
+    /// [`max_compressed_len`](crate::max_compressed_len)`(src.len())` bytes are always enough.
+    ///
+    /// # Errors
+    ///
+    /// As [`Compressor::compress_block_into`].
     pub fn compress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         Compressor::new().compress_block_into(src, None, dst)
     }
-    /// Decompresses one block of exactly `raw_len` bytes.
+    /// Decompresses the block `src`. `src` must be exactly one block, and `raw_len` its exact
+    /// decompressed length.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decompressor::decompress_block_append`].
     pub fn decompress(src: &[u8], raw_len: usize) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         Decompressor::new().decompress_block_append(src, raw_len, &mut out)?;
         Ok(out)
     }
-    /// Decompresses one block of exactly `raw_len` bytes into `dst[..raw_len]` and returns
-    /// `raw_len`, as [`Decompressor::decompress_block_into`].
+    /// Decompresses the block `src` into `dst[..raw_len]` and returns `raw_len`. `dst` needs at
+    /// least `raw_len` bytes; with
+    /// [`decompressed_buffer_len`](crate::decompressed_buffer_len)`(raw_len)` bytes, decompression
+    /// is fastest.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decompressor::decompress_block_into`].
     pub fn decompress_into(src: &[u8], raw_len: usize, dst: &mut [u8]) -> Result<usize, Error> {
         Decompressor::new().decompress_block_into(src, raw_len, dst)
     }

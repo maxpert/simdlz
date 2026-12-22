@@ -10,15 +10,21 @@ use crate::enc::{common, hmul, IndexRef, DPAD, IX_BITS, IX_HSH, IX_SLOTS};
 use crate::simd::Simd;
 use crate::{Error, MAX_DICT_SIZE};
 
-/// Decode-side dictionary: validated dictionary bytes. Immutable; `Send + Sync`.
+/// A dictionary for decompression, used by [`DictDecompressor`](crate::DictDecompressor).
+///
+/// It holds a copy of the bytes, never changes, and can be shared between threads.
 #[derive(Clone)]
 pub struct Dict {
     bytes: Vec<u8>,
 }
 
 impl Dict {
-    /// Copies `bytes`. Any bytes are a valid dictionary; `Err(DictTooLarge)` past
-    /// [`MAX_DICT_SIZE`].
+    /// Creates a dictionary with a copy of `bytes`, which must be the ones used to compress. Any
+    /// bytes are valid, and they may be empty.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DictTooLarge`] if `bytes` is longer than [`MAX_DICT_SIZE`].
     pub fn new(bytes: &[u8]) -> Result<Dict, Error> {
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
@@ -27,19 +33,26 @@ impl Dict {
             bytes: bytes.to_vec(),
         })
     }
-    /// The dictionary bytes.
+    /// Returns the bytes of the dictionary.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
-    /// Heap bytes held.
+    /// Returns the heap memory in use, in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.bytes.capacity()
     }
 
-    /// The dictionary bytes stored in an encoder-dictionary blob ([`EncoderDict::to_bytes`]),
-    /// of this or of any later blob version: the blob's prefix (magic, version, dictionary
-    /// length, dictionary) never changes, so a decoder can always be built from a saved blob.
-    /// A blob of a version this release writes is also checksum-verified.
+    /// Reads the dictionary from the output of [`EncoderDict::to_bytes`].
+    ///
+    /// This works for the output of any release, including later ones that
+    /// [`EncoderDict::from_bytes`] cannot load.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BadHeader`] if `blob` is not a saved encoder dictionary.
+    /// - [`Error::DictTooLarge`] if the stored length is more than [`MAX_DICT_SIZE`].
+    /// - [`Error::Corrupt`] if `blob` is cut short or its checksum is wrong. The checksum is not
+    ///   checked if a later version of the format is used.
     pub fn from_encoder_blob(blob: &[u8]) -> Result<Dict, Error> {
         if blob.len() < BLOB_FIXED || blob[..4] != BLOB_MAGIC {
             return Err(Error::BadHeader);
@@ -77,9 +90,28 @@ fn checksum_ok(blob: &[u8]) -> bool {
     xxh3_64(body) == u64::from_le_bytes(s8)
 }
 
-/// Encode-side dictionary: the dictionary bytes (with zero padding for the match extension)
-/// and the match index. Read-only and `Send + Sync`: share one between threads with `Arc` or
-/// a reference.
+/// A dictionary for compression, used by [`Compressor`](crate::Compressor).
+///
+/// It holds the bytes of the dictionary and an index to find matches in them. It never changes and
+/// can be shared between threads, by reference or in an `Arc`.
+///
+/// Make one with [`EncoderDict::new`] from existing bytes, or with
+/// [`train_encoder_dictionary`](crate::train_encoder_dictionary) from samples.
+///
+/// ```
+/// use simdlz::{Compressor, Dict, EncoderDict};
+///
+/// let encoder_dict = EncoderDict::new(b"the quick brown fox jumps over the lazy dog")?;
+/// let mut block = Vec::new();
+/// let data = b"the lazy dog jumps over the quick brown fox";
+/// Compressor::new().compress_block_append(data, Some(&encoder_dict), &mut block)?;
+///
+/// // To decompress, use the same bytes.
+/// let dict = Dict::new(encoder_dict.as_bytes())?;
+/// # let mut decompressor = simdlz::DictDecompressor::new(&dict);
+/// # assert_eq!(decompressor.decompress_block_ref(&block, data.len())?, data);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub struct EncoderDict {
     /// The dictionary bytes, then `DPAD` zero bytes.
     d: Vec<u8>,
@@ -88,9 +120,15 @@ pub struct EncoderDict {
 }
 
 impl EncoderDict {
-    /// Builds the match index from the dictionary bytes alone. Any bytes are a valid
-    /// dictionary; `Err(DictTooLarge)` past [`MAX_DICT_SIZE`]. When the training samples are at
-    /// hand, [`crate::train_encoder_dictionary`] builds a better index for data like them.
+    /// Prepares `bytes` for compression. Any bytes are valid, and they may be empty.
+    ///
+    /// If you have the samples that the dictionary was trained on,
+    /// [`train_encoder_dictionary`](crate::train_encoder_dictionary) usually gives slightly smaller
+    /// blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DictTooLarge`] if `bytes` is longer than [`MAX_DICT_SIZE`].
     pub fn new(bytes: &[u8]) -> Result<EncoderDict, Error> {
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
@@ -104,23 +142,38 @@ impl EncoderDict {
         })
     }
 
-    /// The dictionary a decoder needs ([`crate::Dict::new`] of these bytes).
+    /// Returns the bytes of the dictionary. Keep them, and pass them to [`Dict::new`] to
+    /// decompress.
     pub fn as_bytes(&self) -> &[u8] {
         &self.d[..self.n]
     }
 
-    /// Heap bytes held (dictionary copy and index).
+    /// Returns the heap memory in use, in bytes: the dictionary and its index.
     pub fn memory_bytes(&self) -> usize {
         self.d.capacity() + IX_SLOTS * 4
     }
 
-    /// The versioned, checksummed encoder-dictionary blob: the dictionary bytes and the index
-    /// as built. [`EncoderDict::from_bytes`] of it encodes exactly like `self`.
+    /// Saves the dictionary and its index, with a version and a checksum. An `EncoderDict` loaded
+    /// with [`EncoderDict::from_bytes`] compresses to the same bytes as this one.
     ///
-    /// The blob is an encoder cache, not the dictionary of record: a later release may not
-    /// load it ([`Error::UnsupportedVersion`]). Keep [`EncoderDict::as_bytes`] as well (or
-    /// recover them with [`Dict::from_encoder_blob`], which reads every blob version), and when
-    /// `from_bytes` fails rebuild with [`EncoderDict::new`] of those bytes.
+    /// A later release may be unable to load the result. Its dictionary can still be read with
+    /// [`Dict::from_encoder_blob`], and prepared again with [`EncoderDict::new`].
+    ///
+    /// ```
+    /// use simdlz::{Dict, EncoderDict};
+    ///
+    /// let dict = EncoderDict::new(b"the quick brown fox")?;
+    /// let saved = dict.to_bytes();
+    ///
+    /// let loaded = match EncoderDict::from_bytes(&saved) {
+    ///     Err(simdlz::Error::UnsupportedVersion(_)) => {
+    ///         EncoderDict::new(Dict::from_encoder_blob(&saved)?.as_bytes())?
+    ///     }
+    ///     result => result?,
+    /// };
+    /// assert_eq!(loaded.as_bytes(), dict.as_bytes());
+    /// # Ok::<(), simdlz::Error>(())
+    /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(BLOB_FIXED + self.n + IX_SLOTS * 4 + 8);
         b.extend_from_slice(&BLOB_MAGIC);
@@ -135,11 +188,16 @@ impl EncoderDict {
         b
     }
 
-    /// Loads a blob written by [`EncoderDict::to_bytes`]. A damaged blob is an error; every
-    /// index slot is checked against the dictionary bytes, so even a blob with a valid
-    /// checksum cannot make the encoder probe outside its dictionary. A blob of another
-    /// version, or of an index configuration this release does not build, is
-    /// `Err(UnsupportedVersion)`.
+    /// Loads the output of [`EncoderDict::to_bytes`].
+    ///
+    /// The index is checked against the dictionary, so `blob` may come from an untrusted source.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BadHeader`] if `blob` is not a saved encoder dictionary.
+    /// - [`Error::UnsupportedVersion`] if this release cannot load the version.
+    /// - [`Error::DictTooLarge`] if the stored length is more than [`MAX_DICT_SIZE`].
+    /// - [`Error::Corrupt`] if `blob` is damaged.
     pub fn from_bytes(blob: &[u8]) -> Result<EncoderDict, Error> {
         if blob.len() < 5 || blob[..4] != BLOB_MAGIC {
             return Err(Error::BadHeader);

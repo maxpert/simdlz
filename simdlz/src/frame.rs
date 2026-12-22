@@ -1,5 +1,20 @@
-//! Frame v1: magic, version, content size, optional dictionary id and checksum, then the
-//! blocks, each behind its length.
+//! Frames: a container for data of any length (feature `frame`).
+//!
+//! A frame splits its content into blocks and stores the content length, a checksum (optional) and
+//! an identifier of the dictionary, if there is one. The content is compressed and decompressed in
+//! memory; there is no streaming interface.
+//!
+//! ```
+//! use simdlz::frame::{self, FrameOptions};
+//!
+//! let data = b"abcdefgh".repeat(50_000);
+//! let packed = frame::compress(&data, None, &FrameOptions::new())?;
+//!
+//! // The last argument is the largest content to accept.
+//! let back = frame::decompress(&packed, None, 1 << 20)?;
+//! assert_eq!(back, data);
+//! # Ok::<(), simdlz::Error>(())
+//! ```
 
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -15,7 +30,16 @@ const MIN_BLOCK: usize = 3;
 /// Bytes of a block's length.
 const LEN_BYTES: usize = 2;
 
-/// Frame options (builder). Defaults: content checksum on, block size 65,536.
+/// Options for [`compress`]: the checksum and the block size.
+///
+/// ```
+/// use simdlz::frame::FrameOptions;
+///
+/// let options = FrameOptions::new().checksum(false).block_size(4096)?;
+/// # let packed = simdlz::frame::compress(&[1; 10_000], None, &options)?;
+/// # assert_eq!(simdlz::frame::decompress(&packed, None, 10_000)?, [1; 10_000]);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct FrameOptions {
     checksum: bool,
@@ -23,19 +47,24 @@ pub struct FrameOptions {
 }
 
 impl FrameOptions {
-    /// The default options: checksum on, block size 65,536.
+    /// The default options: a checksum, and blocks of 65,536 bytes.
     pub fn new() -> FrameOptions {
         FrameOptions {
             checksum: true,
             block_log2: 16,
         }
     }
-    /// Whether the frame carries a content checksum.
+    /// Sets whether the frame stores a checksum of its content. The default is `true`.
     pub fn checksum(mut self, on: bool) -> FrameOptions {
         self.checksum = on;
         self
     }
-    /// Block size: a power of two in 256..=65,536 (`Err(InvalidParams)` otherwise).
+    /// Sets the number of content bytes per block. The default is 65,536, which usually gives the
+    /// smallest frame.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParams`] if `bytes` is not a power of two from 256 to 65,536.
     pub fn block_size(mut self, bytes: usize) -> Result<FrameOptions, Error> {
         if !bytes.is_power_of_two() || !(256..=65_536).contains(&bytes) {
             return Err(Error::InvalidParams);
@@ -55,7 +84,11 @@ fn dict_id(d: &[u8]) -> [u8; 4] {
     (xxh3_64(d) as u32).to_le_bytes()
 }
 
-/// Compresses `src` into one frame (every block with `dict` when given).
+/// Compresses `src` into one frame, with `dict` if one is given. `src` may be empty.
+///
+/// # Errors
+///
+/// None at present.
 pub fn compress(
     src: &[u8],
     dict: Option<&EncoderDict>,
@@ -93,8 +126,8 @@ enum Dec {
 }
 
 /// Checks the content size `cs` that a frame claims, before anything is allocated from it (the
-/// frame's "Limits" rule): at most `max_size`, at most what `body` bytes of blocks of `bs` bytes can
-/// hold, and small enough for the output and its working room to be one allocation.
+/// frame's "Limits" rule): at most `max_size`, at most what `body` bytes of blocks of `bs` bytes
+/// can hold, and small enough for the output and its working room to be one allocation.
 fn content_size(cs: u64, max_size: usize, body: usize, bs: usize) -> Result<usize, Error> {
     let most = (body / (LEN_BYTES + MIN_BLOCK)) as u128 * bs as u128;
     let limit = max_size.min(isize::MAX as usize - APPEND_ROOM);
@@ -104,8 +137,24 @@ fn content_size(cs: u64, max_size: usize, body: usize, bs: usize) -> Result<usiz
     Ok(cs as usize)
 }
 
-/// Decompresses one frame of at most `max_size` content bytes. `dict` is required when the
-/// frame names one (and must be it); it is ignored otherwise.
+/// Decompresses one frame and returns its content.
+///
+/// `src` must be exactly one frame. If the frame was compressed with a dictionary, `dict` must be
+/// the same one; otherwise `dict` is ignored.
+///
+/// `max_size` is the largest content to accept, in bytes. A short frame can claim a large content,
+/// so set a limit that suits your data if the frame comes from an untrusted source. The limit is
+/// checked before memory is allocated for the content.
+///
+/// # Errors
+///
+/// - [`Error::BadMagic`] if `src` is not a frame.
+/// - [`Error::UnsupportedVersion`] if this release cannot read the version.
+/// - [`Error::DictRequired`] or [`Error::DictMismatch`] if the dictionary is missing or is not the
+///   right one.
+/// - [`Error::LimitExceeded`] if the content is larger than `max_size`.
+/// - [`Error::ChecksumMismatch`] if the content does not match the checksum.
+/// - Another [`Error`] if the frame is damaged.
 pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Vec<u8>, Error> {
     if src.len() < 4 || src[..4] != MAGIC {
         return Err(Error::BadMagic);
