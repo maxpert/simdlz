@@ -200,7 +200,7 @@ extern "C" {
     ) -> c_int;
 }
 
-/// LZ4 level 1 with a dictionary (the matrix's `lz4_d` encode).
+/// LZ4 level 1 with a dictionary.
 struct Lz4Dict {
     w: *mut c_void,
     d: *mut c_void,
@@ -546,7 +546,7 @@ enum G {
     P4Hot,
     P4Fresh,
     /// The same with an exact (raw_len) dst, hot: the safe exact path. Not a baseline parity gate
-    /// (the baseline has no exact entry); compared with its own earlier numbers.
+    /// (the baseline has no exact entry), so it has no limit.
     P4Exact,
     /// block::decompress, block::decompress_into (decompressed_buffer_len dst) vs baseline
     /// decode_into at d0 (hot).

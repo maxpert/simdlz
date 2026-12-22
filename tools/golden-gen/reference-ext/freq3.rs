@@ -1,7 +1,7 @@
-//! Verbatim excerpt of an earlier implementation's index module:
-//! the helpers and rule 3 (`freq3`), the index the DESIGN.md §7 builds from dictionary
-//! bytes alone. Only the `use` of `T2` (unused here) is dropped. Added to a copy of the
-//! reference crate by `tools/golden-gen/run.sh`. Not rustfmt-ed, to stay verbatim.
+//! Excerpt of the reference implementation's index module: the helpers and `freq3`, the index
+//! built from dictionary bytes alone (DESIGN.md §7). Only the `use` of `T2` (unused here) is
+//! dropped. Added to a copy of the reference crate by `tools/golden-gen/run.sh`. Not
+//! rustfmt-ed, so the code stays verbatim.
 #![allow(dead_code)]
 
 use crate::enc::hmul;
@@ -77,9 +77,9 @@ fn lcp_w(d: &[u8], i: usize, j: usize, lim: usize) -> usize {
     lim
 }
 
-/// Rule 3, the chosen form (= `freq2(.., maxg, cap, 0)`, same table): per bucket, among the
-/// newest `maxg` entries, the one whose exact 6 bytes recur most among them wins; ties: largest
-/// summed LCP (cap `cap` <= 64, clipped at the dictionary end) against those copies; then newest.
+/// Per bucket, among the newest `maxg` entries, the one whose exact 6 bytes recur most among
+/// them wins; ties: largest summed LCP
+/// (cap `cap` <= 64, clipped at the dictionary end) against those copies; then newest.
 /// Each pair is compared once (word-wise LCP).
 pub fn freq3(dict: &[u8], bits: u32, maxg: usize, cap: usize) -> Vec<u32> {
     assert!(cap <= 64 && maxg <= 64);

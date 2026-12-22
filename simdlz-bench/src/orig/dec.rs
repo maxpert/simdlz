@@ -1,4 +1,4 @@
-//! TEST ORACLE ONLY (the crate's decoder is `zdec`). An earlier decoder: a 4x
+//! TEST ORACLE ONLY (the crate's decoder is `zdec`). A second decoder: a 4x
 //! batch loop with an output pad of >= 192 B, so batches run up to `cap` with one overrun check
 //! per batch.
 //!
@@ -246,7 +246,7 @@ pub(crate) struct Cx {
     dn: usize,
 }
 
-/// One sequence with every check (sdec's `seq_careful`).
+/// One sequence with every check.
 #[inline(always)]
 unsafe fn seq_careful<S: Simd>(cx: &Cx, d: &mut usize, l: &mut usize, ll: usize, ml: usize, off: usize) -> Result<(), E> {
     if cx.n_lit < *l + ll || ll + ml > cx.cap - *d {
@@ -649,7 +649,7 @@ pub(crate) unsafe fn decode_impl<S: Simd>(sc: &mut DecScratch, src: &[u8], dict:
     }
 }
 
-/// The previous decoder (4x batch loop, padded output), kept as a differential test oracle for
+/// A second decoder (4x batch loop, padded output), kept as a differential test oracle for
 /// [`crate::Decoder`]. Not for production use.
 #[doc(hidden)]
 pub struct OracleDecoder {

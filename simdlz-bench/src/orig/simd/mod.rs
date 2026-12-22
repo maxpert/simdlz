@@ -123,7 +123,7 @@ pub struct Kernels {
     pub(crate) decode_into: unsafe fn(&mut ZScratch, &[u8], &ZDict, &mut [u8], usize) -> Result<usize, E>,
     /// The decoder (padded output): decode into the scratch's `[dict | page]` buffer.
     pub(crate) decode_ref: unsafe fn(&mut ZScratch, &[u8], &ZDict, usize) -> Result<(), E>,
-    /// The previous decoder (see `dec.rs`), kept as a test oracle only.
+    /// The second decoder (see `dec.rs`), kept as a test oracle only.
     pub(crate) oracle_decode: unsafe fn(&mut DecScratch, &[u8], &PadDict, &mut [u8], usize) -> Result<usize, E>,
     pub(crate) build_index: unsafe fn(&[u8], &[u8]) -> DictIndex,
     pub(crate) selftest: unsafe fn() -> Result<u64, String>,
@@ -134,9 +134,9 @@ pub struct Kernels {
 }
 
 /// The variants the default entries use (bytes identical to variant 0 everywhere).
-/// Encoder: 14 = E8 tight search loop + shared page/index hash + E4 offsets copy; aarch64 adds E9
-/// (one 4-probe streak unrolled) = 15. Decoder: aarch64 5 = D1 NEON copy-out + D4 plain cap;
-/// x86 keeps 0 (libc `rep movsb` copy-out measured faster on Ivy Bridge).
+/// Encoder: 14 = tight search loop + shared page/index hash + single offsets copy; aarch64 adds
+/// an unrolled 4-probe streak = 15. Decoder: aarch64 5 = NEON copy-out + plain capacity;
+/// x86 keeps 0 (libc `rep movsb` copy-out is faster on Ivy Bridge).
 #[cfg(target_arch = "aarch64")]
 pub(crate) const EV_DEFAULT: u32 = 15;
 #[cfg(not(target_arch = "aarch64"))]
@@ -145,9 +145,9 @@ pub(crate) const EV_DEFAULT: u32 = 14;
 pub(crate) const DV_DEFAULT: u32 = 5;
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const DV_DEFAULT: u32 = 0;
-/// Number of encoder / decoder variant slots (experiment switches).
+/// Number of encoder / decoder variant slots.
 pub const NVAR: usize = 16;
-/// Number of encoder variant slots (experiment switches).
+/// Number of encoder variant slots.
 pub const NEVAR: usize = 32;
 pub(crate) type EncFn = unsafe fn(&mut EncScratch, &[u8], &DictIndex, &mut Vec<u8>);
 pub(crate) type IntoFn = unsafe fn(&mut ZScratch, &[u8], &ZDict, &mut [u8], usize) -> Result<usize, E>;

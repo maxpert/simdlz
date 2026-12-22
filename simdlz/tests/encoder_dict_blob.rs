@@ -270,9 +270,9 @@ fn random_hostile_indexes_are_errors_or_harmless() {
     harmless(&ed, "mixed valid index");
 }
 
-// ------------------------------------------------------------------ R2: versions
+// ------------------------------------------------------------------ versions
 
-/// R2: an unknown version is `UnsupportedVersion(v)` whatever follows the version byte: with
+/// An unknown version is `UnsupportedVersion(v)` whatever follows the version byte: with
 /// the v1 checksum recomputed, with a stale one, and with another layout altogether.
 #[test]
 fn unknown_blob_versions_are_unsupported_not_corrupt() {
@@ -304,7 +304,7 @@ fn unknown_blob_versions_are_unsupported_not_corrupt() {
     }
 }
 
-/// R2: an unknown level or index size under a valid checksum is `UnsupportedVersion` (a blob
+/// An unknown level or index size under a valid checksum is `UnsupportedVersion` (a blob
 /// from a release with another level or index); under a stale checksum it is damage (`Corrupt`).
 #[test]
 fn unknown_level_or_index_bits_are_unsupported() {
@@ -345,7 +345,7 @@ fn unknown_level_or_index_bits_are_unsupported() {
     }
 }
 
-// ------------------------------------------------------------------ R3: Dict::from_encoder_blob
+// ------------------------------------------------------------------ Dict::from_encoder_blob
 
 /// A blob of a hypothetical newer version `v`: the frozen prefix (magic, `v`, any level, index
 /// bits and reserved byte, `dict_len`, the dictionary), then `rest`.
@@ -359,7 +359,7 @@ fn newer_blob(dict: &[u8], v: u8, b5_7: [u8; 3], rest: &[u8]) -> Vec<u8> {
     x
 }
 
-/// R3: `Dict::from_encoder_blob` gives the dictionary of every v1 blob, and of every blob of an
+/// `Dict::from_encoder_blob` gives the dictionary of every v1 blob, and of every blob of an
 /// unknown newer version with a valid prefix, whatever follows the dictionary; `EncoderDict::
 /// from_bytes` of the same newer blobs is `UnsupportedVersion`.
 #[test]
@@ -430,7 +430,7 @@ fn dict_from_encoder_blob_reads_any_version() {
     }
 }
 
-/// R3: a blob whose prefix is not valid is an error (FORMAT.md §4 classes where named).
+/// A blob whose prefix is not valid is an error (FORMAT.md §4 classes where named).
 #[test]
 fn dict_from_encoder_blob_rejects_a_bad_prefix() {
     let ed = EncoderDict::new(&train64k()[..100]).unwrap();
@@ -471,7 +471,7 @@ fn dict_from_encoder_blob_rejects_a_bad_prefix() {
     }
 }
 
-/// R3: random and mutated blobs into `Dict::from_encoder_blob`: never a panic; an `Ok` holds at
+/// Random and mutated blobs into `Dict::from_encoder_blob`: never a panic; an `Ok` holds at
 /// most `MAX_DICT_SIZE` bytes.
 #[test]
 fn dict_from_encoder_blob_never_panics() {

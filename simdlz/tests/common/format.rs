@@ -36,7 +36,7 @@ pub fn reseal_len(b: &mut [u8]) {
     }
 }
 
-/// The model's error classes (DESIGN.md §2 names).
+/// The model's error classes (`Error` variant names).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MErr {
     EmptyInput,

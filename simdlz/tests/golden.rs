@@ -288,7 +288,7 @@ fn t1_trainer_digests() {
             l.name
         );
     }
-    // Defaults of TrainParams are segment 1024, k-mer 7, step 2 (DESIGN.md §2).
+    // Defaults of TrainParams are segment 1024, k-mer 7, step 2 (DESIGN.md §7).
     let p = TrainParams::new(65_535).unwrap();
     assert!(
         simdlz::train_dictionary_with(&refs, &p).unwrap() == t64,
@@ -310,9 +310,9 @@ fn replay_encoder_dict_has_the_trained_bytes() {
     );
 }
 
-// ------------------------------------------------------------------ R5
+// ------------------------------------------------------------------ small max_size
 
-/// R5: with `max_size` below the segment size (1024 by default) the trainer trains (the segment
+/// With `max_size` below the segment size (1024 by default) the trainer trains (the segment
 /// is clamped to `max_size`); it does not return the samples' first `max_size` bytes. On samples
 /// that start with noise and on the golden samples: not a prefix of the concatenated samples,
 /// deterministic, non-empty, at most `max_size`; the same bytes through every training entry.
@@ -363,9 +363,9 @@ fn r5_max_size_below_the_segment_trains() {
     }
 }
 
-// ------------------------------------------------------------------ R6
+// ------------------------------------------------------------------ explicit params and level
 
-/// R6: `train_encoder_dictionary_with(samples, &params)` is the replay-built encoder dictionary
+/// `train_encoder_dictionary_with(samples, &params)` is the replay-built encoder dictionary
 /// of `train_dictionary_with(samples, &params)`: with the defaults it is
 /// `train_encoder_dictionary` blob for blob; with the T1 parameter sets its bytes are the T1
 /// digests and its blocks decode with a `Dict` of those bytes.
@@ -421,7 +421,7 @@ fn r6_train_encoder_dictionary_with_params() {
     }
 }
 
-/// R6: the level is a compressor setting. `Compressor::with_level(Level::Default)` writes the
+/// The level is a compressor setting. `Compressor::with_level(Level::Default)` writes the
 /// E1 bytes, on every ISA and with every E1 dictionary.
 #[test]
 fn r6_compressor_with_level_default_writes_the_e1_bytes() {

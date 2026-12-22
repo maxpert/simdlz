@@ -3,8 +3,8 @@
 //!
 //! The decoder checks each sequence's offset against the output/dictionary floor inside its 4x
 //! batch, once per slot. The fixed BadOffset vectors (`common::vectors`) hold at most 2 sequences
-//! and never reach a batch, so a slot whose check was dropped (for example slot 1 on the
-//! `DEC_OFF_LOADS` levels) went unnoticed. This file builds a block that does reach the batch:
+//! and never reach a batch, so they cannot catch a check missing from one slot (for example
+//! slot 1 on the `DEC_OFF_LOADS` levels). This file builds a block that does reach the batch:
 //! 8 sequences of 32 literals and a match of 5 at offset 4 (two full batches), then a 1000-byte
 //! literal tail so the batch loop has room. For each slot k in 0..8, sequence k gets a match of 5
 //! (the short-match copy) or of 20 (match code 15, the escaped long-match copy) and:

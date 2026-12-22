@@ -44,9 +44,7 @@ const BTAIL: usize = 256;
 /// The page start in the decoder's own buffer sits at `PAGE_PHASE` modulo `LINE` bytes, whatever
 /// the dictionary length. A 32-byte match read that starts in the last 32 bytes of the dictionary
 /// then never straddles a cache line between dictionary and page: on Apple M3 such a straddle
-/// with output bytes in the second line costs ~30 cycles per read (measured: one samba page,
-/// 329 sequences reading 7 bytes before the page start, 8.6x slower when the page started at
-/// offsets 63, 0..6 of a line, normal at 7..62).
+/// with output bytes in the second line costs about 30 cycles per read on Apple M3.
 const LINE: usize = 64;
 const PAGE_PHASE: usize = 32;
 /// Overrides PAGE_PHASE when < 64 (set by the harness only).

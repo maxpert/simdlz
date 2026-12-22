@@ -15,14 +15,14 @@ const DPAD: usize = 64;
 const MAX_OFF: usize = 65535;
 const P64: u64 = 0x9E37_79B1_85EB_CA87;
 const PT_BITS: u32 = 12;
-/// Constant `min_off` (KP).
+/// Constant `min_off`.
 const MIN_OFF: usize = 32;
-/// Constant skip shift (KP).
+/// Constant skip shift.
 const SKIP_SH: u32 = 4;
 /// Dictionary index: 6-byte hash, 2^14 slots of 4 B (u16 tag + u16 position).
 const IX_HSH: u32 = 64 - 8 * 6;
 const IX_BITS: u32 = 14;
-/// Index replay (rs16, rm4, rl64, score by length).
+/// Index replay: step 16, up to 4 chain entries, matches capped at 64 bytes, scored by length.
 const RP_STEP: usize = 16;
 const RP_MAXC: usize = 4;
 const RP_LCAP: usize = 64;
@@ -43,7 +43,7 @@ unsafe fn rd64(p: *const u8) -> u64 {
 }
 
 /// Common prefix of a and b, at most `lim` bytes, reading at most `room` bytes from each
-/// (room >= lim, or the byte loop's reads up to lim are valid). Scalar 8-byte head (H8), then
+/// (room >= lim, or the byte loop's reads up to lim are valid). Scalar 8-byte head, then
 /// `S::CMP_W`-byte SIMD compares, then 8-byte and byte tails. Result = min(lim, first mismatch)
 /// on every level.
 #[inline(always)]
@@ -370,7 +370,7 @@ struct St {
     done: bool,
 }
 
-/// Miss step: ip + 1; every 4th miss adds (ip - anchor) >> 4, branch-free (SKB).
+/// Miss step: ip + 1; every 4th miss adds (ip - anchor) >> 4, branch-free.
 #[inline(always)]
 fn adv(ip: usize, run: u32, anchor: usize) -> (usize, u32) {
     let ip1 = ip + 1;
@@ -432,7 +432,7 @@ unsafe fn probe_at(s: &St, ix: &DictIndex, ip: usize) -> Probe {
     }
 }
 
-/// Dictionary candidate length at p (no 4-byte pre-verification: VER4 = false).
+/// Dictionary candidate length at p (no 4-byte pre-verification).
 #[inline(always)]
 unsafe fn ext_dict<S: Simd>(dp: *const u8, sp: *const u8, n: usize, r: usize, p: usize, lim: usize, room: usize) -> usize {
     // SAFETY: dictionary reads stay below r + dl + DPAD (padded copy); page reads below room.
@@ -560,7 +560,7 @@ unsafe fn parse1<S: Simd, const V: u32>(sc: &mut EncScratch, src: &[u8], ix: &Di
                 'srch: {
                     loop {
                         if V & 1 != 0 && run == 0 && ip + 3 < limit {
-                            // E9: one streak of 4 probes unrolled (run implicit), skip after.
+                            // One streak of 4 probes unrolled (run implicit), skip after.
                             let (c, pr) = probe!(ip);
                             if c {
                                 break 'srch pr;

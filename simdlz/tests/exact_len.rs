@@ -9,7 +9,7 @@
 //! on `Err`) to be the same: a decoder that reads past the end of `src` copies sentinel bytes
 //! into `dst`. Two known over-read blocks are pinned with a 0xEE sentinel and a count of 0xEE bytes.
 //!
-//! `max_compressed_len` (R4) is the true bound `raw_len + 8`, and a `dst` of exactly that size
+//! `max_compressed_len` is the true bound `raw_len + 8`, and a `dst` of exactly that size
 //! always works.
 //!
 //! Buffer-size API: the slice decode entries take `raw_len` and any `dst.len() >= raw_len`
@@ -126,7 +126,7 @@ fn into_entries_decode_exactly_raw_len() {
 }
 
 /// Mutants of valid blocks into every decode entry on every ISA: canaries intact (G3), and no
-/// result or `dst` depends on the bytes after `src` (R1 sentinel harness).
+/// result or `dst` depends on the bytes after `src` (sentinel harness).
 #[test]
 fn into_entries_never_write_outside_dst_on_mutants() {
     let cases = valid();
@@ -174,7 +174,7 @@ fn overrun_blocks_never_read_past_src() {
     }
 }
 
-// ------------------------------------------------------------------ R1 repros
+// ------------------------------------------------------------------ over-read repros
 
 const EE: u8 = 0xEE;
 
@@ -303,7 +303,8 @@ fn assert_no_sentinel(name: &str, block: &[u8], raw_len: usize, prefill: bool) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Block A once gave `Err(Corrupt)` with 3,931 0xEE bytes left in `dst`.
+/// Block A: without the literal bound the decode still fails with `Corrupt`, but leaves bytes
+/// from past `src` in `dst`.
 #[test]
 fn r1_repro_a_exact_slice_reads_past_src() {
     let (b, n) = repro_a();
@@ -464,12 +465,12 @@ fn max_compressed_len_covers_every_block() {
     }
 }
 
-// ------------------------------------------------------------------ R4
+// ------------------------------------------------------------------ max_compressed_len
 
 /// `max_compressed_len` is usable in constants (it stays a `const fn`).
 const MCL_4096: usize = simdlz::max_compressed_len(4096);
 
-/// R4: `max_compressed_len(n)` is the true bound `n + 8` (FORMAT §1.3), saturating, monotonic.
+/// `max_compressed_len(n)` is the true bound `n + 8` (FORMAT §1.3), saturating, monotonic.
 #[test]
 fn max_compressed_len_is_the_true_bound() {
     assert_eq!(MCL_4096, 4096 + 8, "max_compressed_len(4096) in a const");
@@ -497,7 +498,7 @@ fn max_compressed_len_is_the_true_bound() {
     assert_eq!(simdlz::max_compressed_len(usize::MAX - 9), usize::MAX - 1);
 }
 
-/// The sizes of the R4 sweep: every size to 1,100, then a stride of primes to 65,536, and the
+/// The sizes of the bound sweep: every size to 1,100, then a stride of primes to 65,536, and the
 /// edges near the top.
 fn r4_sizes() -> Vec<usize> {
     let mut v: Vec<usize> = (1..=1100).collect();
@@ -515,7 +516,7 @@ fn r4_sizes() -> Vec<usize> {
     v
 }
 
-/// R4: `compress_block_into` with `dst.len() == max_compressed_len(n)` succeeds for every input,
+/// `compress_block_into` with `dst.len() == max_compressed_len(n)` succeeds for every input,
 /// writes nothing outside `dst` and gives the bytes of a roomy `dst`. Incompressible, RLE-heavy
 /// and mixed inputs, with and without a dictionary, on every ISA.
 #[test]

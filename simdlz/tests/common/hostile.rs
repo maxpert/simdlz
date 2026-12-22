@@ -1,6 +1,6 @@
 //! Hand-assembled sequence blocks for the read-bound tests: blocks whose
-//! literal lengths run past `n_lit` inside a 4x batch and then ask for a long literal copy, the
-//! shape that made the exact-slice decoder read past the end of `src`. Built field by field,
+//! literal lengths run past `n_lit` inside a 4x batch and then ask for a long literal copy. An
+//! exact-size decoder that misses a check there reads past the end of `src`. Built field by field,
 //! with no validity checks, so any combination of counts can be expressed.
 
 use super::format::{put_varint, rle_encode, seal};

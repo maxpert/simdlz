@@ -34,7 +34,7 @@ impl T2 {
         T2 { size: 65535, k: 128, d: 8, f: 16, cstep: 1, frac: 1, passes: 1, trim: false, sample: 0, order: Order::Score }
     }
 }
-/// train2 without the 4 B-per-position key array: hashes recomputed from the input (same dictionary).
+/// Trains without a 4 B-per-position key array: hashes are recomputed from the input.
 pub fn train2_lean(prefix: &[u8], c: &T2) -> Vec<u8> {
     let src: Vec<u8>;
     let s: &[u8] = if c.frac > 1 {
@@ -161,7 +161,7 @@ pub fn train2_lean(prefix: &[u8], c: &T2) -> Vec<u8> {
     out[cut..].to_vec()
 }
 
-/// The adopted configuration: k1024, d7, cstep 2 (64 KiB - 1 dictionary, f 16).
+/// The configuration in use: k1024, d7, cstep 2 (64 KiB - 1 dictionary, f 16).
 pub fn adopted() -> T2 {
     let mut c = T2::s2_default();
     c.k = 1024;

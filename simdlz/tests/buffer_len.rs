@@ -5,7 +5,7 @@
 //!   run straight in `dst` at full speed. `const fn`, `>= raw_len`, monotonic, saturating.
 //! - `compressed_buffer_len(src_len)`: the `dst` capacity at which `compress_block_into` encodes
 //!   straight into `dst`. `const fn`, `>= max_compressed_len(src_len)`, monotonic, saturating.
-//!   `max_compressed_len` stays the true bound `n + 8` (exact_len.rs, R4).
+//!   `max_compressed_len` stays the true bound `n + 8` (exact_len.rs).
 //! - `Decompressor::decompress_block_into`, `DictDecompressor::decompress_block_into` and
 //!   `block::decompress_into` take `(src, raw_len, dst)`, accept any `dst.len() >= raw_len`,
 //!   return `Ok(raw_len)` with the block in `dst[..raw_len]`, leave `dst[raw_len..]` unspecified,

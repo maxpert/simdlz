@@ -10,11 +10,11 @@
 //!    statics with interior mutability, no printing. G8: every `unsafe` block or impl carries a
 //!    `// SAFETY:` comment.
 //!
-//! 4. Source scans: R2 (shared errors display neutral texts; `Unsupported` has no payload;
-//!    `UnsupportedVersion` is unconditional), R7 (opaque `Debug` on every context and
-//!    dictionary, `Clone` on `Dict`), R8 (building without `std` is a `compile_error!`), R9
-//!    (the hidden test API is `--cfg simdlz_internal`, not a Cargo feature), R10 (rustdoc text
-//!    carries no design-history labels).
+//! 4. Source scans: shared errors display neutral texts and `Unsupported` has no payload
+//!    (`UnsupportedVersion` is unconditional); every context and dictionary has an opaque
+//!    `Debug` and `Dict` is `Clone`; building without `std` is a `compile_error!`; the hidden
+//!    test API is `--cfg simdlz_internal`, not a Cargo feature; rustdoc text carries no
+//!    design-history labels.
 //!
 //! Known gap: the allow-list is by name, so an allow-listed method name on a new public type is
 //! caught only through the new type's name.
@@ -137,7 +137,7 @@ fn trait_bounds() {
     send::<DictDecompressor>();
     send::<TrainParams>();
     assert_eq!(Level::default(), Level::Default);
-    // R7: every context and dictionary is Debug; Dict is Clone.
+    // Every context and dictionary is Debug; Dict is Clone.
     fn debug<T: std::fmt::Debug>() {}
     fn clone<T: Clone>() {}
     debug::<Compressor>();
@@ -149,7 +149,7 @@ fn trait_bounds() {
     clone::<Dict>();
 }
 
-/// R7: `Debug` is opaque: it names the type and shows sizes and the ISA at most, never the
+/// `Debug` is opaque: it names the type and shows sizes and the ISA at most, never the
 /// dictionary bytes, the index or the scratch buffers.
 #[test]
 fn debug_is_opaque_and_dict_clones() {
@@ -238,7 +238,7 @@ fn errors_display_distinct_messages() {
     assert!(src.source().is_none());
 }
 
-/// R2: the errors shared by blocks, the encoder-dictionary blob and the frame display neutral
+/// The errors shared by blocks, the encoder-dictionary blob and the frame display neutral
 /// texts (no "block", "frame", "blob" or "dictionary"); `Unsupported` carries no payload and
 /// `UnsupportedVersion` exists without the `frame` feature.
 #[test]
@@ -445,7 +445,7 @@ const ALLOWED: &[&str] = &[
     "FrameOptions",
     "checksum",
     "block_size",
-    // cfg(simdlz_internal) (#[doc(hidden)], not a Cargo feature; R9)
+    // cfg(simdlz_internal) (#[doc(hidden)], not a Cargo feature)
     "__internal",
     "KernelSet",
     "kernel_sets",
@@ -760,7 +760,7 @@ fn flat_code(src: &str) -> String {
         .collect()
 }
 
-/// R8: the `std` feature stays (default on) for a future `no_std` build; building without it
+/// The `std` feature stays (default on) for a future `no_std` build; building without it
 /// is a `compile_error!` with a message that names the feature.
 #[test]
 fn building_without_std_is_a_clear_compile_error() {
@@ -787,7 +787,7 @@ fn building_without_std_is_a_clear_compile_error() {
     );
 }
 
-/// R9: the hidden test API is `--cfg simdlz_internal` (a crates.io user cannot enable it), not
+/// The hidden test API is `--cfg simdlz_internal` (a crates.io user cannot enable it), not
 /// the `internal-test` Cargo feature; the cfg is declared for `unexpected_cfgs`; the tests that
 /// use it say how to run them.
 #[test]
@@ -936,7 +936,7 @@ fn word_at(s: &str, at: usize, len: usize) -> bool {
     before && after
 }
 
-/// R10: rustdoc text describes the crate, not its history: no DESIGN.md, no FORMAT.md section
+/// Rustdoc text describes the crate, not its history: no DESIGN.md, no FORMAT.md section
 /// labels (`§`), no "freq3", no "page" (the crate has blocks) and no word that starts with `poc`. One
 /// phrase is allowed: "the block format is specified in FORMAT.md" (optionally a
 /// repository-relative link).
@@ -978,7 +978,7 @@ fn rustdoc_has_no_design_history_labels() {
     );
 }
 
-/// The R10 scan's allowance works and its words match.
+/// The rustdoc scan's allowance works and its words match.
 #[test]
 fn rustdoc_scan_self_check() {
     assert_eq!(
@@ -1133,7 +1133,7 @@ fn leak_words(text: &str) -> Vec<String> {
     hits
 }
 
-/// The R10 scan reads doc comments only. Every comment and string literal in `src/**/*.rs` is
+/// The rustdoc scan reads doc comments only. Every comment and string literal in `src/**/*.rs` is
 /// scanned too: no [`leak_words`], and no DESIGN.md or section labels (FORMAT.md may be named).
 #[test]
 fn shipped_sources_have_no_leak_words_in_comments_or_strings() {

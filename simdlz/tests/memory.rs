@@ -235,7 +235,7 @@ fn dict_decompressor_after_reserve_does_not_allocate() {
                 );
             }
             assert_eq!(dd.memory_bytes(), mem);
-            // rebind: "one copy of dict, no allocation" (DESIGN.md §2) when the buffer holds it.
+            // rebind: one copy of the dictionary, no allocation when the buffer holds it.
             let (_, k) = count(|| dd.rebind(&smaller));
             assert_eq!(k, 0, "rebind to a smaller dictionary allocated {k} times");
             let (_, k) = count(|| dd.rebind(&dict));
@@ -404,7 +404,7 @@ fn count_big<T>(at: usize, f: impl FnOnce() -> T) -> (T, u64) {
     (v, n)
 }
 
-/// R11: `frame::decompress` allocates its output once. Content sizes that are a multiple of the
+/// `frame::decompress` allocates its output once. Content sizes that are a multiple of the
 /// block size and ones with a short last block, with and without a dictionary and a checksum: at
 /// most one allocation (or reallocation) of `content_size` bytes or more, i.e. the output is not
 /// reallocated on its last block. Every other allocation of the call (the block decoder's

@@ -228,7 +228,7 @@ fn dictionary_arguments() {
     assert!(Dict::new(&[]).is_ok());
     assert!(EncoderDict::new(&[]).is_ok());
     let s = [&b"sample one, sample two"[..], b"another sample"];
-    // max_size in 1..=MAX_DICT_SIZE (DESIGN.md §7). Which variant 0 and 65,536 give is not
+    // max_size in 1..=MAX_DICT_SIZE (DESIGN.md §1). Which variant 0 and 65,536 give is not
     // named: InvalidParams or DictTooLarge.
     for m in [0usize, MAX_DICT_SIZE + 1, usize::MAX] {
         let e = simdlz::train_dictionary(&s, m).err();
@@ -508,7 +508,7 @@ fn every_byte_of_small_blocks() {
 
 /// Hand-assembled blocks of the overrun shape (literal lengths past `n_lit` inside a 4x batch,
 /// long escaped literal copies, both literal encodings and offset widths) into every decode
-/// entry on every ISA: no panic, the model's verdict, no read past `src` (R1).
+/// entry on every ISA: no panic, the model's verdict, no read past `src`.
 #[test]
 fn overrun_blocks_into_every_decode_entry() {
     let dicts = [dict_bytes("none"), dict_bytes("one"), dict_bytes("small")];

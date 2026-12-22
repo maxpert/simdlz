@@ -19,7 +19,6 @@ pub fn isas() -> Vec<Isa> {
 }
 
 /// `SIMDLZ_SEED=<n>` replays one seed; otherwise seeds `0..SIMDLZ_SEEDS` (default `default`).
-/// Counts above 20 are runs bigger than "Small" in the host's test policy: ask first.
 pub fn seeds(default: u64) -> Vec<u64> {
     if let Some(s) = std::env::var("SIMDLZ_SEED")
         .ok()

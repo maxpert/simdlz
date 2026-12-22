@@ -321,7 +321,7 @@ pub fn d2() -> Vec<Vector> {
         raw20.clone(),
         &["InputTooLarge"],
     ));
-    // §1.3: comp_len != raw_len (class not named: either reading of DESIGN §2).
+    // §1.3: comp_len != raw_len (the error class is not specified).
     v.push(err(
         "raw-comp-ne-raw-len-minus",
         "none",
