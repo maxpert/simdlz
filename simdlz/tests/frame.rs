@@ -1,7 +1,6 @@
 //! Frame v1 (FORMAT.md §2, feature `frame`), golden set F1 and one reject per rule.
 //!
-//! The reference has no frame: the F1 frames were assembled by `tools/golden-gen` from FORMAT.md §2
-//! around reference encoder blocks (XXH3-64 seed 0 for the header check, `dict_id` and checksum).
+//! The F1 frames are written by `tools/golden-gen` with the crate.
 //! `FrameOptions` defaults are not specified, so every test sets both options explicitly.
 //!
 //! Seeds: `SIMDLZ_SEEDS` (default 400), `SIMDLZ_SEED` replays one.
@@ -86,7 +85,7 @@ fn f1_golden_frames_encode_and_decode() {
         assert_eq!(
             xxh3(&f),
             v.frame_digest,
-            "{}: frame bytes differ from FORMAT §2 around the reference blocks",
+            "{}: frame bytes differ from the recorded ones",
             v.name
         );
         let back = frame::decompress(&v.stored, dd.as_ref(), usize::MAX)
@@ -167,6 +166,24 @@ fn round_trips_with_and_without_dictionary() {
                     "dict_id = low 32 bits of XXH3-64 of the dictionary"
                 );
             }
+        }
+    }
+}
+
+/// The check of `content_size` against the input length must allow for the smallest blocks there
+/// are: 1-byte raw blocks (3 bytes), and full blocks of one repeated byte.
+#[test]
+fn smallest_blocks_are_within_the_content_size_limit() {
+    for bs in [256usize, 65_536] {
+        for n in [1, bs, bs + 1, 2 * bs + 1, 3 * bs] {
+            let src = vec![0u8; n];
+            let f = frame::compress(&src, None, &opts(false, bs)).unwrap();
+            assert_eq!(
+                frame::decompress(&f, None, n).map(|b| b == src),
+                Ok(true),
+                "{n} zero bytes in blocks of {bs}: a frame of {} bytes",
+                f.len()
+            );
         }
     }
 }
@@ -285,7 +302,7 @@ fn hostile_frames_never_panic() {
             }
             b
         } else {
-            common::api::mutate(&mut r, &base)
+            common::api::mutate_bytes(&mut r, &base)
         };
         if f.len() > 21 && r.below(2) == 0 {
             reseal(&mut f);

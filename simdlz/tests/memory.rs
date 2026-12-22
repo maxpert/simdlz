@@ -122,7 +122,7 @@ fn blocks(max: usize, dict: &[u8], ed: Option<&EncoderDict>) -> Vec<(Vec<u8>, Ve
             }
         })
         .collect();
-    let (p, e) = plan(&[], &[], &lits, Some(true), true);
+    let (p, e) = plan(&[], &[], &lits, None, true);
     v.push((p.assemble(), e));
     v
 }
@@ -137,7 +137,7 @@ fn compressor_after_reserve_does_not_allocate() {
             let mem = c.memory_bytes();
             let mut dst = vec![0u8; simdlz::max_compressed_len(n)];
             let mut direct = vec![0u8; simdlz::compressed_buffer_len(n)];
-            let mut small = vec![0u8; n + 8];
+            let mut small = vec![0u8; simdlz::max_compressed_len(n)];
             for kind in KINDS {
                 for m in [1usize, 33, n / 2, n] {
                     let src = gen(kind, 71, m);

@@ -188,7 +188,7 @@ pub fn training_samples(seed: u64) -> Vec<Vec<u8>> {
 /// The seed of the golden training samples.
 pub const TRAIN_SEED: u64 = 20_261_218;
 
-/// The concatenation of samples (the reference trainer's contiguous prefix).
+/// The concatenation of samples (what the trainer reads).
 pub fn concat(samples: &[Vec<u8>]) -> Vec<u8> {
     samples.iter().flat_map(|s| s.iter().copied()).collect()
 }

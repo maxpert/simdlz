@@ -16,9 +16,9 @@
 mod common;
 
 use common::api::{encode_all, isas};
-use common::format::plan;
+use common::format::Width;
 use common::inputs::{gen, Rng};
-use common::vectors::{dict_bytes, random_program};
+use common::vectors::{dict_bytes, random_block};
 use simdlz::__internal::{
     decompress_block_into_traced, dict_decompress_block_into_traced, DecodePath,
 };
@@ -27,7 +27,7 @@ use simdlz::{
 };
 
 /// Valid sequence blocks with their dictionary and decoded bytes: encoder output (text, runs) at
-/// several sizes, and hand-built blocks with u8 and u16 offsets. `with_dict`: blocks against a
+/// several sizes, and hand-built blocks of each offset width. `with_dict`: blocks against a
 /// 100-byte dictionary instead of none.
 fn blocks(with_dict: bool) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let dict = if with_dict {
@@ -46,29 +46,13 @@ fn blocks(with_dict: bool) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         }
     }
     let mut r = Rng::new(0xDEC0_DE9A);
-    for (n, off8) in [
-        (40usize, Some(true)),
-        (1000, Some(true)),
-        (5000, Some(false)),
+    for (n, width) in [
+        (100usize, Width::U8),
+        (1000, Width::B12),
+        (5000, Width::U16),
     ] {
-        let (ops, tail) = random_program(&mut r, dict.len(), n);
-        let ops: Vec<_> = if off8 == Some(true) {
-            ops.into_iter().filter(|o| o.off <= 256).collect()
-        } else {
-            ops
-        };
-        // Filtering keeps the program valid: an op's offset only depends on what precedes it,
-        // and dropping ops shortens the output, so recheck reach and drop any that no longer fit.
-        let mut kept = Vec::new();
-        let mut d = 0usize;
-        for o in ops {
-            if o.off <= d + o.lits.len() + dict.len() {
-                d += o.lits.len() + o.ml;
-                kept.push(o);
-            }
-        }
-        let (p, e) = plan(&dict, &kept, &tail, off8, false);
-        v.push((p.assemble(), dict.clone(), e));
+        let (b, e) = random_block(&mut r, &dict, n, Some(width), false);
+        v.push((b, dict.clone(), e));
     }
     v
 }

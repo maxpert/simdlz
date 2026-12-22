@@ -16,7 +16,7 @@
 mod common;
 
 use common::api::{dec_into_cap, encode_all, isas, seeds};
-use common::format::{execute, model_decode, op, plan, Op};
+use common::format::{execute, fits, model_decode, op, plan, Op, Width};
 use common::inputs::Rng;
 use common::vectors::dict_bytes;
 use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Isa};
@@ -131,12 +131,19 @@ fn hand_built(seed: u64, with_dict: bool) -> Vec<Case> {
     (0..PER_SEED)
         .map(|i| {
             let n = r.range(300, 9_200);
-            let (ops, tail) = late_escape_program(&mut r, dict.len(), n, false);
             let rle = r.below(2) == 0;
-            let (p, raw) = plan(&dict, &ops, &tail, Some(true), rle);
+            // A program that saves less than a header is drawn again.
+            let (block, raw) = loop {
+                let (ops, tail) = late_escape_program(&mut r, dict.len(), n, false);
+                let (p, raw) = plan(&dict, &ops, &tail, Some(Width::U8), rle);
+                let b = p.assemble();
+                if fits(&b, n) {
+                    break (b, raw);
+                }
+            };
             assert_eq!(raw.len(), n, "seed {seed} case {i}: generator length");
             Case {
-                block: p.assemble(),
+                block,
                 dict: dict.clone(),
                 raw,
                 label: format!("seed {seed} hand-built {i} ({n} B, rle {rle})"),

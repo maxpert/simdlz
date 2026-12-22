@@ -1,5 +1,4 @@
-# Golden-vector generator (FORMAT.md §3). Not a workspace member: run it with run.sh, which
-# copies the frozen reference sources into ./reference first.
+# Golden-vector generator (FORMAT.md §3). Not a workspace member: run it with run.sh.
 [package]
 name = "simdlz-golden-gen"
 version = "0.0.0"
@@ -9,5 +8,5 @@ publish = false
 [workspace]
 
 [dependencies]
-simdlz_reference = { path = "reference" }
+simdlz = { path = "../../simdlz", features = ["frame"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

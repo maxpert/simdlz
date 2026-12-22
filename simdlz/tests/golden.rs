@@ -1,8 +1,9 @@
-//! Golden vectors (FORMAT.md §3), generated from the frozen reference crate by
-//! `tools/golden-gen/run.sh` (see `tests/golden/README.md`).
+//! Golden vectors (FORMAT.md §3), written by `tools/golden-gen/run.sh` from the crate (see
+//! `tests/golden/README.md`) and checked here against the FORMAT.md §1 model too, which shares no
+//! code with it.
 //!
 //! - D1 valid hand-built blocks and D2 rejects: every decode entry, every ISA.
-//! - D3 reference encoder blocks of synthetic inputs (`blocks.bin`): every decode entry, every ISA.
+//! - D3 encoded blocks of synthetic inputs (`blocks.bin`): the model, every decode entry, every ISA.
 //! - E1 encoder digests: every encode entry, every ISA, no dictionary / freq3 index
 //!   (`EncoderDict::new`) / replay index (`train_encoder_dictionary`), fresh and reloaded
 //!   (`to_bytes`/`from_bytes`). Pins G4 (DESIGN.md §3) and the two index build paths of DESIGN.md §7.
@@ -15,6 +16,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::api::{class_matches, isas, Decoders};
+use common::format::model_decode;
 use common::golden::{self, e1_input, spec_dict_bytes, xxh3};
 use common::inputs::{concat, gen, training_samples, TRAIN_SEED};
 use common::vectors::{self, Expect};
@@ -28,8 +30,8 @@ fn samples() -> Vec<Vec<u8>> {
 fn manifest_covers_every_set() {
     let m = golden::manifest();
     let count = |s: &str| m.iter().filter(|l| l.set == s).count();
-    assert!(count("D1") >= 90, "D1: {}", count("D1"));
-    assert!(count("D2") >= 80, "D2: {}", count("D2"));
+    assert!(count("D1") >= 130, "D1: {}", count("D1"));
+    assert!(count("D2") >= 140, "D2: {}", count("D2"));
     assert_eq!(count("E1"), 350);
     assert_eq!(count("T1"), 4);
     assert_eq!(count("F1"), 9);
@@ -139,16 +141,27 @@ fn d2_rejects_on_every_entry_and_isa_with_the_named_class() {
     }
 }
 
-/// The E1 blocks kept as bytes (inputs <= 4 KiB): decode with every entry and ISA, without
-/// depending on the encoder.
+/// The E1 blocks kept as bytes (inputs <= 4 KiB): decode with the model, then with every entry
+/// and ISA, without depending on the encoder.
 #[test]
-fn d3_reference_blocks_decode_on_every_entry_and_isa() {
+fn d3_stored_blocks_decode_with_the_model_and_every_entry_and_isa() {
     let bin = golden::read("blocks.bin");
     let lines: Vec<golden::Line> = golden::set("E1")
         .into_iter()
         .filter(|l| l.place.is_some())
         .collect();
     assert!(lines.len() >= 300);
+    for l in &lines {
+        let (at, len) = l.place.unwrap();
+        let got = model_decode(&bin[at..at + len], &spec_dict_bytes(&l.dict), l.raw_len);
+        assert!(
+            got.as_deref() == Ok(&e1_input(&l.name)[..]),
+            "D3 {} {}: the model does not decode the stored block to the input: {:?}",
+            l.name,
+            l.dict,
+            got.err()
+        );
+    }
     for isa in isas() {
         let mut d = Decoders::new(isa);
         for l in &lines {
@@ -214,7 +227,7 @@ fn e1_encoder_digests_on_every_isa() {
             assert_eq!(
                 xxh3(&b),
                 l.block.1,
-                "{ctx}: encoder output differs from the reference's (G4)"
+                "{ctx}: encoder output differs from the recorded block (G4)"
             );
         }
     }
@@ -257,7 +270,7 @@ fn t1_trainer_digests() {
     let t64 = simdlz::train_dictionary(&refs, 65_535).expect("train_dictionary");
     assert!(
         t64 == golden::train64k(),
-        "train_dictionary(samples, 65535) differs from the reference trainer"
+        "train_dictionary(samples, 65535) differs from the recorded dictionary"
     );
     for l in golden::set("T1") {
         let size = l.raw_len;
@@ -284,7 +297,7 @@ fn t1_trainer_digests() {
         assert_eq!(
             xxh3(&got),
             l.block.1,
-            "{}: trained dictionary differs from the reference trainer",
+            "{}: trained dictionary differs from the recorded dictionary",
             l.name
         );
     }
@@ -303,7 +316,7 @@ fn replay_encoder_dict_has_the_trained_bytes() {
     let refs: Vec<&[u8]> = s.iter().map(|v| &v[..]).collect();
     let ed = simdlz::train_encoder_dictionary(&refs, 65_535).unwrap();
     assert!(ed.as_bytes() == &golden::train64k()[..]);
-    // The reference trains on one contiguous prefix: the samples concatenated in order.
+    // Training reads the samples as one: concatenated in order.
     assert_eq!(
         concat(&s).len(),
         refs.iter().map(|r| r.len()).sum::<usize>()

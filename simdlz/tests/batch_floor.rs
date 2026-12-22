@@ -11,17 +11,16 @@
 //! - the largest valid offset (exactly its reach): every entry decodes the expected bytes;
 //! - one past its reach: every entry returns `BadOffset`, and the FORMAT model agrees.
 //!
-//! Run for u8 and u16 offsets, with no dictionary and with the 100-byte "small" dictionary, on
+//! Run for every offset width, with no dictionary and with the 100-byte "small" dictionary, on
 //! every ISA this CPU runs and every decode entry (`common::api::Decoders`: canaries around every
 //! `dst`, the `append` prefix check), through the sentinel harness (no result or `dst` may depend
-//! on bytes past the end of `src`). u8 cases whose reach + 1 exceeds 256 are not encodable and
-//! are skipped.
+//! on bytes past the end of `src`). Cases whose reach + 1 the width cannot hold are skipped.
 
 mod common;
 
 use common::api::SentinelDecoders;
 use common::api::{assert_all_ok, isas};
-use common::format::{model_decode, op, plan, MErr, Op};
+use common::format::{model_decode, op, plan, MErr, Op, WIDTHS};
 use common::vectors::dict_bytes;
 use simdlz::Error;
 
@@ -62,19 +61,18 @@ fn batch_offset_at_reach_ok_one_past_reach_bad_offset() {
     let mut cases = 0;
     for dname in ["none", "small"] {
         let dict = dict_bytes(dname);
-        for off8 in [true, false] {
+        for width in WIDTHS {
             for (k, ml_k) in (0..N_SEQ).flat_map(|k| [(k, ML), (k, 20)]) {
                 let r = reach(k, dict.len());
                 // One past reach is stored as `r` (stored = offset - 1).
-                if off8 && r > 255 {
+                if r + 1 > width.max_offset() {
                     continue;
                 }
                 cases += 1;
-                let ctx = format!("dict={dname} off8={off8} slot={k} ml={ml_k} reach={r}");
+                let ctx = format!("dict={dname} {width:?} slot={k} ml={ml_k} reach={r}");
                 // At reach: valid. plan() runs the program and asserts the offset is in reach.
                 let (ops, tail) = program(k, r, ml_k);
-                let (mut p, expected) = plan(&dict, &ops, &tail, Some(off8), false);
-                assert_eq!(p.ow, off8 as u8, "{ctx}: offset width");
+                let (mut p, expected) = plan(&dict, &ops, &tail, Some(width), false);
                 assert_eq!(p.n_seq as usize, N_SEQ, "{ctx}: n_seq");
                 assert_eq!(
                     p.toks[k] & 0x0F == 15,
@@ -89,11 +87,7 @@ fn batch_offset_at_reach_ok_one_past_reach_bad_offset() {
                     "{ctx}: model rejects the at-reach block"
                 );
                 // One past reach.
-                if off8 {
-                    p.offs[k] = r as u8;
-                } else {
-                    p.offs[2 * k..2 * k + 2].copy_from_slice(&(r as u16).to_le_bytes());
-                }
+                p.offs[k] = r as u16;
                 let bad = p.assemble();
                 assert_eq!(
                     model_decode(&bad, &dict, raw),
@@ -117,9 +111,9 @@ fn batch_offset_at_reach_ok_one_past_reach_bad_offset() {
             }
         }
     }
-    // Per match length: none: u8 slots 0..=6 (slot 7 reaches 291), u16 all 8; small: u8 slots
-    // 0..=3, u16 all 8.
-    assert_eq!(cases, 2 * (7 + 8 + 4 + 8), "case count");
+    // Per match length: none: u8 slots 0..=6 (slot 7 reaches 291); small: u8 slots 0..=3; the
+    // wider forms all 8.
+    assert_eq!(cases, 2 * (7 + 4 + 4 * 8), "case count");
     assert!(
         fails.is_empty(),
         "{} entries did not return BadOffset for an offset one past reach:\n{}",

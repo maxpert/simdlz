@@ -8,7 +8,7 @@
 
 use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa};
 
-use super::format::{reseal_len, MErr};
+use super::format::{header_len, model_decode, parse, seal, Block, MErr, Width, MAX_OVERHEAD};
 use super::inputs::Rng;
 
 pub const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
@@ -492,9 +492,41 @@ pub fn assert_matches_model(r: &Results, model: &Result<Vec<u8>, MErr>, ctx: &st
 
 // ------------------------------------------------------------------ encode
 
+/// What FORMAT.md asks of an encoder, for the block of `src`: the model decodes it to `src`; a
+/// sequence block is shorter than `src` (a raw block is written otherwise), its offsets are in the
+/// narrowest width that holds them all, and its varints are in their shortest form.
+pub fn check_encoded(block: &[u8], src: &[u8], dict: &[u8], ctx: &str) {
+    match model_decode(block, dict, src.len()) {
+        Ok(b) => assert!(
+            b == src,
+            "{ctx}: the model decodes the block to other bytes"
+        ),
+        Err(e) => panic!("{ctx}: the encoder wrote a block FORMAT.md rejects ({e:?})"),
+    }
+    if let Ok(Block::Seq(p)) = parse(block, src.len()) {
+        assert!(
+            block.len() < src.len(),
+            "{ctx}: a sequence block of {} bytes for {} input bytes",
+            block.len(),
+            src.len()
+        );
+        assert_eq!(
+            p.width,
+            Width::narrowest(p.max_offset()),
+            "{ctx}: offset width for a largest offset of {}",
+            p.max_offset()
+        );
+        assert!(
+            p.ext == p.shortest_extras(),
+            "{ctx}: a varint is not in its shortest form"
+        );
+    }
+}
+
 /// Runs every encode entry on `c` (and the one-call entries when `dict` is `None`), checks that
-/// they agree byte for byte, that the block fits `raw_len + 8` stored bytes, and that a `dst` of
-/// exactly the block length works while one byte less is `OutputTooSmall`. Returns the block.
+/// they agree byte for byte, that the block is at most `raw_len + 2` bytes and what
+/// [`check_encoded`] asks, and that a `dst` of exactly the block length works while one byte less
+/// is `OutputTooSmall`. Returns the block.
 pub fn encode_all(
     c: &mut Compressor,
     src: &[u8],
@@ -510,11 +542,17 @@ pub fn encode_all(
     })
     .unwrap_or_else(|e| panic!("{ctx} {isa:?} compress_block_into: {e:?}"));
     assert!(
-        n >= 9 && n <= src.len() + 8,
-        "{ctx}: block of {n} bytes for {} input bytes (FORMAT §1.3: at most raw_len + 8)",
+        n >= 3 && n <= src.len() + MAX_OVERHEAD,
+        "{ctx}: block of {n} bytes for {} input bytes (at most raw_len + 2)",
         src.len()
     );
     let block = into[..n].to_vec();
+    check_encoded(
+        &block,
+        src,
+        dict.map_or(&[], |d| d.as_bytes()),
+        &format!("{ctx} {isa:?}"),
+    );
     // A dst of compressed_buffer_len (the direct path): same length, same bytes, canaries intact.
     let direct = simdlz::compressed_buffer_len(src.len());
     let padded = into_checked(
@@ -594,9 +632,18 @@ pub fn encode_all(
 
 // ------------------------------------------------------------------ mutants
 
-/// A mutant of `b`: bit flips, byte sets, truncation, extension, insertion, deletion; three in
-/// four get `comp_len` and the header check recomputed so they reach the payload checks.
+/// A mutant of the block `b` ([`mutate_bytes`]); three in four get the check byte recomputed so
+/// they reach the later checks.
 pub fn mutate(r: &mut Rng, b: &[u8]) -> Vec<u8> {
+    let mut m = mutate_bytes(r, b);
+    if r.below(4) != 0 {
+        seal(&mut m);
+    }
+    m
+}
+
+/// A mutant of `b`: bit flips, byte sets, truncation, extension, insertion, deletion.
+pub fn mutate_bytes(r: &mut Rng, b: &[u8]) -> Vec<u8> {
     let mut m = b.to_vec();
     let len = m.len().max(1);
     match r.below(8) {
@@ -621,9 +668,9 @@ pub fn mutate(r: &mut Rng, b: &[u8]) -> Vec<u8> {
             }
         }
         4 => {
-            // The payload's fixed part: counts, encodings, lit_comp.
-            if m.len() > 8 {
-                let i = 8 + r.below((m.len() - 8).min(16) as u64) as usize;
+            // The header after the check byte (counts, lit_comp), or the first content byte.
+            if m.len() > 2 {
+                let i = r.range(2, header_len(m[0]).min(m.len() - 1));
                 m[i] = match r.below(3) {
                     0 => r.byte(),
                     1 => m[i].wrapping_add(1),
@@ -636,8 +683,8 @@ pub fn mutate(r: &mut Rng, b: &[u8]) -> Vec<u8> {
             m.insert(i.min(m.len()), r.byte());
         }
         6 => {
-            if m.len() > 9 {
-                let i = 8 + r.below((m.len() - 8) as u64) as usize;
+            if m.len() > 2 {
+                let i = r.range(2, m.len() - 1);
                 let k = r.range(1, 16).min(m.len() - i);
                 m.drain(i..i + k);
             }
@@ -650,9 +697,6 @@ pub fn mutate(r: &mut Rng, b: &[u8]) -> Vec<u8> {
                 m[i..i + k].fill(v);
             }
         }
-    }
-    if r.below(4) != 0 {
-        reseal_len(&mut m);
     }
     m
 }

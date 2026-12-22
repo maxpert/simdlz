@@ -1,16 +1,20 @@
 //! Round trip: `decode(encode(x)) == x` through every encode and decode entry, with and
 //! without a dictionary (freq3 index, replay index, tiny dictionaries), at the size edges
-//! (1, 2, 31, 32, 33, 4,096, 65,536 and neighbours), over incompressible, RLE-like and mixed
+//! (1, 2, 31, 32, 33, 1,024, 4,096, 65,536 and neighbours: the encoder's tables change size above
+//! 1,024 and 4,096), over incompressible, RLE-like and mixed
 //! data; plus a seeded random sweep (`SIMDLZ_SEEDS`, default 60; `SIMDLZ_SEED` replays one).
 
 mod common;
 
 use common::api::{assert_all_ok, encode_all, isas, seeds, Decoders};
+use common::format::{parse, Block, Width, RAW};
 use common::golden::train64k;
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
 use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, MAX_BLOCK_SIZE};
 
-const SIZES: [usize; 11] = [1, 2, 5, 31, 32, 33, 64, 4095, 4096, 65_535, 65_536];
+const SIZES: [usize; 14] = [
+    1, 2, 5, 31, 32, 33, 64, 1024, 1025, 4095, 4096, 4097, 65_535, 65_536,
+];
 
 /// (name, dictionary bytes, encoder dictionary) for every dictionary case.
 fn dict_cases() -> Vec<(&'static str, Vec<u8>, Option<EncoderDict>)> {
@@ -127,17 +131,74 @@ fn inputs_made_of_dictionary_content() {
     }
 }
 
-/// Incompressible data falls back to a raw block of exactly raw_len + 8 bytes (FORMAT §1.3).
+/// Incompressible data falls back to a raw block of exactly raw_len + 2 bytes.
 #[test]
 fn incompressible_is_raw_and_bounded() {
     let mut c = Compressor::new();
     for &n in &SIZES {
         let src = gen("random", 9, n);
         let b = encode_all(&mut c, &src, None, &format!("random-{n}"));
-        assert_eq!(b.len(), n + 8, "random-{n}: expected a raw block");
-        assert_eq!(b[0], 0, "random-{n}: block type");
+        assert_eq!(b.len(), n + 2, "random-{n}: expected a raw block");
+        assert_eq!(b[0], RAW, "random-{n}: tag");
     }
-    assert!(simdlz::max_compressed_len(MAX_BLOCK_SIZE) >= MAX_BLOCK_SIZE + 8);
+}
+
+/// The two encoder modes: without a dictionary, and with one that has nothing in common with
+/// the input.
+fn both_modes() -> [(&'static str, Option<EncoderDict>); 2] {
+    let d = gen("random", 0xD1C7, 1000);
+    [
+        ("no dict", None),
+        ("dict", Some(EncoderDict::new(&d).unwrap())),
+    ]
+}
+
+/// 64 random bytes, zeros, and the 64 bytes again: the zeros match at distance 1 and the repeat
+/// at one distance only, right behind a match, where an encoder has not begun to skip. The
+/// offsets are u8 if both fit, 12-bit up to 4,096 and u16 above. (That the width is the narrowest for the
+/// block's offsets is checked on every block of `encode_all`; this shows that each is used.)
+#[test]
+fn offset_width_follows_the_match_distance() {
+    for (mode, ed) in &both_modes() {
+        let mut c = Compressor::new();
+        for (dist, want) in [
+            (100usize, Width::U8),
+            (256, Width::U8),
+            (257, Width::B12),
+            (4096, Width::B12),
+            (4097, Width::U16),
+            (32_768, Width::U16),
+        ] {
+            let mark = gen("random", dist as u64, 64);
+            let src = [&mark[..], &vec![0; dist - 64], &mark].concat();
+            let ctx = format!("distance {dist}, {mode}");
+            let b = encode_all(&mut c, &src, ed.as_ref(), &ctx);
+            let Ok(Block::Seq(p)) = parse(&b, src.len()) else {
+                panic!("{ctx}: the repeat was not found (raw block)");
+            };
+            assert_eq!((p.max_offset(), p.width), (dist, want), "{ctx}");
+        }
+    }
+}
+
+/// Matches start at distance 1: a repeating pattern of any short period compresses.
+#[test]
+fn short_periods_compress() {
+    for (mode, ed) in &both_modes() {
+        let mut c = Compressor::new();
+        for period in 1..=31usize {
+            for n in [1024usize, 4096] {
+                let src: Vec<u8> = gen("random", period as u64, period)
+                    .into_iter()
+                    .cycle()
+                    .take(n)
+                    .collect();
+                let ctx = format!("period {period}, {n} B, {mode}");
+                let b = encode_all(&mut c, &src, ed.as_ref(), &ctx);
+                assert!(b.len() < n / 8, "{ctx}: {} bytes", b.len());
+            }
+        }
+    }
 }
 
 /// G4: the output does not depend on the context's history (sizes up and down, dictionaries

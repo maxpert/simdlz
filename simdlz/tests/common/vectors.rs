@@ -1,9 +1,8 @@
 //! FORMAT.md §3 sets D1 (valid hand-built blocks) and D2 (one vector per MUST-reject rule),
 //! built by [`super::format`], not by any encoder. Shared, through `#[path]`, with the golden
-//! generator (which decodes D1 with the reference decoder and records the digests); **frozen once
-//! the goldens exist**.
+//! generator (which records their digests); **frozen once the goldens exist**.
 
-use super::format::{execute, op, plan, raw_block, reseal_len, seal, Op, Parts};
+use super::format::{fits, op, plan, raw_block, seal, seal_as, Op, Parts, Width, WIDTHS};
 use super::inputs::{random, text, Rng};
 
 /// Expected result of a vector: the decoded bytes, or one of the listed error classes
@@ -81,15 +80,39 @@ pub fn random_program(r: &mut Rng, dict_len: usize, raw_len: usize) -> (Vec<Op>,
     (ops, tail)
 }
 
-fn ok(
-    set: &'static str,
-    name: &str,
-    dict: &'static str,
-    block: Vec<u8>,
-    expected: Vec<u8>,
-) -> Vector {
+/// [`random_program`], drawn again until its block fits the length limit for `raw_len`: very
+/// short programs often save less than a header. Returns the block and its output.
+pub fn random_block(
+    r: &mut Rng,
+    dict: &[u8],
+    raw_len: usize,
+    width: Option<Width>,
+    rle: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    for _ in 0..10_000 {
+        let (ops, tail) = random_program(r, dict.len(), raw_len);
+        let max = width.map_or(65_536, Width::max_offset);
+        if ops.is_empty() || ops.iter().any(|o| o.off > max) {
+            continue;
+        }
+        let (p, e) = plan(dict, &ops, &tail, width, rle);
+        let b = p.assemble();
+        if fits(&b, raw_len) {
+            return (b, e);
+        }
+    }
+    panic!("no program of {raw_len} bytes fits (width {width:?}, RLE {rle})");
+}
+
+fn ok(name: &str, dict: &'static str, block: Vec<u8>, expected: Vec<u8>) -> Vector {
+    assert!(
+        fits(&block, expected.len()),
+        "{name}: a block of {} bytes for {}",
+        block.len(),
+        expected.len()
+    );
     Vector {
-        set,
+        set: "D1",
         name: name.to_string(),
         dict,
         raw_len: expected.len(),
@@ -110,9 +133,17 @@ fn err(name: &str, dict: &'static str, raw_len: usize, block: Vec<u8>, classes: 
 }
 
 /// A sequence block from a plan, assembled, with its expected output.
-fn seq(dict: &str, ops: &[Op], tail: &[u8], off8: Option<bool>, rle: bool) -> (Vec<u8>, Vec<u8>) {
-    let (p, e) = plan(&dict_bytes(dict), ops, tail, off8, rle);
+fn seq(dict: &str, ops: &[Op], tail: &[u8], width: Option<Width>, rle: bool) -> (Vec<u8>, Vec<u8>) {
+    let (p, e) = plan(&dict_bytes(dict), ops, tail, width, rle);
     (p.assemble(), e)
+}
+
+fn width_name(w: Width) -> &'static str {
+    match w {
+        Width::U8 => "u8",
+        Width::U16 => "u16",
+        Width::B12 => "12bit",
+    }
 }
 
 #[allow(clippy::same_item_push)]
@@ -135,483 +166,481 @@ fn rle_exact(r: &mut Rng, a: usize, b: usize, c: usize) -> (Vec<u8>, Vec<u8>) {
     for _ in 0..c {
         let x = r.byte();
         sec.extend_from_slice(&[0x80, x]);
-        lits.extend_from_slice(&[x; 4]);
+        lits.extend([x; 4]);
     }
     (sec, lits)
 }
 
-/// An all-literal sequence block whose RLE section is `sec` (decoding to `lits`).
-fn rle_only_parts(sec: Vec<u8>, lits: &[u8]) -> Parts {
-    let (mut p, _) = plan(&[], &[], lits, Some(true), true);
-    p.lit_comp = Some(sec.len() as u32);
-    p.lit_sec = sec;
-    p
+/// A block without sequences whose RLE section is `sec`, claiming `n_lit` literals.
+fn rle_only(sec: Vec<u8>, n_lit: usize) -> Parts {
+    Parts::new(Width::U8, true, n_lit, sec, vec![], vec![], vec![])
+}
+
+/// `n_seq` sequences of width `w`: literals that fill the width's reach (5,000 for u16) and a
+/// match, then 6-byte matches at offsets spread over the whole reach, so that every bit of the
+/// values varies.
+fn spread(w: Width, n_seq: usize) -> Vec<Op> {
+    let reach = w.max_offset().min(5000);
+    let mut ops = vec![op(&random(reach as u64, reach), reach, 19)];
+    ops.extend((1..n_seq).map(|i| op(b"", 1 + i * 0x9E5 % reach, 6)));
+    ops
 }
 
 /// D1: valid blocks (FORMAT.md §3).
 pub fn d1() -> Vec<Vector> {
     let mut v = Vec::new();
     let mut r = Rng::new(0xD1);
-    // Raw blocks; raw_len 1, 5, 20, 4,096, 65,536 (the longest block: 65,544 bytes).
+    // Raw blocks; 65,538 bytes is the longest block.
     for n in [1usize, 5, 20, 4096, 65_536] {
         let data = random(n as u64, n);
-        v.push(ok(
-            "D1",
-            &format!("raw-{n}"),
-            "none",
-            raw_block(&data),
-            data,
-        ));
+        v.push(ok(&format!("raw-{n}"), "none", raw_block(&data), data));
     }
-    v.push(ok(
-        "D1",
-        "raw-65536-ff",
-        "none",
-        raw_block(&[0xFF; 65_536]),
-        vec![0xFF; 65_536],
-    ));
-    // All-literal sequence blocks (n_seq 0, n_lit = raw_len: the n_lit limit).
-    for n in [1usize, 20] {
-        let data = random(100 + n as u64, n);
-        let (b, e) = seq("none", &[], &data, Some(true), false);
-        v.push(ok("D1", &format!("lits-only-{n}"), "none", b, e));
+    let ff = vec![0xFF; 65_536];
+    v.push(ok("raw-65536-ff", "none", raw_block(&ff), ff));
+    // No sequences: only runs make such a block short enough. n_lit = raw_len is the n_lit limit.
+    for n in [10usize, 100, 65_536] {
+        let (b, e) = seq("none", &[], &vec![0xFF; n], None, true);
+        v.push(ok(&format!("lits-only-rle-{n}"), "none", b, e));
     }
-    let (b, e) = seq("none", &[], &[0xFF; 100], Some(true), true);
-    v.push(ok("D1", "lits-only-rle-ff-100", "none", b, e));
-    // The longest sequence block (65,544 bytes), RLE literals.
-    let (sec, lits) = rle_exact(&mut r, 502, 60, 305);
-    let p = rle_only_parts(sec, &lits);
-    assert_eq!(p.assemble().len(), 65_544);
-    v.push(ok("D1", "seq-65544-bytes", "none", p.assemble(), lits));
-    // u8 and u16 offsets, raw and RLE literals.
+    // The longest sequence block (65,538 bytes).
+    let (sec, lits) = rle_exact(&mut r, 502, 88, 298);
+    let b = rle_only(sec, lits.len()).assemble();
+    assert_eq!((b.len(), lits.len()), (65_538, 65_536));
+    v.push(ok("seq-65538-bytes", "none", b, lits));
+    // The smallest: exactly raw_len + 2 bytes.
+    let (b, e) = seq("none", &[op(b"a", 1, 6)], b"", None, false);
+    assert_eq!((b.len(), e.len()), (9, 7));
+    v.push(ok("seq-9-bytes", "none", b, e));
+    // No literals at all, stored as an empty run section.
+    let (b, e) = seq("one", &[op(b"", 1, 30)], b"", None, true);
+    v.push(ok("rle-no-literals", "one", b, e));
+    // Every width with raw and RLE literals; one group of 3 (spare bits in the 12-bit form).
     let ops = vec![
         op(b"abcdefgh", 8, 20),
         op(b"0123456789abcdefghijklmnopqrstuvwxyz", 36, 40),
         op(b"", 70, 5),
     ];
-    for (off8, rle) in [(true, false), (false, false), (true, true), (false, true)] {
-        let (b, e) = seq("none", &ops, b"tail", Some(off8), rle);
-        v.push(ok(
-            "D1",
-            &format!("small-off8-{off8}-rle-{rle}"),
-            "none",
-            b,
-            e,
-        ));
+    for w in WIDTHS {
+        for (rle, lits) in [(false, "raw"), (true, "rle")] {
+            let (b, e) = seq("none", &ops, b"tail", Some(w), rle);
+            v.push(ok(&format!("small-{}-{lits}", width_name(w)), "none", b, e));
+        }
     }
-    // In-output offsets 1..=31 (overlapping matches), 32, 255, 256 (largest u8), 257.
-    for off in (1..=31).chain([32, 255, 256, 257]) {
+    // Last groups of 1 to 4, alone, after one group and after two.
+    for w in WIDTHS {
+        for n in 1..=12 {
+            let (b, e) = seq("none", &spread(w, n), b"end", Some(w), false);
+            v.push(ok(&format!("groups-{}-{n}", width_name(w)), "none", b, e));
+        }
+    }
+    // In-output offsets 1..=33 (overlapping matches) and the limits of each width.
+    for off in (1..=33).chain([255, 256, 257, 4095, 4096, 4097]) {
         let lits = random(200 + off as u64, off);
-        let (b, e) = seq(
-            "none",
-            &[op(&lits, off, 40 + off), op(b"x", off, 5)],
-            b"end",
-            None,
-            false,
-        );
-        v.push(ok("D1", &format!("off-{off}"), "none", b, e));
+        let ops = [op(&lits, off, 40 + off), op(b"x", off, 5)];
+        let (p, e) = plan(&[], &ops, b"end", None, false);
+        let want = match off {
+            0..=256 => Width::U8,
+            257..=4096 => Width::B12,
+            _ => Width::U16,
+        };
+        assert_eq!(p.width, want);
+        v.push(ok(&format!("off-{off}"), "none", p.assemble(), e));
     }
     // Varint escapes of 1, 2 and 3 bytes on literal and match lengths.
     for extra in [0usize, 127, 128, 16_383, 16_384] {
         let lits = text(300 + extra as u64, 15 + extra);
-        let (b, e) = seq("none", &[op(&lits, 7, 5)], b"", None, false);
-        v.push(ok("D1", &format!("ll-escape-{extra}"), "none", b, e));
+        let (b, e) = seq("none", &[op(&lits, 7, 19)], b"", None, false);
+        v.push(ok(&format!("ll-escape-{extra}"), "none", b, e));
         let (b, e) = seq("none", &[op(b"abcdefg", 7, 20 + extra)], b"", None, false);
-        v.push(ok("D1", &format!("ml-escape-{extra}"), "none", b, e));
+        v.push(ok(&format!("ml-escape-{extra}"), "none", b, e));
     }
     // A non-shortest varint is accepted (FORMAT.md §1.6): ll = 15 + 5 written as [0x85, 0x00].
-    let lits = random(400, 20);
-    let (mut p, e) = plan(&[], &[op(&lits, 20, 5)], b"", Some(true), false);
+    let (mut p, e) = plan(&[], &[op(&random(400, 20), 20, 19)], b"", None, false);
     assert_eq!(p.ext, vec![5]);
     p.ext = vec![0x85, 0x00];
-    p.pad = p.canonical_pad();
-    v.push(ok("D1", "varint-non-shortest", "none", p.assemble(), e));
-    // Many sequences: no pad (tokens + offsets >= 32).
-    let ops: Vec<Op> = (0..40)
-        .map(|i| op(&[b'a' + (i % 26) as u8], 1, 5))
-        .collect();
-    let (b, e) = seq("none", &ops, b"", Some(true), false);
-    v.push(ok("D1", "no-pad-40-seqs", "none", b, e));
-    // n_seq at its limit (raw_len / 5): 4 matches of 5 bytes, the first from a 1-byte dictionary.
-    let ops: Vec<Op> = (0..4).map(|_| op(b"", 1, 5)).collect();
-    let (b, e) = seq("one", &ops, b"", None, false);
-    assert_eq!(e.len(), 20);
-    v.push(ok("D1", "nseq-limit-dict-one", "one", b, e));
+    v.push(ok("varint-non-shortest", "none", p.assemble(), e));
+    // n_seq at its limit (raw_len / 5): 5-byte matches, the first from a 1-byte dictionary.
+    for n_seq in [4usize, 13_107] {
+        let ops = vec![op(b"", 1, 5); n_seq];
+        let (b, e) = seq("one", &ops, b"", None, false);
+        assert_eq!(e.len() / 5, n_seq);
+        v.push(ok(&format!("nseq-limit-{n_seq}"), "one", b, e));
+    }
     // Matches reaching the dictionary's first byte.
-    let (b, e) = seq("one", &[op(b"abc", 4, 5)], b"!", None, false);
-    v.push(ok("D1", "dict-one-first-byte", "one", b, e));
+    let (b, e) = seq("one", &[op(b"abc", 4, 9)], b"!", None, false);
+    v.push(ok("dict-one-first-byte", "one", b, e));
     let (b, e) = seq("small", &[op(b"abc", 103, 50)], b"", None, false);
-    v.push(ok("D1", "dict-small-first-byte", "small", b, e));
+    v.push(ok("dict-small-first-byte", "small", b, e));
     let (b, e) = seq("synth64k", &[op(b"q", 65_536, 300)], b"", None, false);
-    v.push(ok("D1", "dict-64k-off-65536", "synth64k", b, e));
+    v.push(ok("dict-64k-off-65536", "synth64k", b, e));
     let (b, e) = seq("synth64k", &[op(b"", 65_535, 9)], b"", None, false);
-    v.push(ok("D1", "dict-64k-first-byte-at-0", "synth64k", b, e));
-    // Random valid programs: every dictionary, raw_len 5, 20, 4,096, 65,536, raw and RLE literals.
+    v.push(ok("dict-64k-first-byte-at-0", "synth64k", b, e));
+    // Random valid programs: every dictionary, raw and RLE literals.
     for dict in ["none", "one", "small", "synth64k"] {
-        let dl = dict_bytes(dict).len();
-        for n in [5usize, 20, 4096, 65_536] {
+        let db = dict_bytes(dict);
+        for n in [40usize, 300, 4096, 65_536] {
             for rle in [false, true] {
-                let mut pr =
-                    Rng::new(0xD1_0000 ^ ((dl as u64) << 20) ^ ((n as u64) << 1) ^ rle as u64);
-                let (ops, tail) = random_program(&mut pr, dl, n);
-                let (b, e) = seq(dict, &ops, &tail, None, rle);
-                assert_eq!(e.len(), n);
-                v.push(ok("D1", &format!("prog-{dict}-{n}-rle-{rle}"), dict, b, e));
+                let seed = ((db.len() as u64) << 20) ^ ((n as u64) << 1) ^ rle as u64;
+                let mut pr = Rng::new(0xD1_0000 ^ seed);
+                let (b, e) = random_block(&mut pr, &db, n, None, rle);
+                v.push(ok(&format!("prog-{dict}-{n}-rle-{rle}"), dict, b, e));
             }
         }
     }
     v
 }
 
-/// D2: rejects, one per MUST-reject rule of FORMAT.md §1, with the error class where
-/// FORMAT/DESIGN name one.
+/// A block of the format that preceded this one (never released): 8-byte header with the payload
+/// length, 12-byte fixed part, literals, token, offset, extras, zero pad. It decoded to 108 bytes.
+const OLD_FORMAT: [u8; 60] = {
+    let mut b = [0u8; 60];
+    let head = [
+        0x01, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x93, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x8F, 0x07,
+        0x90, 0x01,
+    ];
+    let mut i = 0;
+    while i < head.len() {
+        b[i] = head[i];
+        i += 1;
+    }
+    b
+};
+
+/// D2: rejects, at least one per MUST-reject rule of FORMAT.md §1, with the error class where the
+/// format or the documentation of `Error` name one. Unless a vector is about the check byte, its
+/// check byte is right, so that the rule in question is what rejects it.
 pub fn d2() -> Vec<Vector> {
     let mut v = Vec::new();
     let mut r = Rng::new(0xD2);
-    let lits20 = random(120, 20);
-    let (base_p, _) = plan(&[], &[], &lits20, Some(true), false);
-    let base = base_p.assemble(); // valid all-literal block, raw_len 20
+    const LEN: &[&str] = &["LengthMismatch", "BadHeader", "InputTooLarge", "Corrupt"];
+    const LONG: &[&str] = &["InputTooLarge", "BadHeader", "LengthMismatch"];
+    const TAG: &[&str] = &["Unsupported", "BadHeader"];
 
-    // §1.2 header.
-    let mut b = base.clone();
-    b[7] ^= 1;
-    v.push(err("hdr-check", "none", 20, b, &["BadHeader"]));
-    for (i, name) in [(1usize, "hdr-reserved-1"), (2, "hdr-reserved-2")] {
-        let mut b = base.clone();
-        b[i] = 1;
-        seal(&mut b);
-        v.push(err(name, "none", 20, b, &["BadHeader"]));
+    // The three header shapes: raw, sequences, sequences with RLE literals.
+    let raw = raw_block(&random(120, 20));
+    let (pt, et) = plan(&[], &[op(b"abcdefgh", 8, 40)], b"", None, false);
+    let seqb = pt.assemble();
+    let (pr, er) = plan(&[], &[op(&[7; 20], 20, 40)], b"", None, true);
+    let rleb = pr.assemble();
+    let shapes = [
+        ("raw", &raw, 20, 2usize),
+        ("seq", &seqb, et.len(), 6),
+        ("rle", &rleb, er.len(), 8),
+    ];
+
+    // The check byte: itself, every other header byte, and the block length it covers.
+    for (name, b, n, hl) in shapes {
+        for bit in 0..8 {
+            let mut m = b.clone();
+            m[1] ^= 1 << bit;
+            v.push(err(
+                &format!("check-{name}-bit{bit}"),
+                "none",
+                n,
+                m,
+                &["BadHeader"],
+            ));
+        }
+        for i in 2..hl {
+            let mut m = b.clone();
+            m[i] ^= 1;
+            v.push(err(
+                &format!("check-{name}-byte{i}"),
+                "none",
+                n,
+                m,
+                &["BadHeader"],
+            ));
+        }
+        // Truncated inside the header, with the check byte of the full block and one that fits.
+        for k in 0..hl {
+            v.push(err(
+                &format!("header-{name}-short-{k}"),
+                "none",
+                n,
+                b[..k].to_vec(),
+                &["BadHeader"],
+            ));
+            let mut m = b[..k].to_vec();
+            seal(&mut m);
+            if k >= 2 {
+                v.push(err(
+                    &format!("header-{name}-short-{k}-sealed"),
+                    "none",
+                    n,
+                    m,
+                    &["BadHeader", "Corrupt"],
+                ));
+            }
+        }
     }
-    for k in 0..8 {
+    for (name, b, n) in [("seq", &seqb, et.len()), ("rle", &rleb, er.len())] {
+        let mut m = b.clone();
+        m.push(0);
         v.push(err(
-            &format!("hdr-short-{k}"),
+            &format!("check-{name}-longer"),
             "none",
-            20,
-            base[..k].to_vec(),
+            n,
+            m,
+            &["BadHeader"],
+        ));
+        let mut m = b.clone();
+        m.pop();
+        v.push(err(
+            &format!("check-{name}-shorter"),
+            "none",
+            n,
+            m,
             &["BadHeader"],
         ));
     }
-    for (delta, name) in [(1i64, "comp-len-plus-1"), (-1, "comp-len-minus-1")] {
-        let mut b = base.clone();
-        let c = (u32::from_le_bytes([b[3], b[4], b[5], b[6]]) as i64 + delta) as u32;
-        b[3..7].copy_from_slice(&c.to_le_bytes());
-        seal(&mut b);
-        v.push(err(name, "none", 20, b, &["BadHeader"]));
+
+    // Tags. Each is put on the block that a decoder looking only at the low bits would accept.
+    for t in [0x00u8, 0x08, 0x40, 0x88, 0xC0, 0xF8] {
+        let mut m = raw.clone();
+        m[0] = t;
+        seal(&mut m);
+        v.push(err(&format!("tag-{t:02x}-raw"), "none", 20, m, TAG));
     }
-    let mut b = base.clone();
-    b.push(0);
-    v.push(err("trailing-byte", "none", 20, b, &["BadHeader"]));
-    let mut b = base.clone();
-    b.pop();
-    v.push(err("truncated-1", "none", 20, b, &["BadHeader"]));
-    // Reserved block types.
-    for t in [2u8, 3, 255] {
-        let mut b = base.clone();
-        b[0] = t;
-        seal(&mut b);
-        v.push(err(&format!("type-{t}"), "none", 20, b, &["Unsupported"]));
+    for t in [0x01u8, 0x09, 0x41, 0x89, 0xC1, 0xF9] {
+        let mut m = seqb.clone();
+        m[0] = t;
+        seal(&mut m);
+        v.push(err(&format!("tag-{t:02x}-seq"), "none", et.len(), m, TAG));
     }
-    // §1.1 limits on raw_len and on the block length.
-    let raw20 = raw_block(&lits20);
-    v.push(err("raw-len-0", "none", 0, raw20.clone(), &["EmptyInput"]));
+    for t in [0x05u8, 0x0D, 0x8D, 0xFD] {
+        let mut m = rleb.clone();
+        m[0] = t;
+        seal(&mut m);
+        v.push(err(&format!("tag-{t:02x}-rle"), "none", er.len(), m, TAG));
+    }
+    // 0x84 (raw with RLE literals) on a raw block and on a block of runs.
+    let mut m = raw.clone();
+    m[0] = 0x84;
+    seal_as(&mut m, 2);
+    v.push(err("tag-84-raw", "none", 20, m, TAG));
+    let mut p = rle_only(vec![0x80 | 16, 7], 20);
+    p.tag = 0x84;
+    v.push(err("tag-84-rle", "none", 20, p.assemble(), TAG));
+    v.push(err("old-format", "none", 108, OLD_FORMAT.to_vec(), TAG));
+
+    // Limits on raw_len and on the block length.
+    v.push(err("raw-len-0", "none", 0, raw.clone(), &["EmptyInput"]));
     v.push(err(
         "raw-len-65537",
         "none",
         65_537,
-        raw20.clone(),
+        raw.clone(),
         &["InputTooLarge"],
     ));
-    // §1.3: comp_len != raw_len (the error class is not specified).
-    v.push(err(
-        "raw-comp-ne-raw-len-minus",
-        "none",
-        19,
-        raw20.clone(),
-        &["LengthMismatch", "BadHeader"],
-    ));
-    v.push(err(
-        "raw-comp-ne-raw-len-plus",
-        "none",
-        21,
-        raw20.clone(),
-        &["LengthMismatch", "BadHeader"],
-    ));
-    let (sec, lits) = rle_exact(&mut r, 501, 104, 326);
-    let p = rle_only_parts(sec, &lits);
-    assert_eq!(p.assemble().len(), 65_545);
-    v.push(err(
-        "block-65545-bytes",
-        "none",
-        65_536,
-        p.assemble(),
-        &["InputTooLarge"],
-    ));
-    let (p, _) = plan(&[], &[], &random(121, 65_536), Some(true), false);
-    v.push(err(
-        "block-65588-bytes",
-        "none",
-        65_536,
-        p.assemble(),
-        &["InputTooLarge"],
-    ));
+    for n in [18usize, 19, 21, 22] {
+        v.push(err(&format!("raw-20-as-{n}"), "none", n, raw.clone(), LEN));
+    }
+    let mut m = raw[..2].to_vec();
+    seal(&mut m);
+    v.push(err("raw-no-content", "none", 1, m, LEN));
+    // One byte over raw_len + 2, valid otherwise.
+    let (b, e) = seq("none", &[op(b"a", 1, 5)], b"", None, false);
+    assert_eq!(b.len(), e.len() + 3);
+    v.push(err("seq-3-over", "none", e.len(), b, LONG));
+    let (b, e) = seq("none", &[], &random(121, 20), None, false);
+    assert_eq!(b.len(), e.len() + 6);
+    v.push(err("lits-only-raw-20", "none", e.len(), b, LONG));
+    let (sec, lits) = rle_exact(&mut r, 501, 132, 319);
+    let b = rle_only(sec, lits.len()).assemble();
+    assert_eq!((b.len(), lits.len()), (65_539, 65_536));
+    v.push(err("seq-65539-bytes", "none", 65_536, b, LONG));
 
-    // §1.4 fixed part.
-    let mut b = raw_block(&base[8..8 + 11]);
-    b[0] = 1;
-    seal(&mut b);
-    v.push(err("payload-11", "none", 20, b, &["Corrupt", "BadHeader"]));
-    let (pr, _) = plan(&[], &[], &[7u8; 20], Some(true), true);
-    let mut b = raw_block(&pr.payload()[..15]);
-    b[0] = 1;
+    // Counts.
+    for (name, p, n) in [("seq", &pt, et.len()), ("rle", &pr, er.len())] {
+        let mut p = p.clone();
+        p.bit31 = true;
+        v.push(err(
+            &format!("bit31-{name}"),
+            "none",
+            n,
+            p.assemble(),
+            &["Corrupt", "BadHeader", "Unsupported"],
+        ));
+    }
+    let (b, _) = seq("one", &[op(b"", 1, 5), op(b"", 1, 5)], b"", None, true);
+    v.push(err("nseq-limit-plus-1", "one", 9, b, &["*"]));
+    let (b, _) = seq("none", &[], &[9; 21], None, true);
+    v.push(err("nlit-limit-plus-1", "none", 20, b, &["*"]));
+    // All 17 bits of n_lit count: 65,536 + 8 literals are not 8.
+    let mut p = pt.clone();
+    p.n_lit += 65_536;
+    v.push(err("nlit-bit16", "none", et.len(), p.assemble(), &["*"]));
+
+    // Sections past the end: by one byte and by many.
+    let mut b = seqb.clone();
+    let k = b.len() - pt.ext.len() - 1;
+    b.truncate(k);
     seal(&mut b);
     v.push(err(
-        "payload-15-rle",
+        "sections-1-past-end",
         "none",
-        20,
+        et.len(),
         b,
         &["Corrupt", "BadHeader"],
     ));
-    for x in [2u8, 3, 255] {
-        let mut p = base_p.clone();
-        p.lit_enc = x;
-        v.push(err(
-            &format!("lit-enc-{x}"),
-            "none",
-            20,
-            p.assemble(),
-            &["Unsupported"],
-        ));
-    }
-    for x in [1u8, 2] {
-        let mut p = base_p.clone();
-        p.b9 = x;
-        v.push(err(
-            &format!("byte9-{x}"),
-            "none",
-            20,
-            p.assemble(),
-            &["Unsupported", "Corrupt", "BadHeader"],
-        ));
-    }
-    for x in [1u8, 255] {
-        let mut p = base_p.clone();
-        p.b10 = x;
-        v.push(err(
-            &format!("byte10-{x}"),
-            "none",
-            20,
-            p.assemble(),
-            &["Corrupt", "BadHeader"],
-        ));
-    }
-    for x in [2u8, 255] {
-        let mut p = base_p.clone();
-        p.ow = x;
-        v.push(err(
-            &format!("off-width-{x}"),
-            "none",
-            20,
-            p.assemble(),
-            &["Unsupported"],
-        ));
-    }
-    // §1.1 n_seq and n_lit limits, + 1 (the limits themselves are D1 vectors).
-    let ops: Vec<Op> = (0..4).map(|_| op(b"", 1, 5)).collect();
-    let (p, _) = plan(&dict_bytes("one"), &ops, b"", None, false);
-    v.push(err("nseq-limit-plus-1", "one", 19, p.assemble(), &["*"]));
-    v.push(err("nlit-limit-plus-1", "none", 19, base.clone(), &["*"]));
-    // Sections that do not fit; fewer than 32 bytes after the literal section.
-    let mut p = base_p.clone();
-    p.pad = vec![0; 31];
-    v.push(err("after-lits-31", "none", 20, p.assemble(), &["Corrupt"]));
-    let mut p = base_p.clone();
-    p.n_lit = 20 + 33;
-    v.push(err(
-        "lits-past-payload",
-        "none",
-        64,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let (pr, _) = plan(&[], &[], &[7u8; 20], Some(true), true);
-    let mut p = pr.clone();
-    p.lit_comp = Some(p.lit_sec.len() as u32 + 40);
-    v.push(err(
-        "rle-lit-comp-past-payload",
-        "none",
-        20,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let (pt, _) = plan(&[], &[op(b"abcdefgh", 8, 20)], b"", Some(true), false);
     let mut p = pt.clone();
-    p.n_seq = 40;
-    p.pad = vec![];
-    v.push(err(
-        "tokens-past-payload",
-        "none",
-        200,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    // §1.5 RLE literal section.
-    let mut p = pr.clone();
-    p.n_lit = 21;
-    v.push(err(
-        "rle-short-output",
-        "none",
-        21,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pr.clone();
-    p.n_lit = 19;
-    v.push(err(
-        "rle-long-output",
-        "none",
-        20,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pr.clone();
-    p.lit_sec.push(0);
-    p.lit_comp = Some(p.lit_sec.len() as u32);
-    v.push(err(
-        "rle-section-not-consumed",
-        "none",
-        20,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pr.clone();
-    p.lit_sec = vec![4, 1, 2, 3];
-    p.lit_comp = Some(4);
-    p.n_lit = 5;
-    v.push(err(
-        "rle-literal-run-past-section",
-        "none",
-        5,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pr.clone();
-    p.lit_sec = vec![0x80];
-    p.lit_comp = Some(1);
-    p.n_lit = 4;
-    v.push(err(
-        "rle-fill-without-byte",
-        "none",
-        4,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    // §1.6 sequences.
+    p.n_lit = 40;
+    v.push(err("lits-past-end", "none", 80, p.assemble(), &["Corrupt"]));
+    for c in [pr.lit_sec.len() as u16 + 40, u16::MAX] {
+        let mut p = pr.clone();
+        p.lit_comp = Some(c);
+        v.push(err(
+            &format!("lit-comp-{c}-past-end"),
+            "none",
+            er.len(),
+            p.assemble(),
+            &["Corrupt"],
+        ));
+    }
+    for n_seq in [2u32, 4, 5, 40] {
+        let mut p = pt.clone();
+        p.n_seq = n_seq;
+        p.n_lit = 0;
+        p.lit_sec = vec![];
+        p.ext = vec![];
+        v.push(err(
+            &format!("groups-{n_seq}-past-end"),
+            "none",
+            200,
+            p.assemble(),
+            &["Corrupt"],
+        ));
+    }
+
+    // Spare bits after an odd number of 12-bit values.
+    for n in [1usize, 3, 5, 7] {
+        let (p, e) = plan(&[], &spread(Width::B12, n), b"end", None, false);
+        assert_eq!(p.width, Width::B12);
+        for spare in [1u8, 8] {
+            let mut p = p.clone();
+            p.spare = spare;
+            v.push(err(
+                &format!("spare-bits-{n}-{spare}"),
+                "none",
+                e.len(),
+                p.assemble(),
+                &["Corrupt"],
+            ));
+        }
+    }
+
+    // RLE literal section. The leading run of 31 equal bytes keeps the block short enough.
+    let run = |rest: &[u8]| [&[0x80 | 27, 7][..], rest].concat();
+    for (name, sec, n_lit, raw_len) in [
+        ("rle-short-output", run(&[]), 32, 32),
+        ("rle-long-output", run(&[]), 30, 31),
+        ("rle-section-not-consumed", run(&[0]), 31, 31),
+        ("rle-literal-run-past-section", run(&[4, 1, 2, 3]), 36, 36),
+        ("rle-fill-without-byte", run(&[0x80]), 35, 35),
+    ] {
+        let b = rle_only(sec, n_lit).assemble();
+        v.push(err(name, "none", raw_len, b, &["Corrupt"]));
+    }
+
+    // Sequences: literals past n_lit, output past raw_len.
     let mut p = pt.clone();
     p.n_lit = 5;
     p.lit_sec.truncate(5);
     v.push(err(
         "literal-copy-past-n_lit",
         "none",
-        28,
+        et.len(),
         p.assemble(),
         &["Corrupt"],
     ));
-    let (p, _) = plan(&[], &[op(b"0123456789", 10, 20)], b"", Some(true), false);
-    v.push(err(
-        "match-past-raw_len",
-        "none",
-        25,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pt.clone();
-    p.toks[0] = 0x80; // ll 8, ml 5
-    v.push(err("literal-past-raw_len", "none", 7, p.assemble(), &["*"]));
-    // Offsets: reach + 1, with and without a dictionary, u8 and u16.
-    for (name, dict, ops, off8) in [
+    let (b, _) = seq("none", &[op(b"0123456789", 10, 30)], b"", None, false);
+    v.push(err("match-past-raw_len", "none", 39, b, &["Corrupt"]));
+    let ops = [op(b"ab", 2, 30), op(b"0123456789ab", 1, 5)];
+    let (b, _) = seq("none", &ops, b"", None, false);
+    v.push(err("literal-past-raw_len", "none", 40, b, &["*"]));
+
+    // Offsets: one past the reach, with and without a dictionary, in each width that holds it.
+    for (name, dict, ops) in [
+        ("nodict-at-0", "none", vec![op(b"", 1, 12)]),
+        ("nodict", "none", vec![op(b"abcd", 5, 12)]),
+        ("dict-one-at-0", "one", vec![op(b"", 2, 12)]),
+        ("dict-small", "small", vec![op(b"abcd", 105, 12)]),
         (
-            "offset-reach-plus-1-nodict-off8",
+            "second-seq",
             "none",
-            vec![op(b"abcd", 5, 5)],
-            Some(true),
+            vec![op(b"abcd", 4, 12), op(b"", 17, 5)],
         ),
-        (
-            "offset-reach-plus-1-nodict-off16",
-            "none",
-            vec![op(b"abcd", 5, 5)],
-            Some(false),
-        ),
-        (
-            "offset-reach-plus-1-dict-one-at-0",
-            "one",
-            vec![op(b"", 2, 5)],
-            Some(true),
-        ),
-        (
-            "offset-reach-plus-1-dict-small",
-            "small",
-            vec![op(b"abcd", 105, 5)],
-            Some(false),
-        ),
-        (
-            "offset-reach-plus-1-second-seq",
-            "none",
-            vec![op(b"abcd", 4, 5), op(b"", 10, 5)],
-            Some(true),
-        ),
+        ("b12", "none", vec![op(&random(122, 4095), 4096, 19)]),
+        ("u16", "none", vec![op(&random(123, 65_000), 65_001, 19)]),
     ] {
-        // Build with a valid offset, then raise it by one (plan() checks reach).
-        let mut good = ops.clone();
-        let last = good.len() - 1;
-        good[last].off -= 1;
-        let (mut p, _) = plan(&dict_bytes(dict), &good, b"", off8, false);
-        let raw = execute(&dict_bytes(dict), &good, b"").len();
-        let bad = ops[last].off - 1; // stored value
-        if p.ow == 1 {
-            p.offs[last] = bad as u8;
-        } else {
-            p.offs[2 * last..2 * last + 2].copy_from_slice(&(bad as u16).to_le_bytes());
+        for w in WIDTHS {
+            let last = ops.len() - 1;
+            if ops[last].off > w.max_offset() {
+                continue;
+            }
+            // Planned at offset 1 of a stand-in dictionary (plan() checks the reach).
+            let mut good = ops.clone();
+            good[last].off = 1;
+            let (mut p, e) = plan(&[0], &good, b"", Some(w), false);
+            p.offs[last] = (ops[last].off - 1) as u16;
+            v.push(err(
+                &format!("offset-past-reach-{name}-{}", width_name(w)),
+                dict,
+                e.len(),
+                p.assemble(),
+                &["BadOffset"],
+            ));
         }
-        v.push(err(name, dict, raw, p.assemble(), &["BadOffset"]));
     }
-    // Varints.
-    let ops20: Vec<Op> = (0..19)
-        .map(|_| op(b"a", 1, 5))
-        .chain([op(&[b'q'; 215], 1, 5)])
-        .collect();
-    let (pv, _) = plan(&[], &ops20, b"", Some(true), false);
-    assert_eq!(pv.ext.len(), 2);
-    assert!(pv.pad.is_empty());
-    let raw_v = execute(&[], &ops20, b"").len();
-    let mut p = pv.clone();
-    p.ext.pop();
-    v.push(err(
-        "varint-past-extras",
-        "none",
-        raw_v,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pv.clone();
-    p.ext = vec![0xE0, 0, 0];
-    v.push(err(
-        "varint-first-byte-e0",
-        "none",
-        raw_v,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pv.clone();
-    p.ext = vec![0xFF, 0xFF, 0xFF];
-    v.push(err(
-        "varint-first-byte-ff",
-        "none",
-        raw_v,
-        p.assemble(),
-        &["Corrupt"],
-    ));
+
+    // Varints: running past the extras (the group behind them must not be read), a first byte
+    // with no meaning, and extras left over.
+    for (len, extra) in [(1usize, 25), (2, 200), (3, 16_384)] {
+        let (p, e) = plan(&[], &[op(&vec![b'q'; 15 + extra], 1, 19)], b"", None, false);
+        assert_eq!(p.ext.len(), len);
+        for keep in 0..len {
+            let mut p = p.clone();
+            p.ext.truncate(keep);
+            v.push(err(
+                &format!("varint-{keep}-of-{len}"),
+                "none",
+                e.len(),
+                p.assemble(),
+                &["Corrupt"],
+            ));
+        }
+    }
+    for b0 in [0xE0u8, 0xFF] {
+        let mut p = pt.clone();
+        p.ext = vec![b0, 0, 0];
+        v.push(err(
+            &format!("varint-first-byte-{b0:02x}"),
+            "none",
+            et.len(),
+            p.assemble(),
+            &["Corrupt"],
+        ));
+    }
+    for (name, extra) in [
+        ("nonzero", vec![1u8]),
+        ("zero", vec![0]),
+        ("32", vec![0; 24]),
+    ] {
+        let mut p = pt.clone();
+        p.ext.extend(extra);
+        v.push(err(
+            &format!("extras-unconsumed-{name}"),
+            "none",
+            et.len(),
+            p.assemble(),
+            &["Corrupt"],
+        ));
+    }
+
     // Remaining literals != remaining output.
-    let (pl, el) = plan(&[], &[op(b"abcdefgh", 8, 20)], b"tail", Some(true), false);
+    let (pl, el) = plan(&[], &[op(b"abcdefgh", 8, 20)], b"tail", None, false);
     let mut p = pl.clone();
     p.n_lit += 1;
     p.lit_sec.push(b'!');
@@ -629,77 +658,43 @@ pub fn d2() -> Vec<Vector> {
         pl.assemble(),
         &["LengthMismatch"],
     ));
-    // Extras not fully consumed; non-canonical pad.
-    let mut p = pv.clone();
-    p.ext.push(1);
-    v.push(err(
-        "extras-unconsumed-nonzero",
-        "none",
-        raw_v,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = pv.clone();
-    p.ext.push(0);
-    v.push(err(
-        "extras-unconsumed-zero",
-        "none",
-        raw_v,
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    let mut p = base_p.clone();
-    p.pad[5] = 1;
-    v.push(err("pad-nonzero", "none", 20, p.assemble(), &["Corrupt"]));
-    let mut p = base_p.clone();
-    p.pad.push(0);
-    v.push(err("pad-33", "none", 20, p.assemble(), &["Corrupt"]));
-    let (pe, ee) = plan(&[], &[op(&[b'k'; 20], 20, 5)], b"", Some(true), false);
-    let mut p = pe.clone();
-    p.pad.push(0);
-    v.push(err(
-        "pad-one-long-after-extras",
-        "none",
-        ee.len(),
-        p.assemble(),
-        &["Corrupt"],
-    ));
-    // Truncation at every section boundary: resealed (class not named) and not (BadHeader).
-    let ops_t = vec![op(&[b'r'; 30], 30, 40), op(b"xy", 300, 25)];
+
+    // Truncation at every section boundary and inside the groups, with the full block's check
+    // byte and with one that fits.
     let mut tr = Rng::new(0x7);
-    let mut lits = Vec::new();
-    for _ in 0..400 {
-        lits.push(b'a' + tr.below(3) as u8);
-    }
-    let ops_t: Vec<Op> = std::iter::once(op(&lits, 1, 5)).chain(ops_t).collect();
-    let (pt2, et2) = plan(&[], &ops_t, b"", Some(false), true);
-    let full = pt2.assemble();
-    let mut cut = vec![8usize, 12, 16, 20, 24];
-    let mut at = 24 + pt2.lit_sec.len();
-    cut.push(at);
-    at += pt2.toks.len();
-    cut.push(at);
-    at += pt2.offs.len();
-    cut.push(at);
-    at += pt2.ext.len();
-    cut.push(at);
-    cut.push(at + 1);
-    cut.push(full.len() - 1);
-    for c in cut {
-        assert!(c < full.len());
-        let mut b = full[..c].to_vec();
+    let lits: Vec<u8> = (0..400).map(|_| b'a' + tr.below(3) as u8).collect();
+    let mut ops = vec![op(&lits, 1, 5), op(&[b'r'; 30], 30, 40)];
+    ops.extend((0..5).map(|i| op(b"xy", 300 + i, 25)));
+    let (p, e) = plan(&[], &ops, b"", None, true);
+    assert_eq!((p.width, p.toks.len()), (Width::B12, 7));
+    let full = p.assemble();
+    let lits_end = 8 + p.lit_sec.len();
+    let groups = lits_end + p.ext.len();
+    for cut in [
+        2,
+        6,
+        8,
+        lits_end - 1,
+        lits_end,
+        groups,
+        groups + 4,
+        groups + 10,
+        groups + 13,
+        full.len() - 1,
+    ] {
+        let mut b = full[..cut].to_vec();
         v.push(err(
-            &format!("truncated-at-{c}"),
+            &format!("truncated-at-{cut}"),
             "none",
-            et2.len(),
+            e.len(),
             b.clone(),
             &["BadHeader"],
         ));
-        reseal_len(&mut b);
+        seal(&mut b);
         v.push(err(
-            &format!("truncated-resealed-at-{c}"),
+            &format!("truncated-sealed-at-{cut}"),
             "none",
-            et2.len(),
+            e.len(),
             b,
             &["*"],
         ));

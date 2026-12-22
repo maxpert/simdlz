@@ -135,7 +135,7 @@ fn same_results(want: &Results, got: &Results, ctx: &str) {
     }
 }
 
-/// Valid blocks (D1, reference blocks, random programs) and their mutants: the same result as scalar.
+/// Valid blocks (D1, stored encoder blocks, random programs) and their mutants: the same result as scalar.
 #[test]
 fn decode_results_identical_across_isas() {
     let all = isas();

@@ -9,7 +9,7 @@
 //! on `Err`) to be the same: a decoder that reads past the end of `src` copies sentinel bytes
 //! into `dst`. Two known over-read blocks are pinned with a 0xEE sentinel and a count of 0xEE bytes.
 //!
-//! `max_compressed_len` is the true bound `raw_len + 8`, and a `dst` of exactly that size
+//! `max_compressed_len` is the true bound `raw_len + 2`, and a `dst` of exactly that size
 //! always works.
 //!
 //! Buffer-size API: the slice decode entries take `raw_len` and any `dst.len() >= raw_len`
@@ -195,7 +195,7 @@ fn assert_no_sentinel(name: &str, block: &[u8], raw_len: usize, prefill: bool) {
     );
     let buf = placed(block, EE);
     let src = &buf[..block.len()];
-    let (pre, pre_out) = plan(&[], &[], &vec![EE; MAX_BLOCK_SIZE], Some(true), true);
+    let (pre, pre_out) = plan(&[], &[], &vec![EE; MAX_BLOCK_SIZE], None, true);
     let pre = pre.assemble();
     let small = Dict::new(&dict_bytes("small")).unwrap();
     // The bytes of a slice entry's dst scanned for 0xEE: all of it (padding included: unspecified
@@ -319,19 +319,22 @@ fn r1_repro_b_sixty_thousand_byte_over_read() {
     assert_no_sentinel("repro B", &b, n, false);
 }
 
-/// A full batch moves the literal cursor past `n_lit`, then the 1x loop (`ll` 3,000) or the
-/// exact loop (`ll` 4,000, `raw_len` 4,096) copies literals from past the end of `src` unless the
-/// end-of-batch literal check (dec/mod.rs `if l_ptr > l_end`) stops it. Pins that check.
+/// Sequences move the literal cursor past `n_lit`, then one asks for a long literal copy, near
+/// the end of the output or not: it would come from past the end of `src` unless the literal total
+/// is checked first, however many sequences the decoder takes at once.
 #[test]
 fn r1_batch_past_n_lit_then_long_literal() {
-    for (ll, n) in [
-        (3000usize, 4096usize),
-        (4000, 4096),
-        (60_000, 65_536),
-        (40, 300),
+    for (lead, ll, n) in [
+        (4usize, 3000usize, 4096usize),
+        (4, 4000, 4096),
+        (4, 60_000, 65_536),
+        (4, 40, 300),
+        (64, 3000, 4096),
+        (256, 60_000, 65_536),
     ] {
-        let (b, n) = batch_then_long_literal(ll, n, false);
-        assert_no_sentinel(&format!("batch then ll {ll} (raw_len {n})"), &b, n, false);
+        let b = batch_then_long_literal(lead, ll, false);
+        let name = format!("{lead} sequences then ll {ll} (raw_len {n})");
+        assert_no_sentinel(&name, &b, n, false);
     }
 }
 
@@ -340,7 +343,7 @@ fn r1_batch_past_n_lit_then_long_literal() {
 #[test]
 fn r1_rle_literal_variants() {
     for (ll, n) in [(3000usize, 4096usize), (4000, 4096), (60_000, 65_536)] {
-        let (b, n) = batch_then_long_literal(ll, n, true);
+        let b = batch_then_long_literal(4, ll, true);
         assert_no_sentinel(
             &format!("RLE batch then ll {ll} (raw_len {n})"),
             &b,
@@ -349,7 +352,7 @@ fn r1_rle_literal_variants() {
         );
     }
     for (extra, n) in [(3985usize, 4096usize), (59_985, 65_536), (200, 1000)] {
-        let (b, n) = repro_a_rle(extra, n);
+        let b = repro_a_rle(extra);
         assert_no_sentinel(
             &format!("RLE repro A, extra {extra} (raw_len {n})"),
             &b,
@@ -430,6 +433,9 @@ fn compress_entries_respect_dst() {
                     let b = encode_all(&mut c, &src, dict, &ctx);
                     // Any dst shorter than the block: OutputTooSmall, canaries intact.
                     for m in [0usize, 1, 8, b.len() / 2, b.len() - 1] {
+                        if m >= b.len() {
+                            continue;
+                        }
                         let r = into_checked(m, &format!("{ctx} dst {m}"), |d| {
                             c.compress_block_into(&src, dict, d).map(|_| ())
                         });
@@ -456,10 +462,7 @@ fn max_compressed_len_covers_every_block() {
     let mut last = 0;
     for n in 1..=MAX_BLOCK_SIZE {
         let m = simdlz::max_compressed_len(n);
-        assert!(
-            m >= n + 8,
-            "max_compressed_len({n}) = {m} < raw_len + 8 (FORMAT §1.3)"
-        );
+        assert!(m >= n + 2, "max_compressed_len({n}) = {m} < raw_len + 2");
         assert!(m >= last, "max_compressed_len is not monotonic at {n}");
         last = m;
     }
@@ -470,32 +473,32 @@ fn max_compressed_len_covers_every_block() {
 /// `max_compressed_len` is usable in constants (it stays a `const fn`).
 const MCL_4096: usize = simdlz::max_compressed_len(4096);
 
-/// `max_compressed_len(n)` is the true bound `n + 8` (FORMAT §1.3), saturating, monotonic.
+/// `max_compressed_len(n)` is the true bound `n + 2` (a raw block), saturating, monotonic.
 #[test]
 fn max_compressed_len_is_the_true_bound() {
-    assert_eq!(MCL_4096, 4096 + 8, "max_compressed_len(4096) in a const");
+    assert_eq!(MCL_4096, 4096 + 2, "max_compressed_len(4096) in a const");
     let mut wrong = Vec::new();
     for n in 0..=MAX_BLOCK_SIZE + 16 {
         let m = simdlz::max_compressed_len(n);
-        if m != n + 8 {
+        if m != n + 2 {
             wrong.push((n, m));
         }
     }
     assert!(
         wrong.is_empty(),
-        "max_compressed_len(n) must be n + 8 (the encoder's working room is not part of the \
+        "max_compressed_len(n) must be n + 2 (the encoder's working room is not part of the \
          public bound); {} sizes differ, first (n, value): {:?}",
         wrong.len(),
         &wrong[..wrong.len().min(4)]
     );
-    for n in [usize::MAX, usize::MAX - 1, usize::MAX - 8, usize::MAX - 7] {
+    for n in [usize::MAX, usize::MAX - 1, usize::MAX - 2] {
         assert_eq!(
             simdlz::max_compressed_len(n),
             usize::MAX,
             "saturates at {n}"
         );
     }
-    assert_eq!(simdlz::max_compressed_len(usize::MAX - 9), usize::MAX - 1);
+    assert_eq!(simdlz::max_compressed_len(usize::MAX - 3), usize::MAX - 1);
 }
 
 /// The sizes of the bound sweep: every size to 1,100, then a stride of primes to 65,536, and the
@@ -546,7 +549,7 @@ fn compress_into_a_dst_of_max_compressed_len_always_succeeds() {
                     .unwrap_or_else(|e| {
                         panic!("{ctx}: compress_block_into with dst = max_compressed_len: {e:?}")
                     });
-                    assert!(k <= n + 8, "{ctx}: block of {k} bytes");
+                    assert!(k <= n + 2, "{ctx}: block of {k} bytes");
                     let mut big = Vec::new();
                     c.compress_block_append(&src, dict, &mut big).unwrap();
                     assert!(got[..k] == big[..], "{ctx}: bytes differ from a roomy dst");
