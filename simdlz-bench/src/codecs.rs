@@ -1,0 +1,454 @@
+//! The codecs under test, each behind [`Codec`] and each writing its own block format.
+
+use std::ffi::{c_char, c_int, c_void, CStr};
+
+use simdlz::{
+    train_encoder_dictionary, Compressor, Decompressor, Dict, DictDecompressor, EncoderDict,
+    MAX_DICT_SIZE,
+};
+use zstd::zstd_safe::{zstd_sys, CParameter};
+use zxc_sys as zxc;
+
+// The LZ4 library is the one that `lzzzz` builds and links.
+use lzzzz as _;
+
+/// Size of the samples that the C dictionary builders are given.
+const SAMPLE: usize = 4096;
+
+/// One codec, with or without a dictionary. Failures of the libraries are bugs here and panic.
+pub trait Codec {
+    /// Compresses `src` into `dst` and returns the length of the block.
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize;
+    /// Decompresses `block`, which holds `raw_len` bytes, into `out`. Returns the length written.
+    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize;
+}
+
+/// The codecs in the order of the report. Each dictionary is trained on `training`.
+pub fn all(training: &[u8], block: usize) -> Vec<(&'static str, Box<dyn Codec>)> {
+    vec![
+        ("simdlz+dict", Box::new(SimdlzDict::new(training))),
+        ("lz4+dict", Box::new(Lz4Dict::new(training))),
+        ("simdlz", Box::new(Simdlz::new())),
+        ("lz4", Box::new(Lz4::new())),
+        ("zstd+dict", Box::new(Zstd::with_dictionary(training))),
+        ("zstd", Box::new(Zstd::new())),
+        ("zxc+dict", Box::new(Zxc::new(block, train_zxc(training)))),
+        ("zxc", Box::new(Zxc::new(block, Vec::new()))),
+    ]
+}
+
+/// Bytes a destination needs for every codec to decompress a block of `raw_len` bytes into it.
+pub fn output_len(raw_len: usize) -> usize {
+    // SAFETY: a pure function of its argument.
+    let zxc = unsafe { zxc::zxc_decompress_block_bound(raw_len) };
+    simdlz::decompressed_buffer_len(raw_len).max(zxc)
+}
+
+/// The versions of the C libraries.
+pub fn versions() -> String {
+    // SAFETY: both functions return a pointer to a static NUL-terminated string.
+    let (lz4, zxc) = unsafe {
+        (
+            CStr::from_ptr(LZ4_versionString()),
+            CStr::from_ptr(zxc::zxc_version_string()),
+        )
+    };
+    format!(
+        "lz4 {} zstd {} zxc {}",
+        lz4.to_string_lossy(),
+        zstd::zstd_safe::version_string(),
+        zxc.to_string_lossy()
+    )
+}
+
+// ------------------------------------------------------------------ simdlz
+
+struct Simdlz {
+    c: Compressor,
+    d: Decompressor,
+}
+
+impl Simdlz {
+    fn new() -> Self {
+        Simdlz {
+            c: Compressor::new(),
+            d: Decompressor::new(),
+        }
+    }
+}
+
+impl Codec for Simdlz {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        self.c.compress_block_into(src, None, dst).expect("simdlz")
+    }
+    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+        self.d
+            .decompress_block_into(block, raw_len, out)
+            .expect("simdlz")
+    }
+}
+
+struct SimdlzDict {
+    c: Compressor,
+    dict: EncoderDict,
+    d: DictDecompressor,
+}
+
+impl SimdlzDict {
+    fn new(training: &[u8]) -> Self {
+        let dict = train_encoder_dictionary(&[training], MAX_DICT_SIZE).expect("simdlz training");
+        let decoder = Dict::new(dict.as_bytes()).expect("simdlz dictionary");
+        SimdlzDict {
+            c: Compressor::new(),
+            d: DictDecompressor::new(&decoder),
+            dict,
+        }
+    }
+}
+
+impl Codec for SimdlzDict {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        self.c
+            .compress_block_into(src, Some(&self.dict), dst)
+            .expect("simdlz")
+    }
+    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+        self.d
+            .decompress_block_into(block, raw_len, out)
+            .expect("simdlz")
+    }
+}
+
+// ------------------------------------------------------------------ LZ4
+
+extern "C" {
+    fn LZ4_createStream() -> *mut c_void;
+    fn LZ4_freeStream(stream: *mut c_void) -> c_int;
+    fn LZ4_loadDict(stream: *mut c_void, dict: *const c_char, len: c_int) -> c_int;
+    fn LZ4_attach_dictionary(working: *mut c_void, dictionary: *const c_void);
+    fn LZ4_resetStream_fast(stream: *mut c_void);
+    fn LZ4_compress_fast_continue(
+        stream: *mut c_void,
+        src: *const c_char,
+        dst: *mut c_char,
+        src_len: c_int,
+        capacity: c_int,
+        acceleration: c_int,
+    ) -> c_int;
+    fn LZ4_compress_fast_extState(
+        state: *mut c_void,
+        src: *const c_char,
+        dst: *mut c_char,
+        src_len: c_int,
+        capacity: c_int,
+        acceleration: c_int,
+    ) -> c_int;
+    fn LZ4_decompress_safe(
+        src: *const c_char,
+        dst: *mut c_char,
+        src_len: c_int,
+        capacity: c_int,
+    ) -> c_int;
+    fn LZ4_decompress_safe_usingDict(
+        src: *const c_char,
+        dst: *mut c_char,
+        src_len: c_int,
+        capacity: c_int,
+        dict: *const c_char,
+        dict_len: c_int,
+    ) -> c_int;
+    fn LZ4_versionString() -> *const c_char;
+}
+
+fn c_len(len: usize) -> c_int {
+    c_int::try_from(len).expect("length fits a C int")
+}
+
+/// An `LZ4_stream_t`, freed on drop.
+struct Lz4Stream(*mut c_void);
+
+impl Lz4Stream {
+    fn new() -> Self {
+        // SAFETY: no arguments; the result is checked.
+        let stream = unsafe { LZ4_createStream() };
+        assert!(!stream.is_null(), "LZ4_createStream failed");
+        Lz4Stream(stream)
+    }
+}
+
+impl Drop for Lz4Stream {
+    fn drop(&mut self) {
+        // SAFETY: created by LZ4_createStream and freed only here.
+        unsafe { LZ4_freeStream(self.0) };
+    }
+}
+
+/// LZ4 level 1 through `LZ4_compress_fast_extState`.
+struct Lz4 {
+    state: Lz4Stream,
+}
+
+impl Lz4 {
+    fn new() -> Self {
+        Lz4 {
+            state: Lz4Stream::new(),
+        }
+    }
+}
+
+impl Codec for Lz4 {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        // SAFETY: a stream object is a valid, aligned state; both buffers are passed with their
+        // lengths.
+        let n = unsafe {
+            LZ4_compress_fast_extState(
+                self.state.0,
+                src.as_ptr().cast(),
+                dst.as_mut_ptr().cast(),
+                c_len(src.len()),
+                c_len(dst.len()),
+                1,
+            )
+        };
+        assert!(n > 0, "LZ4 compression failed");
+        n as usize
+    }
+    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+        assert!(raw_len <= out.len());
+        // SAFETY: LZ4 reads `block.len()` bytes and writes at most `raw_len <= out.len()`.
+        let n = unsafe {
+            LZ4_decompress_safe(
+                block.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+                c_len(block.len()),
+                c_len(raw_len),
+            )
+        };
+        usize::try_from(n).expect("LZ4 decompression failed")
+    }
+}
+
+/// LZ4 level 1 with an attached dictionary (the stream interface).
+struct Lz4Dict {
+    working: Lz4Stream,
+    /// Holds pointers into `dict`.
+    loaded: Lz4Stream,
+    dict: Vec<u8>,
+}
+
+impl Lz4Dict {
+    /// LZ4 has no trainer of its own: this takes the content of a dictionary from zstd's builder.
+    fn new(training: &[u8]) -> Self {
+        let trained = train_zstd(training, MAX_DICT_SIZE + 1 + 1024);
+        // SAFETY: the pointer and length are those of `trained`.
+        let header = unsafe {
+            zstd_sys::ZDICT_getDictHeaderSize(trained.as_ptr().cast(), trained.len() as _)
+        };
+        let content = &trained[header..];
+        let dict = content[content.len().saturating_sub(MAX_DICT_SIZE)..].to_vec();
+        let loaded = Lz4Stream::new();
+        // SAFETY: `dict` lives as long as `loaded` and its heap buffer never moves.
+        unsafe { LZ4_loadDict(loaded.0, dict.as_ptr().cast(), c_len(dict.len())) };
+        Lz4Dict {
+            working: Lz4Stream::new(),
+            loaded,
+            dict,
+        }
+    }
+}
+
+impl Codec for Lz4Dict {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        // SAFETY: both streams are live, the dictionary behind `loaded` is owned by `self`, and
+        // both buffers are passed with their lengths.
+        let n = unsafe {
+            LZ4_resetStream_fast(self.working.0);
+            LZ4_attach_dictionary(self.working.0, self.loaded.0);
+            LZ4_compress_fast_continue(
+                self.working.0,
+                src.as_ptr().cast(),
+                dst.as_mut_ptr().cast(),
+                c_len(src.len()),
+                c_len(dst.len()),
+                1,
+            )
+        };
+        assert!(n > 0, "LZ4 compression failed");
+        n as usize
+    }
+    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+        assert!(raw_len <= out.len());
+        // SAFETY: LZ4 reads `block` and `dict` within the lengths given and writes at most
+        // `raw_len <= out.len()`.
+        let n = unsafe {
+            LZ4_decompress_safe_usingDict(
+                block.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+                c_len(block.len()),
+                c_len(raw_len),
+                self.dict.as_ptr().cast(),
+                c_len(self.dict.len()),
+            )
+        };
+        usize::try_from(n).expect("LZ4 decompression failed")
+    }
+}
+
+// ------------------------------------------------------------------ zstd
+
+fn train_zstd(training: &[u8], size: usize) -> Vec<u8> {
+    let samples: Vec<&[u8]> = training.chunks(SAMPLE).collect();
+    zstd::dict::from_samples(&samples, size).expect("zstd training")
+}
+
+/// zstd level 1, one frame per block. The frames omit the content size and the dictionary ID,
+/// which the blocks of the other codecs do not store either.
+struct Zstd {
+    c: zstd::bulk::Compressor<'static>,
+    d: zstd::bulk::Decompressor<'static>,
+}
+
+impl Zstd {
+    fn new() -> Self {
+        Self::configure(
+            zstd::bulk::Compressor::new(1).expect("zstd"),
+            zstd::bulk::Decompressor::new().expect("zstd"),
+        )
+    }
+    fn with_dictionary(training: &[u8]) -> Self {
+        let dict = train_zstd(training, MAX_DICT_SIZE);
+        Self::configure(
+            zstd::bulk::Compressor::with_dictionary(1, &dict).expect("zstd dictionary"),
+            zstd::bulk::Decompressor::with_dictionary(&dict).expect("zstd dictionary"),
+        )
+    }
+    fn configure(
+        mut c: zstd::bulk::Compressor<'static>,
+        d: zstd::bulk::Decompressor<'static>,
+    ) -> Self {
+        for p in [
+            CParameter::ContentSizeFlag(false),
+            CParameter::DictIdFlag(false),
+        ] {
+            c.set_parameter(p).expect("zstd parameter");
+        }
+        Zstd { c, d }
+    }
+}
+
+impl Codec for Zstd {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        self.c.compress_to_buffer(src, dst).expect("zstd")
+    }
+    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+        self.d
+            .decompress_to_buffer(block, &mut out[..raw_len])
+            .expect("zstd")
+    }
+}
+
+// ------------------------------------------------------------------ ZXC
+
+/// The content of a dictionary from ZXC's trainer. Its shared Huffman table is used only by
+/// levels 6 and 7.
+fn train_zxc(training: &[u8]) -> Vec<u8> {
+    let samples: Vec<*const c_void> = training.chunks(SAMPLE).map(|s| s.as_ptr().cast()).collect();
+    let sizes: Vec<usize> = training.chunks(SAMPLE).map(<[u8]>::len).collect();
+    let mut dict = vec![0u8; zxc::ZXC_DICT_SIZE_MAX];
+    // SAFETY: `samples` and `sizes` describe the same chunks of `training`, and `dict` is
+    // writable for its length.
+    let n = unsafe {
+        zxc::zxc_dict_train_content(
+            samples.as_ptr(),
+            sizes.as_ptr(),
+            samples.len(),
+            dict.as_mut_ptr().cast(),
+            dict.len(),
+        )
+    };
+    assert!(n > 0, "ZXC training failed: {n}");
+    dict.truncate(n as usize);
+    dict
+}
+
+/// ZXC level 3 through its block interface, without checksums.
+struct Zxc {
+    c: *mut zxc::zxc_cctx,
+    d: *mut zxc::zxc_dctx,
+    /// Both contexts hold pointers into it. Empty: no dictionary.
+    _dict: Vec<u8>,
+}
+
+impl Zxc {
+    fn new(block: usize, dict: Vec<u8>) -> Self {
+        // ZXC's block sizes are powers of two from 4 KiB.
+        let block_size = block.next_power_of_two().max(4096) as i64;
+        // SAFETY: the contexts are checked before use. `dict` moves into the returned value
+        // without moving its heap buffer, so it outlives them.
+        unsafe {
+            let c = zxc::zxc_create_cctx();
+            let d = zxc::zxc_create_dctx();
+            assert!(!c.is_null() && !d.is_null(), "ZXC context");
+            for (param, value) in [
+                (zxc::ZXC_C_LEVEL, i64::from(zxc::ZXC_LEVEL_DEFAULT)),
+                (zxc::ZXC_C_BLOCK_SIZE, block_size),
+            ] {
+                assert_eq!(zxc::zxc_cctx_set_param(c, param, value), zxc::ZXC_OK);
+            }
+            if !dict.is_empty() {
+                let (p, n) = (dict.as_ptr().cast(), dict.len());
+                assert_eq!(
+                    zxc::zxc_cctx_set_dict(c, p, n, std::ptr::null()),
+                    zxc::ZXC_OK
+                );
+                assert_eq!(
+                    zxc::zxc_dctx_set_dict(d, p, n, std::ptr::null()),
+                    zxc::ZXC_OK
+                );
+            }
+            Zxc { c, d, _dict: dict }
+        }
+    }
+}
+
+impl Codec for Zxc {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        // SAFETY: a live context, and both buffers passed with their lengths.
+        let n = unsafe {
+            zxc::zxc_compress_block(
+                self.c,
+                src.as_ptr().cast(),
+                src.len(),
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+            )
+        };
+        assert!(n > 0, "ZXC compression failed: {n}");
+        n as usize
+    }
+    fn decompress(&mut self, block: &[u8], raw_len: usize, out: &mut [u8]) -> usize {
+        // SAFETY: a pure function of its argument.
+        let capacity = unsafe { zxc::zxc_decompress_block_bound(raw_len) }.min(out.len());
+        // SAFETY: a live context; `capacity` is at most `out.len()`.
+        let n = unsafe {
+            zxc::zxc_decompress_block(
+                self.d,
+                block.as_ptr().cast(),
+                block.len(),
+                out.as_mut_ptr().cast(),
+                capacity,
+            )
+        };
+        usize::try_from(n).expect("ZXC decompression failed")
+    }
+}
+
+impl Drop for Zxc {
+    fn drop(&mut self) {
+        // SAFETY: created in `new` and freed only here.
+        unsafe {
+            zxc::zxc_free_cctx(self.c);
+            zxc::zxc_free_dctx(self.d);
+        }
+    }
+}
