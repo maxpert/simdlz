@@ -1,16 +1,16 @@
 //! Round trip: `decode(encode(x)) == x` through every encode and decode entry, with and
 //! without a dictionary (freq3 index, replay index, tiny dictionaries), at the size edges
 //! (1, 2, 31, 32, 33, 1,024, 4,096, 65,536 and neighbours: the encoder's tables change size above
-//! 1,024 and 4,096), over incompressible, RLE-like and mixed
-//! data; plus a seeded random sweep (`SIMDLZ_SEEDS`, default 60; `SIMDLZ_SEED` replays one).
+//! 1,024 and 4,096; above 16,384 a dictionary is searched through a copy of its index), over
+//! incompressible, RLE-like and mixed data; plus a seeded random sweep (`SIMDLZ_SEEDS`, default 60; `SIMDLZ_SEED` replays one).
 
 mod common;
 
 use common::api::{assert_all_ok, encode_all, isas, seeds, Decoders};
-use common::format::{parse, Block, Width, RAW};
+use common::format::{model_decode, parse, Block, Width, RAW};
 use common::golden::train64k;
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
-use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, MAX_BLOCK_SIZE};
+use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, Isa, MAX_BLOCK_SIZE};
 
 const SIZES: [usize; 14] = [
     1, 2, 5, 31, 32, 33, 64, 1024, 1025, 4095, 4096, 4097, 65_535, 65_536,
@@ -127,6 +127,190 @@ fn inputs_made_of_dictionary_content() {
                 );
             }
             assert_eq!(dd.decompress_block_ref(&b, n).unwrap(), &src[..]);
+        }
+    }
+}
+
+/// Block sizes around 16,384 bytes, above which a block with a dictionary is searched through one
+/// table that starts as a copy of the index, and around the 16-bit wrap of its positions.
+const LARGE_SIZES: [usize; 5] = [16_384, 16_385, 32_768, 65_535, 65_536];
+
+/// `part` again and again, each time behind 5 to 60 random bytes.
+fn in_noise(part: &[u8], seed: u64, n: usize) -> Vec<u8> {
+    let mut r = Rng::new(seed);
+    let mut v = Vec::with_capacity(n + part.len() + 60);
+    while v.len() < n {
+        let noise = r.range(5, 60);
+        v.extend((0..noise).map(|_| r.byte()));
+        v.extend_from_slice(part);
+    }
+    v.truncate(n);
+    v
+}
+
+/// Blocks of `n` bytes that use `dict` in different ways, and some that do not.
+fn large_inputs(dict: &[u8], n: usize) -> Vec<(&'static str, Vec<u8>)> {
+    let len = dict.len();
+    let cycle = |from: usize| dict[from..].iter().copied().cycle().take(n).collect();
+    let last = &dict[len - len.min(40)..];
+    vec![
+        // From the first byte: the match at the start of the block has the largest distance there
+        // is. It runs from the dictionary into the block.
+        ("whole dictionary", cycle(0)),
+        ("second half", cycle(len / 2)),
+        ("last bytes", cycle(len - len.min(40))),
+        // In reach at every position of the block.
+        ("last bytes in noise", in_noise(last, 1, n)),
+        // Out of reach later in the block if the dictionary is large.
+        ("first bytes in noise", in_noise(&dict[..len.min(40)], 2, n)),
+        // The last 8 bytes of a block are not searched, but a match can cover them.
+        ("last bytes at the end", {
+            let mut v = gen("random", 3, n - last.len());
+            v.extend_from_slice(last);
+            v
+        }),
+        ("runs", gen("runs", 4, n)),
+        ("zero", gen("zero", 4, n)),
+        ("random", gen("random", 5, n)),
+        ("json", gen("json", 6, n)),
+    ]
+}
+
+/// Dictionaries of random bytes and of JSON: in the first, only the planted matches are there.
+fn large_dicts() -> Vec<(String, Vec<u8>)> {
+    let mut v = Vec::new();
+    for kind in ["random", "json"] {
+        for len in [1usize, 8, 1000, 32_768, 65_535] {
+            v.push((format!("{kind}-{len}"), gen(kind, 0xD1C, len)));
+        }
+    }
+    v
+}
+
+/// Large blocks with a dictionary: the model decodes them, so does every entry, and every
+/// instruction set writes the same bytes.
+#[test]
+fn large_blocks_with_dictionaries() {
+    let all = isas();
+    let mut cs: Vec<Compressor> = all
+        .iter()
+        .map(|&i| Compressor::with_isa(i).unwrap())
+        .collect();
+    let mut ds: Vec<Decoders> = all.iter().map(|&i| Decoders::new(i)).collect();
+    for (name, dict) in large_dicts() {
+        let ed = EncoderDict::new(&dict).unwrap();
+        for n in LARGE_SIZES {
+            for (input, src) in large_inputs(&dict, n) {
+                let ctx = format!("{input}, {n} B, dictionary {name}");
+                let scalar = encode_all(&mut cs[0], &src, Some(&ed), &ctx);
+                assert!(
+                    model_decode(&scalar, &dict, n).as_ref() == Ok(&src),
+                    "{ctx}: the model does not decode the block to the input"
+                );
+                for (c, d) in cs.iter_mut().zip(&mut ds) {
+                    let ctx = format!("{ctx} ({:?})", d.isa);
+                    let b = encode_all(c, &src, Some(&ed), &ctx);
+                    assert!(b == scalar, "{ctx}: bytes differ from scalar (G4)");
+                    let r = d.run(&b, &dict, n, false, &ctx);
+                    assert_all_ok(&r, &src, &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// The end of a dictionary is found from every part of a large block, and all of a dictionary
+/// from its start.
+#[test]
+fn large_blocks_use_the_dictionary() {
+    let mut c = Compressor::new();
+    for len in [1000usize, 32_768, 65_535] {
+        let dict = gen("random", 0xD1C, len);
+        let ed = EncoderDict::new(&dict).unwrap();
+        for n in LARGE_SIZES {
+            // Noise of 5 to 60 bytes, then 40 bytes that are in the dictionary and, after the
+            // first time, in the block as well.
+            let part = &dict[len - 40..];
+            let ctx = format!("{n} B, dictionary of {len} B");
+            let src = in_noise(part, 1, n);
+            let b = encode_all(&mut c, &src, Some(&ed), &ctx);
+            assert!(b.len() < n * 6 / 10, "{ctx}, last bytes: {}", b.len());
+            // 32 bytes of the last 32 KiB of the dictionary at a time, each only once.
+            let from = len - len.min(32_000);
+            let src: Vec<u8> = dict[from..]
+                .as_chunks::<40>()
+                .0
+                .iter()
+                .zip(gen("random", 9, n).chunks(8))
+                .flat_map(|(d, noise)| [&d[..32], noise].concat())
+                .chain(gen("random", 10, n))
+                .take(n)
+                .collect();
+            let planted = (n / 40).min((len - from) / 40);
+            let b = encode_all(&mut c, &src, Some(&ed), &ctx);
+            assert!(
+                b.len() < n + 2 - planted * 32 * 6 / 10,
+                "{ctx}, {planted} pieces: {}",
+                b.len()
+            );
+            // The first match has the largest distance: the length of the dictionary.
+            let src: Vec<u8> = dict.iter().copied().cycle().take(n).collect();
+            let b = encode_all(&mut c, &src, Some(&ed), &ctx);
+            let Ok(Block::Seq(p)) = parse(&b, n) else {
+                panic!("{ctx}: raw block");
+            };
+            assert_eq!(p.max_offset(), len, "{ctx}");
+        }
+    }
+}
+
+/// G4 around the working copy of the index: whatever a context compressed before (large and small
+/// blocks, other dictionaries, no dictionary), it writes the same bytes as a fresh one.
+#[test]
+fn large_blocks_do_not_depend_on_earlier_ones() {
+    let a = gen("json", 1, 65_535);
+    let b = gen("json", 2, 20_000);
+    let (ea, eb) = (EncoderDict::new(&a).unwrap(), EncoderDict::new(&b).unwrap());
+    let steps: [(usize, Option<&EncoderDict>); 10] = [
+        (65_536, Some(&ea)),
+        (65_536, Some(&eb)),
+        (4096, Some(&eb)),
+        (40_000, Some(&ea)),
+        (16_384, Some(&ea)),
+        (16_385, Some(&eb)),
+        (65_536, None),
+        (65_535, Some(&ea)),
+        (100, None),
+        (65_536, Some(&eb)),
+    ];
+    for isa in isas() {
+        let mut long = Compressor::with_isa(isa).unwrap();
+        for (i, &(n, ed)) in steps.iter().enumerate() {
+            let src = gen("json", 50 + i as u64, n);
+            let ctx = format!("step {i}, {n} B ({isa:?})");
+            let got = encode_all(&mut long, &src, ed, &ctx);
+            let mut fresh = Compressor::with_isa(isa).unwrap();
+            let want = encode_all(&mut fresh, &src, ed, &ctx);
+            assert!(got == want, "{ctx}: differs from a fresh context (G4)");
+        }
+    }
+}
+
+/// The large-block loop on a few short dictionaries, small enough to run under Miri.
+#[test]
+fn large_block_small_dictionaries() {
+    let n = 16_385;
+    let mut c = Compressor::with_isa(Isa::Scalar).unwrap();
+    for len in [1usize, 8, 300] {
+        let dict = gen("random", 0xD1C, len);
+        let ed = EncoderDict::new(&dict).unwrap();
+        let last = &dict[len - len.min(40)..];
+        let mut end = in_noise(last, 1, n - last.len());
+        end.extend_from_slice(last);
+        for src in [end, dict.iter().copied().cycle().take(n).collect()] {
+            let mut b = Vec::new();
+            c.compress_block_append(&src, Some(&ed), &mut b).unwrap();
+            assert!(model_decode(&b, &dict, n).as_ref() == Ok(&src), "{len}");
         }
     }
 }

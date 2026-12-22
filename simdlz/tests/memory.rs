@@ -139,7 +139,7 @@ fn compressor_after_reserve_does_not_allocate() {
             let mut direct = vec![0u8; simdlz::compressed_buffer_len(n)];
             let mut small = vec![0u8; simdlz::max_compressed_len(n)];
             for kind in KINDS {
-                for m in [1usize, 33, n / 2, n] {
+                for m in [1usize, 33, n / 4 + 1, n / 2, n] {
                     let src = gen(kind, 71, m);
                     for dict in [None, Some(&ed)] {
                         let (r, k) = count(|| c.compress_block_into(&src, dict, &mut dst));
@@ -163,6 +163,46 @@ fn compressor_after_reserve_does_not_allocate() {
             );
         }
     }
+}
+
+/// The 64 KiB working copy of a dictionary's index is allocated for the first block above 16 KiB
+/// that has a dictionary, or by a `reserve` for such blocks, and once per context.
+#[test]
+fn index_copy_is_allocated_when_first_needed() {
+    const COPY: usize = 65_536;
+    let ed = EncoderDict::new(&train64k()).unwrap();
+    let empty = EncoderDict::new(&[]).unwrap();
+    let src = gen("json", 91, MAX_BLOCK_SIZE);
+    let mut dst = vec![0u8; simdlz::compressed_buffer_len(MAX_BLOCK_SIZE)];
+    let mut c = Compressor::new();
+    // Neither a large block without a dictionary nor a small one with it.
+    c.compress_block_into(&src, None, &mut dst).unwrap();
+    let mem = c.memory_bytes();
+    assert!(mem <= 125_802 + 4096, "without a dictionary: {mem}");
+    for (n, dict) in [(MAX_BLOCK_SIZE, &empty), (16_384, &ed)] {
+        let (r, k) = count(|| c.compress_block_into(&src[..n], Some(dict), &mut dst));
+        r.unwrap();
+        assert_eq!((k, c.memory_bytes()), (0, mem), "{n} B");
+    }
+    for want in [1, 0] {
+        let (r, k) = count(|| c.compress_block_into(&src[..16_385], Some(&ed), &mut dst));
+        r.unwrap();
+        assert_eq!((k, c.memory_bytes()), (want, mem + COPY));
+    }
+    // `reserve` does not know whether a dictionary will be used, so it covers both.
+    let mut small = Compressor::new();
+    small.reserve(16_384).unwrap();
+    let mut large = Compressor::new();
+    large.reserve(16_385).unwrap();
+    let grown = large.memory_bytes() - small.memory_bytes();
+    assert!((COPY..COPY + 64).contains(&grown), "{grown}");
+    // Also after a block of that size without a dictionary.
+    let mut c = Compressor::new();
+    c.compress_block_into(&src, None, &mut dst).unwrap();
+    c.reserve(MAX_BLOCK_SIZE).unwrap();
+    let (r, k) = count(|| c.compress_block_into(&src, Some(&ed), &mut dst));
+    r.unwrap();
+    assert_eq!(k, 0, "allocated {k} times after reserve (G6)");
 }
 
 #[test]
@@ -344,7 +384,8 @@ fn memory_is_bounded_as_designed() {
         "Dict: {}",
         d.memory_bytes()
     );
-    // Compressor: 15,210 B at 4 KiB blocks (8 KiB of it the hash table), 125,802 B at 64 KiB (16 KiB).
+    // Compressor: 15,210 B at 4 KiB blocks (8 KiB of it the hash table), 191,338 B at 64 KiB
+    // (16 KiB, and 64 KiB for the working copy of a dictionary's index).
     let mut c = Compressor::new();
     c.reserve(4096).unwrap();
     assert!(
@@ -354,7 +395,7 @@ fn memory_is_bounded_as_designed() {
     );
     c.reserve(MAX_BLOCK_SIZE).unwrap();
     assert!(
-        c.memory_bytes() <= 125_802 + 4096,
+        c.memory_bytes() <= 191_338 + 4096,
         "Compressor at 64 KiB: {}",
         c.memory_bytes()
     );
