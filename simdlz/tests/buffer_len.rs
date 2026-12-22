@@ -50,7 +50,7 @@ fn sweep() -> Vec<usize> {
     let mut v: Vec<usize> = (0..=MAX_BLOCK_SIZE + 64).collect();
     for k in [
         1usize << 20,
-        1 << 32,
+        usize::MAX / 1024,
         usize::MAX / 2,
         usize::MAX - 4096,
         usize::MAX - 1024,
