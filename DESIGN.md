@@ -124,11 +124,22 @@ curl -fL https://data.gharchive.org/2024-01-01-12.json.gz | gunzip | head -c 838
 ```sh
 SIMDLZ_DATA=data cargo run -p simdlz-bench --release                  # 4 KiB blocks, 31 passes
 SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block size, passes
+SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 1024 7 random # block size, passes, mode
 ```
 
 For each data set and codec, and then as a geometric mean over each group (`MEAN-6` and `MEAN-7`), the benchmark prints
 the compressed size as a fraction of the input and the speed of compression and decompression in MB/s. The workspace's
-release profile uses fat LTO and one codegen unit. The figures in [BENCHMARKS.md](BENCHMARKS.md) are the means of two
+release profile uses fat LTO and one codegen unit.
+
+**Modes.** They differ in decompression only:
+
+| Mode | Order of the blocks | Output |
+|---|---|---|
+| `in-order`, the default | That of the file | With spare room behind the block |
+| `random` | Random: another one in every pass, the same one for every codec and in every run | The same |
+| `exact` | That of the file | A slice of exactly the block's length. Only codecs without a dictionary |
+
+The figures in [BENCHMARKS.md](BENCHMARKS.md) are the means of two
 runs of each block size on each machine, with 15 passes for 4 KiB blocks and 7 for 1, 16 and 64 KiB.
 
 **Method.** Of the bytes read from each file, the first 4 MiB train the dictionaries and the rest is the test data, cut
@@ -143,7 +154,7 @@ one for LZ4 has 65,536, because LZ4 has a faster loop for exactly that size.
 
 | Rows | Library calls | Dictionary |
 |---|---|---|
-| `simdlz` | `Compressor`, `Decompressor::decompress_block_into` | none |
+| `simdlz` | `Compressor`, `Decompressor::decompress_block_append` to a `Vec` that is cleared for each block; in the mode `exact`, `Decompressor::decompress_block_into` | none |
 | `simdlz+dict` | `Compressor`, `DictDecompressor::decompress_block_ref` | simdlz's trainer |
 | `lz4` | `LZ4_compress_fast_extState`, or `LZ4_compress_fast_extState_fastReset` for blocks of up to 1 KiB; `LZ4_decompress_safe` | none |
 | `lz4+dict` | `LZ4_loadDictSlow` once; then, for each block, `LZ4_compress_fast_continue` with a copy of that stream, on a copy of the block directly behind the dictionary; `LZ4_decompress_safe_usingDict` | The content of one from zstd's builder, since LZ4 has no trainer |
@@ -153,8 +164,9 @@ one for LZ4 has 65,536, because LZ4 has a faster loop for exactly that size.
 
 **Where the output goes.** `simdlz+dict`, `lz4+dict` and `zstd+dict` write each block directly behind a copy of the
 dictionary, which is the fastest layout for all three (§6), and the time does not include copying it anywhere else.
-Every other row writes to a separate output buffer. `zxc+dict` does too, but ZXC first decodes into a buffer of its own
-and then copies the block, and it has no call that avoids this.
+Every other row writes to a separate output buffer, which is a `Vec` of its own for `simdlz` and one slice for the
+others. `zxc+dict` does too, but ZXC first decodes into a buffer of its own and then copies the block, and it has no
+call that avoids this.
 
 **Copies when compressing.** The time of `lz4+dict` includes copying the 16 KiB hash table and the block. This is faster
 than `LZ4_attach_dictionary`, which avoids both copies but has to look in two tables.
@@ -189,12 +201,12 @@ Bridge). The speed of the AVX2 kernels has not been measured.
 **What SIMD contributes.** The decoder copies 16 and 32 bytes at a time, and the vector levels also unpack eight 12-bit
 offsets with one shuffle. The scalar code makes the same copies in pieces of 8 bytes. Compression has no vector code
 other than copies. The table gives the speed of the NEON level relative to the scalar code on an Apple M3 Pro, for
-4 KiB blocks of `dickens`, `nci` and `osdb` (§4). There is no such measurement for SSE4.2 or AVX2.
+4 KiB blocks of the first six data sets (§4). There is no such measurement for SSE4.2 or AVX2.
 
 | | Compression | Decompression |
 |---|---|---|
-| Without a dictionary | 1.0x | 1.2x |
-| With a 64 KiB dictionary | 1.0x | 1.1x |
+| Without a dictionary | 1.0x | 1.4x |
+| With a 64 KiB dictionary | 1.0x | 1.4x |
 
 ## 6. Memory
 
@@ -246,7 +258,7 @@ format stores one, derived from a hash of the bytes.
 sequences. By default, segments are 1,024 bytes long, sequences are 7 bytes long, and every second position is
 counted; `TrainParams` changes these values. On the first six data sets of the benchmark, with 4 KiB blocks and indexes
 from `EncoderDict::new`, the compressed size is within 0.3% of that with a dictionary from zstd's builder. Training takes
-about an eighth of the time: 13 ms instead of 108 ms for 4 MiB of samples, on an Apple M3 Pro.
+about an eighth of the time: 14 ms instead of 114 ms for 4 MiB of samples, on an Apple M3 Pro.
 
 **Two ways to build the match indexes.** The encoder finds matches in the dictionary through an index with one entry per
 hash value. There are two, of 2^14 entries for blocks of 16 KiB or more and of 2^13 for shorter ones (§11). When several
@@ -254,11 +266,11 @@ positions in the dictionary share a hash value, one of them has to be chosen:
 
 | Function | How it chooses | Compressed size, same data and blocks |
 |---|---|---|
-| `train_encoder_dictionary` | Replays the samples and keeps the position that gives the longest matches | 0.374 of the original |
-| `EncoderDict::new` | Uses the dictionary bytes alone and keeps the position whose content is repeated most often | 0.379 of the original |
+| `train_encoder_dictionary` | Replays the samples and keeps the position that gives the longest matches | 0.372 of the original |
+| `EncoderDict::new` | Uses the dictionary bytes alone and keeps the position whose content is repeated most often | 0.377 of the original |
 
-The first gives slightly smaller output but needs the samples. The second needs only the dictionary, and takes 2.5 to
-6.5 ms on an Apple M3 Pro, depending on the data. The choice affects only which matches the encoder finds: a decoder
+The first gives slightly smaller output but needs the samples. The second needs only the dictionary, and takes about
+3 to 7 ms on an Apple M3 Pro, depending on the data. The choice affects only which matches the encoder finds: a decoder
 needs just the dictionary bytes, however the index was built.
 
 Often neither gives a reason to prefer one position: nothing in the dictionary repeats, or no sample used it. Then a hash
@@ -421,6 +433,6 @@ bytes come from output that is complete, and each op writes all of its bytes, ov
 length of the `Vec` changes only when the whole block has been decoded and checked. A block that is stored uncompressed is
 copied directly.
 
-On an Apple M3 Pro, for 4 KiB blocks, `decompress_block_append` is as fast as a padded slice, and the exact form takes up to
-1.3x the time. A `DictDecompressor` bound to an empty dictionary uses the
+On an Apple M3 Pro, for 4 KiB blocks of the first six data sets, `decompress_block_append` is as fast as a padded slice.
+The exact form takes about 1.2 times as long. A `DictDecompressor` bound to an empty dictionary uses the
 padded or exact form, like a `Decompressor`.
