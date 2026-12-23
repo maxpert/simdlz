@@ -632,7 +632,14 @@ fn a_claimed_size_reserves_at_most_what_the_input_can_hold() {
                 frame::decompress(&f, None, usize::MAX)
             });
             let ctx = format!("{claim} B claimed, {left} B left");
-            assert_eq!(r, Err(Error::Truncated), "{ctx}");
+            // With 32-bit addresses, 1 TiB is over every limit.
+            let fits = usize::try_from(claim).is_ok();
+            let want = if fits {
+                Error::Truncated
+            } else {
+                Error::LimitExceeded
+            };
+            assert_eq!(r, Err(want), "{ctx}");
             assert_eq!(n, 0, "{ctx}: allocations over 32 times the input");
         }
         // Input enough, but a lower limit: 1 MiB is the claim that it just allows.
