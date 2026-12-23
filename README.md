@@ -14,7 +14,8 @@ the benchmarks below, and its output is smaller.
 - Optional frame format with checksums, for data of any size
 - No C code
 
-**Status:** beta. The API and the format can change before 0.1.0, so don't use it for data you need to keep.
+**Status:** beta. The API and the format can change before 0.1.0, so don't use it for data you need to keep. Both the
+block and the frame format are new in this version: blocks and frames written by earlier versions can't be read.
 
 ## Benchmarks
 
@@ -27,34 +28,38 @@ Without a dictionary:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| **simdlz** | **51.3%** | **1,166** | **8,468** | **532** | **2,926** |
-| LZ4 1.10 -1 | 53.2% | 939 | 5,165 | 460 | 2,721 |
-| ZXC 1.1 -3 | 58.9% | 801 | 12,003 | 330 | 3,781 |
-| zstd 1.6 -1 | 38.6% | 452 | 1,090 | 173 | 466 |
+| **simdlz** | **51.5%** | **1,162** | **12,723** | **493** | **2,900** |
+| LZ4 1.10 -1 | 53.2% | 904 | 4,952 | 451 | 2,694 |
+| ZXC 1.1 -3 | 58.9% | 778 | 11,262 | 323 | 3,654 |
+| zstd 1.6 -1 | 38.6% | 436 | 1,048 | 172 | 462 |
 
 With a 64 KiB dictionary, not counted in the size:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| **simdlz** | **37.4%** | **1,050** | **9,344** | **446** | **3,401** |
-| LZ4 1.10 -1 | 39.5% | 910 | 5,550 | 402 | 3,021 |
-| ZXC 1.1 -3 | 39.0% | 220 | 8,534 | 89 | 2,612 |
-| zstd 1.6 -1 | 29.1% | 500 | 1,675 | 190 | 727 |
+| **simdlz** | **37.2%** | **1,034** | **13,138** | **431** | **3,148** |
+| LZ4 1.10 -1 | 39.5% | 876 | 5,320 | 392 | 2,970 |
+| ZXC 1.1 -3 | 39.0% | 212 | 8,238 | 86 | 2,610 |
+| zstd 1.6 -1 | 29.1% | 482 | 1,615 | 188 | 720 |
 
 - We measured blocks of 1, 4, 16 and 64 KiB on these six data sets and on
   [seven more files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#seven-more-files). In every average,
-  `simdlz` compresses faster than LZ4 and its output is smaller. It also decompresses faster in every average except
-  one: 1 KiB blocks without a dictionary on the Intel laptop, where LZ4 is 2.5% faster. We count up to 3% as level.
+  `simdlz` compresses and decompresses faster than LZ4, and its output is smaller. Some of these leads are under
+  3%, which we count as level: in size, and in speed on the Intel laptop.
 - On [single files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#single-files), LZ4 is still ahead in some
-  cases: by up to 10% in compression, up to 34% in decompression (`osdb`, 1 KiB blocks, Intel laptop) and up to 4% in
-  size.
+  cases: by up to 12% in compression (`reymont`, 64 KiB blocks, Intel laptop), up to 21% in decompression
+  (`dickens`, 64 KiB blocks with a dictionary, Intel laptop) and up to 5% in size (`osdb`, 1 KiB blocks).
+- These speeds are for blocks read in the order of the file.
+  [In a random order](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#random-order-and-buffers-of-the-exact-size),
+  decompression is slower, and `simdlz` loses more than LZ4 but stays ahead: for 1 KiB blocks without a dictionary,
+  6,516 against 3,948 MB/s on the M3 Pro, and 1,883 against 1,570 on the Intel laptop.
 - Without a dictionary, blocks are decompressed into a buffer with some spare room, as `decompress_block_append` does.
-  Into a buffer of exactly the right size, LZ4 is faster for small blocks: by about 25 to 50% at 1 KiB on the two
-  machines, and by about 25% at 4 KiB on the Intel laptop.
-- Without a dictionary, ZXC decompresses faster than `simdlz`. zstd makes the smallest blocks.
+  Into buffers of exactly the right size, `simdlz` is slower, and level with LZ4 for 4 KiB blocks on the Intel laptop.
+- Without a dictionary, ZXC decompresses faster than `simdlz` on the Intel laptop, except for 1 KiB blocks. zstd makes
+  the smallest blocks.
 - With a dictionary, `simdlz`, LZ4 and zstd decode in place, directly behind the dictionary. ZXC does not.
-- Speeds are means of two runs. Both machines were shared with other work: on the Intel laptop, the averages at 1 KiB
-  varied by up to 16% between the runs. AVX2 has not been measured.
+- Speeds are means of two runs. Both machines were shared with other work: the averages varied by up to 9% between
+  the runs. The speed of the AVX2 code has not been measured.
 - Method, other block sizes and each data set: [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md)
 
 ## Installation
@@ -129,6 +134,7 @@ fn with_dictionary(samples: &[&[u8]], data: &[u8]) -> Result<(), simdlz::Error> 
 
 Frames hold data of any size. They store the lengths and a check of each block, which finds accidental damage but is no
 protection against an attacker. Without checks, damage may go unnoticed. Enable frames with `features = ["frame"]`.
+There are no streaming functions yet, but the frame format is ready for them.
 
 ```rust
 use simdlz::frame::{self, FrameOptions};

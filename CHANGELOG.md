@@ -38,10 +38,10 @@ read data written by another.
 - `Decompressor::decompress_block_append` decodes directly into the spare capacity of the `Vec`. The decoder may copy
   bytes there that nothing has written, but they never influence the result.
 - Decompression into a slice of the exact size goes through a buffer of the `Decompressor` for blocks of up to 4 KiB.
-- The compressor is faster with a dictionary: it now
-  searches the dictionary and the block as one input. On average, blocks of 1, 4 and 16 KiB with a dictionary are 2 to
-  4% larger for it, and those of 64 KiB have the same size. It stores a block uncompressed unless that costs more than
-  1/64 of its size, because a smaller saving is not worth decompressing.
+- The compressor is faster with a dictionary: it now searches the dictionary and the block as one input. On average,
+  blocks of 1, 4 and 16 KiB with a dictionary are 2 to 4% larger for it, and those of 64 KiB have the same size. It
+  stores a block uncompressed unless that costs more than 1/64 of its size, because a smaller saving is not worth
+  decompressing.
 - Dictionaries are indexed more evenly, so data that is like the start of a dictionary is found as well as data that is
   like its end. This changes the blocks and the saved encoder dictionaries, but not their formats.
 - Blocks of up to 1 KiB are compressed faster with a dictionary. A `Compressor` that uses one needs 20 KiB more memory.
@@ -51,9 +51,14 @@ read data written by another.
   `Dict::from_encoder_blob` and `EncoderDict::new`, or train again. The new ones are 16 KiB smaller.
 - `Compressor::reserve` no longer allocates memory for a dictionary. The first block that uses one does.
 
+- The [benchmarks](BENCHMARKS.md) are measured again. They now decompress with `decompress_block_append`, and have new
+  results for blocks in a random order and for buffers of the exact size.
+
 ### Known limitations
 
 - The crate needs the standard library: it does not build without the default `std` feature.
 - Big-endian targets are not supported.
+- There are no functions to compress or decompress a stream.
+- The speed of the AVX2 code has not been measured.
 
 [Unreleased]: https://github.com/maxpert/simdlz/commits/main
