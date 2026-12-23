@@ -636,12 +636,19 @@ unsafe fn copy_match<S: Simd>(d: *mut u8, off: usize, ml: usize) {
     }
 }
 
-/// A match of up to 32 bytes.
+/// A match of `MIN_MATCH` to `SHORT_MATCH` bytes. One that is not longer than its offset does not
+/// overlap itself: all of it is there before the copy, which loads its 32 bytes before it stores any.
 #[inline(always)]
 unsafe fn copy_match_short<S: Simd>(d: *mut u8, off: usize, ml: usize) {
-    // SAFETY: as copy_match, with 32 writable bytes at d.
+    // SAFETY: as copy_match, with 32 writable bytes at d. The caller has checked that d - off is not
+    // before the dictionary. The copy reads d - off .. d - off + 32, which ends at most 27 bytes
+    // behind d, as off >= ml >= 5: inside the 32 bytes that it may write, which are initialised.
+    // That holds for corrupt blocks too, as it does not depend on where d is. What it reads from d
+    // on is not output yet and lands behind the match (off >= ml), where later copies replace it or
+    // the block has ended. `Simd::copy32` allows the overlap: every level loads both halves first.
     unsafe {
-        if off >= 32 {
+        debug_assert!((MIN_MATCH..=SHORT_MATCH).contains(&ml));
+        if off >= ml {
             S::copy32(d, d.sub(off));
         } else if off == 1 {
             cold_path();

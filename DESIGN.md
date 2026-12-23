@@ -369,6 +369,10 @@ sequences one after the other, with a branch for lengths that have extras. One c
 sequences, unless one of them has extras. Matches in the dictionary and in the block are copied in the same way, because
 the dictionary lies directly before the output (§6).
 
+A match without extras is at most 19 bytes long. If it is not longer than its distance, one 32-byte copy is enough: the
+copy loads all its bytes before it stores any, and what it writes behind the match is replaced later. Only a match that
+overlaps itself needs a pattern, so few matches take that branch, which is hard to predict.
+
 **Copying in chunks.** Both decoders copy 16 or 32 bytes at a time, which can run past the end of a literal run or
 match. The checks above therefore include some room for this. After the output it is the working room of the buffer.
 After the literals it is the rest of the block. Where there is too little of either, the decoder copies exactly.
