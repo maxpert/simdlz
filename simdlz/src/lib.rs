@@ -55,8 +55,9 @@
 //! # What the caller keeps
 //!
 //! A block does not store its compressed length, its decompressed length or its dictionary. Pass
-//! the decompressor exactly the bytes of the block and the exact decompressed length; a wrong
-//! length is an error.
+//! the decompressor exactly the bytes of the block and the exact decompressed length. A wrong
+//! length is not always an error: it can change how the block is read, and then give wrong bytes.
+//! If you use a checksum, let it cover the two lengths as well as the block.
 //!
 //! Blocks have no checksum of their content. A damaged block, or one that is decompressed with
 //! the wrong dictionary, can give wrong bytes without an error. Use a checksum of your own, or a

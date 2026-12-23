@@ -168,8 +168,8 @@ than `LZ4_attach_dictionary`, which avoids both copies but has to look in two ta
 The level is chosen once, when a context is created: `new` picks the best one available, and `with_isa` takes the
 caller's choice.
 
-**One algorithm for all levels.** The encoder and decoder are generic Rust code over a small set of primitives, such
-as a 32-byte copy or the count of repeated bytes in a string. The code is compiled once per level, with that level's CPU
+**One algorithm for all levels.** The encoder and decoder are generic Rust code over a small set of primitives:
+copies of 16 and 32 bytes, and the unpacking of 12-bit offsets. The code is compiled once per level, with that level's CPU
 features enabled, so the primitives are inlined. A context calls it through one function pointer per block.
 
 **The scalar code defines the output.** All levels make the same decisions, so they write the same bytes. A few loops
@@ -177,7 +177,8 @@ are arranged differently on AArch64 and x86-64, because the compiler produces fa
 This does not affect the output.
 
 **Testing.** CI runs the test suite on x86-64 Linux with AVX2, AArch64 Linux and AArch64 macOS, and most of it on 32-bit
-x86 Linux, which uses the scalar code. The tests compare every level that the CPU supports with the scalar code.
+x86 Linux, which uses the scalar code. The tests compare every level that the CPU supports with the scalar code. The
+tests of damaged blocks and of single ops also run with AddressSanitizer, and a small set of tests runs in Miri.
 
 **Measured speed.** [BENCHMARKS.md](BENCHMARKS.md) has results for NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy
 Bridge). The speed of the AVX2 kernels has not been measured.
