@@ -76,7 +76,7 @@ fn a_used_compressor_writes_what_a_new_one_writes() {
                 .unwrap()
                 .compress_block_append(&src, ed, &mut want)
                 .unwrap();
-            raw += (want.len() == n + 2) as u32;
+            raw += (want.len() == n) as u32;
             packed += (want.len() < n) as u32;
             if r.below(4) == 0 {
                 let mut short = vec![0u8; r.range(0, want.len() - 1)];

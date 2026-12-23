@@ -16,7 +16,6 @@
 mod common;
 
 use common::api::{encode_all, isas};
-use common::format::Width;
 use common::inputs::{gen, Rng};
 use common::vectors::{dict_bytes, random_block};
 use simdlz::__internal::{
@@ -26,8 +25,8 @@ use simdlz::{
     decompressed_buffer_len, Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Isa,
 };
 
-/// Valid sequence blocks with their dictionary and decoded bytes: encoder output (text, runs) at
-/// several sizes, and hand-built blocks of each offset width. `with_dict`: blocks against a
+/// Valid blocks with their dictionary and decoded bytes: encoder output (text, runs) at
+/// several sizes, and hand-built blocks. `with_dict`: blocks against a
 /// 100-byte dictionary instead of none.
 fn blocks(with_dict: bool) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let dict = if with_dict {
@@ -46,12 +45,8 @@ fn blocks(with_dict: bool) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         }
     }
     let mut r = Rng::new(0xDEC0_DE9A);
-    for (n, width) in [
-        (100usize, Width::U8),
-        (1000, Width::B12),
-        (5000, Width::U16),
-    ] {
-        let (b, e) = random_block(&mut r, &dict, n, Some(width), false);
+    for (n, narrow) in [(100usize, true), (1000, false), (5000, false)] {
+        let (b, e) = random_block(&mut r, &dict, n, narrow && !with_dict);
         v.push((b, dict.clone(), e));
     }
     v

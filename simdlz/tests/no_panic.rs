@@ -4,10 +4,10 @@
 //!   `TrainParams`, unavailable ISAs, huge lengths (no allocation from an untrusted length).
 //! - Bytes: random and hostile blocks into every decode entry on every ISA, compared with the
 //!   FORMAT.md §1 model (`Ok` exactly when the model accepts, with its bytes), and mutants of
-//!   valid blocks (hand-built, stored encoder blocks, random programs).
-//! - Read bounds: every block is decoded from the start of a buffer
-//!   followed by sentinel bytes, twice with two different sentinels; no result and no `dst`
-//!   (on `Ok` or `Err`) may differ between the two (`common::api::SentinelDecoders`).
+//!   valid blocks (hand-built, encoder blocks, random programs), and every truncation of some.
+//! - Read bounds: every block is decoded from between sentinel bytes, twice with two different
+//!   sentinels; no result and no `dst` (on `Ok` or `Err`) may differ between the two
+//!   (`common::api::SentinelDecoders`).
 //!
 //! Seeds: `SIMDLZ_SEEDS` (default 1,500 per test), `SIMDLZ_SEED` replays one; every failure
 //! prints its seed.
@@ -17,10 +17,9 @@ mod common;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use common::api::{assert_matches_model, isas, mutate, seeds, SentinelDecoders, ALL_ISAS};
-use common::format::{model_decode, raw_block, seal, RAW};
-use common::golden::{self, spec_dict_bytes};
+use common::format::model_decode;
 use common::hostile;
-use common::inputs::{gen, Rng};
+use common::inputs::{gen, Rng, KINDS};
 use common::vectors::{self, dict_bytes, random_block};
 use simdlz::{
     Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, TrainParams,
@@ -350,8 +349,8 @@ fn unavailable_isa_is_an_error() {
 
 // ------------------------------------------------------------------ hostile bytes
 
-/// Random byte strings, three in four with a sealed header of a random tag and half of those
-/// with plausible counts, against random `raw_len` (edges included) and dictionaries.
+/// Random byte strings, three in four with a plausible op count, against random `raw_len` (edges
+/// included) and dictionaries.
 #[test]
 fn random_bytes_into_every_decode_entry() {
     let dicts: Vec<Vec<u8>> = ["none", "one", "small", "synth64k"]
@@ -369,27 +368,17 @@ fn random_bytes_into_every_decode_entry() {
         };
         let mut b = vec![0u8; len];
         r.fill(&mut b);
-        if r.below(4) != 0 && b.len() >= 20 {
-            b[0] = match r.below(8) {
-                0 => RAW,
-                7 => r.byte(),
-                _ => [0x81, 0x82, 0x83, 0x85, 0x86, 0x87][r.below(6) as usize],
-            };
-            if r.below(2) == 0 {
-                let (n_seq, n_lit) = (r.below(40) as u32, r.below(200) as u32);
-                b[2..6].copy_from_slice(&(n_seq | n_lit << 14).to_le_bytes());
-                if b[0] > 0x84 {
-                    b[6..8].copy_from_slice(&(r.below(100) as u16).to_le_bytes());
-                }
-            }
-            seal(&mut b);
+        if r.below(4) != 0 && len >= 3 {
+            let n_ops = r.range(0, (len / 2).min(300)) as u16;
+            let narrow = (r.below(2) as u16) << 15;
+            b[..2].copy_from_slice(&(n_ops | narrow).to_le_bytes());
         }
         let raw_len = match r.below(6) {
             0 => 1,
             1 => r.range(1, 64),
             2 => r.range(1, 4096),
             3 => MAX_BLOCK_SIZE,
-            4 => len.saturating_sub(2).max(1),
+            4 => len + 1,
             _ => r.range(1, MAX_BLOCK_SIZE),
         };
         let dict = &dicts[r.below(dicts.len() as u64) as usize];
@@ -402,31 +391,33 @@ fn random_bytes_into_every_decode_entry() {
     }
 }
 
-/// The valid blocks the mutants start from: D1, stored encoder blocks, random programs.
+/// The valid blocks the mutants start from: D1, encoder blocks, random programs.
 fn bases() -> Vec<(Vec<u8>, Vec<u8>, usize)> {
     let mut v: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new(); // block, dict, raw_len
     for x in vectors::d1() {
-        if x.raw_len <= 4096 {
+        if x.raw_len <= 5000 {
             v.push((x.block, dict_bytes(x.dict), x.raw_len));
         }
     }
-    let bin = golden::read("blocks.bin");
-    for l in golden::set("E1") {
-        if let Some((at, len)) = l.place {
-            if l.raw_len >= 32 && bin[at] != RAW {
-                v.push((
-                    bin[at..at + len].to_vec(),
-                    spec_dict_bytes(&l.dict),
-                    l.raw_len,
-                ));
+    let ed = EncoderDict::new(&dict_bytes("synth64k")).unwrap();
+    let mut c = Compressor::new();
+    for kind in KINDS {
+        for n in [33usize, 100, 1000, 4096, 5000] {
+            for dict in [None, Some(&ed)] {
+                let mut b = Vec::new();
+                c.compress_block_append(&gen(kind, 1, n), dict, &mut b)
+                    .unwrap();
+                if b.len() < n {
+                    v.push((b, dict.map_or(vec![], |d| d.as_bytes().to_vec()), n));
+                }
             }
         }
     }
     let mut r = Rng::new(0xBA5E);
-    for i in 0..40u64 {
-        let dict = dict_bytes(["none", "one", "small", "synth64k"][(i % 4) as usize]);
+    for i in 0..60u64 {
+        let dict = dict_bytes(["none", "one", "small", "synth64k", "none"][(i % 5) as usize]);
         let n = [40usize, 300, 4096][(i % 3) as usize];
-        let (b, _) = random_block(&mut r, &dict, n, None, i % 2 == 0);
+        let (b, _) = random_block(&mut r, &dict, n, dict.is_empty() && i % 2 == 0);
         v.push((b, dict, n));
     }
     v
@@ -435,7 +426,7 @@ fn bases() -> Vec<(Vec<u8>, Vec<u8>, usize)> {
 #[test]
 fn mutants_into_every_decode_entry() {
     let bases = bases();
-    assert!(bases.len() > 150);
+    assert!(bases.len() > 130);
     let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
     for seed in seeds(1500) {
         let mut r = Rng::new(seed ^ 0x3017);
@@ -462,53 +453,54 @@ fn mutants_into_every_decode_entry() {
     }
 }
 
-/// Every single-byte change of a few small blocks (exhaustive over positions, 4 values each).
+/// Every truncation of a few small blocks, and every single-byte change (5 values each).
 #[test]
-fn every_byte_of_small_blocks() {
-    let mut cases: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new();
-    for x in vectors::d1().into_iter().filter(|x| {
-        [
-            "small-u8-rle",
-            "small-u16-raw",
-            "small-12bit-raw",
-            "ml-escape-128",
-            "dict-small-first-byte",
-            "lits-only-rle-100",
-        ]
-        .contains(&x.name.as_str())
-    }) {
-        cases.push((x.block, dict_bytes(x.dict), x.raw_len));
-    }
-    cases.push((raw_block(b"0123456789"), vec![], 10));
-    assert_eq!(cases.len(), 7);
+fn every_byte_and_every_length_of_small_blocks() {
+    let names = [
+        "raw-20",
+        "example-narrow",
+        "example-wide",
+        "narrow-behind-dictionary",
+        "offsets-4-narrow-true",
+        "offsets-5-narrow-false",
+        "dict-small-first-byte",
+        "literal-ops",
+        "prog-none-300-narrow-true",
+        "prog-small-300-narrow-false",
+    ];
+    let mut cases = vectors::d1();
+    cases.retain(|x| names.contains(&x.name.as_str()));
+    assert_eq!(cases.len(), names.len());
     let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
-    for (ci, (b, dict, n)) in cases.iter().enumerate() {
+    let mut check = |m: &[u8], dict: &[u8], n: usize, ctx: &str| {
+        let model = model_decode(m, dict, n);
+        for d in ds.iter_mut() {
+            let ctx = format!("{ctx} ({:?})", d.isa);
+            let res = no_panic(&ctx, || d.run(m, dict, n, false, &ctx));
+            assert_matches_model(&res, &model, &ctx);
+        }
+        model.is_ok()
+    };
+    for x in &cases {
+        let (b, n, name) = (&x.block, x.raw_len, &x.name);
+        let dict = dict_bytes(x.dict);
+        assert!(check(b, &dict, n, name));
+        for k in 0..b.len() {
+            check(&b[..k], &dict, n, &format!("{name} cut to {k} bytes"));
+        }
         for i in 0..b.len() {
             for v in [0u8, 1, 0x80, 0xFF, b[i] ^ 0x10] {
-                for resealed in [false, true] {
-                    let mut m = b.clone();
-                    m[i] = v;
-                    if resealed && i != 1 {
-                        seal(&mut m);
-                    }
-                    let model = model_decode(&m, dict, *n);
-                    for d in ds.iter_mut() {
-                        let ctx = format!(
-                            "case {ci} byte {i} = {v:#04x} resealed {resealed} ({:?})",
-                            d.isa
-                        );
-                        let res = no_panic(&ctx, || d.run(&m, dict, *n, false, &ctx));
-                        assert_matches_model(&res, &model, &ctx);
-                    }
-                }
+                let mut m = b.clone();
+                m[i] = v;
+                check(&m, &dict, n, &format!("{name} byte {i} = {v:#04x}"));
             }
         }
     }
 }
 
-/// Hand-assembled blocks of the overrun shape (literal lengths past `n_lit`, long escaped
-/// literal copies, both literal encodings and every offset width) into every decode
-/// entry on every ISA: no panic, the model's verdict, no read past `src`.
+/// Hand-assembled blocks of the overrun shape (ops that ask for more literals and offsets than
+/// there are) into every decode entry on every ISA: no panic, the model's verdict, no read outside
+/// `src`.
 #[test]
 fn overrun_blocks_into_every_decode_entry() {
     let dicts = [dict_bytes("none"), dict_bytes("one"), dict_bytes("small")];

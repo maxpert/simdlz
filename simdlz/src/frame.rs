@@ -239,9 +239,9 @@ mod tests {
         assert_eq!(content_size(1000, 1000, usize::MAX, 65_536), Ok(1000));
         let r = content_size(1001, 1000, usize::MAX, 65_536);
         assert_eq!(r, Err(Error::LimitExceeded));
-        // What three blocks can hold.
-        assert_eq!(content_size(768, usize::MAX, 19, 256), Ok(768));
-        let r = content_size(769, usize::MAX, 19, 256);
+        // What three blocks can hold: each takes at least 3 bytes, with its length.
+        assert_eq!(content_size(768, usize::MAX, 11, 256), Ok(768));
+        let r = content_size(769, usize::MAX, 11, 256);
         assert_eq!(r, Err(Error::LimitExceeded));
         // One allocation, working room included.
         let r = content_size(room as u64, usize::MAX, usize::MAX, 65_536);

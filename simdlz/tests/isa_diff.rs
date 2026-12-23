@@ -17,10 +17,9 @@
 mod common;
 
 use common::api::{isas, mutate, seeds, Decoders, Results, ALL_ISAS};
-use common::format::plan;
-use common::golden::{self, spec_dict_bytes, train64k};
+use common::golden::train64k;
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
-use common::vectors::{self, dict_bytes, random_program};
+use common::vectors::{self, dict_bytes, random_block};
 use simdlz::{Compressor, EncoderDict, Isa};
 
 #[test]
@@ -135,7 +134,7 @@ fn same_results(want: &Results, got: &Results, ctx: &str) {
     }
 }
 
-/// Valid blocks (D1, stored encoder blocks, random programs) and their mutants: the same result as scalar.
+/// Valid blocks (D1, encoder blocks, random programs) and their mutants: the same result as scalar.
 #[test]
 fn decode_results_identical_across_isas() {
     let all = isas();
@@ -146,14 +145,13 @@ fn decode_results_identical_across_isas() {
         .into_iter()
         .map(|v| (v.block, dict_bytes(v.dict), v.raw_len))
         .collect();
-    let bin = golden::read("blocks.bin");
-    for l in golden::set("E1") {
-        if let Some((at, len)) = l.place {
-            bases.push((
-                bin[at..at + len].to_vec(),
-                spec_dict_bytes(&l.dict),
-                l.raw_len,
-            ));
+    let mut c = Compressor::with_isa(Isa::Scalar).unwrap();
+    for (_, bytes, ed) in enc_dicts() {
+        for kind in KINDS {
+            for n in [33usize, 1000, 4096] {
+                let b = encode(&mut c, &gen(kind, 1, n), ed.as_ref()).unwrap();
+                bases.push((b, bytes.clone(), n));
+            }
         }
     }
     let mut scalar = Decoders::new(Isa::Scalar);
@@ -179,9 +177,10 @@ fn decode_results_identical_across_isas() {
     let mut r = Rng::new(0xD1FF);
     for i in 0..30u64 {
         let dict = dict_bytes(["none", "small", "synth64k"][(i % 3) as usize]);
-        let (ops, tail) = random_program(&mut r, dict.len(), [4096usize, 65_536][(i % 2) as usize]);
-        let (p, e) = plan(&dict, &ops, &tail, None, i % 4 == 0);
-        bases.push((p.assemble(), dict, e.len()));
+        let n = [4096usize, 65_536][(i % 2) as usize];
+        let narrow = dict.is_empty() && n == 4096 && i % 4 == 0;
+        let (b, _) = random_block(&mut r, &dict, n, narrow);
+        bases.push((b, dict, n));
     }
     for seed in seeds(800) {
         let mut r = Rng::new(seed ^ 0xD1F2);

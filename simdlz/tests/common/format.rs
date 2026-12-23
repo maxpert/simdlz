@@ -1,129 +1,102 @@
-//! FORMAT.md §1 (block v1) in plain, slow Rust: a block builder for hand-made vectors, a parser
-//! and a reference decoder ("the model") that applies every MUST-reject rule of §1 literally.
-//! Shared, through `#[path]`, with the golden generator; no dependency on simdlz.
+//! FORMAT.md §1 in plain, slow Rust: a reference decoder ("the model") that applies every rule
+//! literally, a parser, and a builder for hand-made blocks. Shared, through `#[path]`, with the
+//! golden generator; no dependency on simdlz.
 //!
-//! The model is the spec oracle of the hostile and differential tests: for any bytes, the crate
-//! must return `Ok` exactly when the model does, with the same output. Error *classes* are only
-//! compared where the format names one (golden D2 vectors), because the order of checks is
-//! not specified. `format_model.rs` checks the model itself.
+//! The model is the oracle of the hostile and differential tests: for any bytes, the crate must
+//! return `Ok` exactly when the model does, with the same output. The kind of error is compared
+//! only for the blocks of set D2, which break one rule each. `format_model.rs` checks the model
+//! itself.
 //!
 //! ```text
-//! 0  u8   tag     0x80 raw; 0x81 / 0x82 / 0x83 = sequences with u8 / u16 / 12-bit offsets;
-//!                 + 4 = RLE literals (0x85..=0x87)
-//! 1  u8   check   of the header bytes and the block length (`hdr_check`)
-//! raw block: the raw_len bytes follow
-//! 2  u32  counts  bits 0..14 n_seq, bits 14..31 n_lit, bit 31 = 0
-//! 6  u16  lit_comp   only with RLE literals
-//! -- literals     n_lit bytes, or lit_comp bytes of runs
-//! -- extras       varints in sequence order; their length is what the other sections leave
-//! -- groups       4 tokens, then their 4 values offset - 1 (4, 8 or 6 bytes); the last group
-//!                 holds the remaining 1..=3 the same way, spare bits 0
+//! raw block      the raw_len bytes, nothing else
+//! coded block    u16  bits 0..15 (0..16 if raw_len > 4096) n_ops; bit 15 = narrow
+//!                --   literals
+//!                --   offsets, last first: u16 each, or 12 bits each if narrow
+//!                --   n_ops tokens
 //! ```
+
+use std::ops::RangeInclusive;
 
 pub const MAX_BLOCK: usize = 65_536;
 pub const MAX_DICT: usize = 65_535;
-/// Bytes a block may be longer than its content.
-pub const MAX_OVERHEAD: usize = 2;
-const G: u64 = 0x9E37_79B9_7F4A_7C15;
+/// The largest `raw_len` whose block can be narrow.
+pub const NARROW_MAX: usize = 4096;
+/// Bit 15 of the header of a narrow block.
+pub const NARROW: u16 = 0x8000;
+/// The first token without a match, and the number of tokens that have one.
+pub const FIRST_LITERAL_TOKEN: u8 = 238;
 
-pub const RAW: u8 = 0x80;
-/// Added to a sequence tag when the literals are runs.
-pub const RLE: u8 = 4;
+/// FORMAT.md §1.4, one row per line of its table: whether the match repeats the last offset, the
+/// literals, and the match lengths, which take the tokens from 0 up in this order.
+#[rustfmt::skip]
+#[allow(clippy::single_range_in_vec_init)]
+pub const ROWS: [(bool, u8, &[RangeInclusive<u8>]); 20] = [
+    (false, 0, &[5..=32]),
+    (false, 1, &[5..=19, 30..=32]),
+    (false, 2, &[5..=18, 30..=30, 32..=32]),
+    (false, 3, &[5..=20, 22..=22, 28..=28, 30..=32]),
+    (false, 4, &[5..=16, 18..=19, 21..=21, 30..=32]),
+    (false, 5, &[5..=18, 20..=20, 25..=25, 29..=29, 32..=32]),
+    (false, 6, &[5..=17, 19..=19, 25..=25, 28..=28]),
+    (false, 7, &[5..=14, 16..=16]),
+    (false, 8, &[5..=15]),
+    (false, 9, &[5..=11]),
+    (false, 10, &[5..=11]),
+    (false, 11, &[5..=10]),
+    (false, 12, &[5..=10]),
+    (false, 13, &[5..=9]),
+    (false, 14, &[5..=10]),
+    (false, 15, &[5..=9]),
+    (true, 0, &[1..=32]),
+    (true, 1, &[5..=7, 15..=15, 32..=32]),
+    (true, 2, &[6..=6]),
+    (true, 9, &[7..=7]),
+];
 
-/// How a sequence block stores `offset - 1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Width {
-    U8,
-    U16,
-    B12,
+/// What a token stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// Literals to copy: 0..=16, 32 or 48.
+    pub ll: usize,
+    /// Match bytes to copy after them: 0..=32.
+    pub ml: usize,
+    /// The match is at the offset of the match before it. `false` without a match.
+    pub rep: bool,
 }
 
-pub const WIDTHS: [Width; 3] = [Width::U8, Width::B12, Width::U16];
+impl Shape {
+    /// The op takes the next offset of the block.
+    pub fn takes_offset(self) -> bool {
+        self.ml > 0 && !self.rep
+    }
+}
 
-impl Width {
-    /// The largest offset the width holds.
-    pub fn max_offset(self) -> usize {
-        match self {
-            Width::U8 => 256,
-            Width::B12 => 4096,
-            Width::U16 => 65_536,
+/// The meaning of every token.
+pub fn shapes() -> [Shape; 256] {
+    let lits = |ll| Shape {
+        ll,
+        ml: 0,
+        rep: false,
+    };
+    let mut t = [lits(0); 256];
+    let mut i = 0;
+    for (rep, ll, lengths) in ROWS {
+        for ml in lengths.iter().cloned().flatten() {
+            t[i] = Shape {
+                ll: ll as usize,
+                ml: ml as usize,
+                rep,
+            };
+            i += 1;
         }
     }
-    /// The narrowest width that holds `max_off`: the encoder's choice for a block whose largest
-    /// offset it is.
-    pub fn narrowest(max_off: usize) -> Width {
-        WIDTHS
-            .into_iter()
-            .find(|w| max_off <= w.max_offset())
-            .expect("offset above 65,536")
+    assert_eq!(i, FIRST_LITERAL_TOKEN as usize);
+    t[238] = lits(32);
+    t[239] = lits(48);
+    for k in 1..=16 {
+        t[239 + k] = lits(k);
     }
-    /// The tag of a sequence block of this width.
-    pub fn tag(self, rle: bool) -> u8 {
-        let t = match self {
-            Width::U8 => 0x81,
-            Width::U16 => 0x82,
-            Width::B12 => 0x83,
-        };
-        t + if rle { RLE } else { 0 }
-    }
-    /// The bytes of `r` packed values.
-    pub fn packed_len(self, r: usize) -> usize {
-        match self {
-            Width::U8 => r,
-            Width::U16 => 2 * r,
-            Width::B12 => (3 * r).div_ceil(2),
-        }
-    }
-}
-
-/// The width and literal encoding a sequence tag names; `None` for a raw or reserved tag.
-fn seq_tag(tag: u8) -> Option<(Width, bool)> {
-    WIDTHS
-        .into_iter()
-        .flat_map(|w| [(w, false), (w, true)])
-        .find(|&(w, rle)| w.tag(rle) == tag)
-}
-
-/// Header bytes of a block with this tag: 2 raw, 6 sequences, 8 with RLE literals. For reserved
-/// tags (whose header is not specified) the length the low three bits suggest, so that a
-/// decoder which ignores the other bits is given a header whose check passes.
-pub fn header_len(tag: u8) -> usize {
-    match tag & 7 {
-        0 => 2,
-        1..=3 => 6,
-        _ => 8,
-    }
-}
-
-/// The check byte of a block of `total` bytes: the header (2, 6 or 8 bytes) as a little-endian
-/// u64 `w` with byte 1 and the missing bytes 0, then `((((w ^ G) * G) ^ total) * G) >> 56`,
-/// wrapping.
-pub fn hdr_check(header: &[u8], total: usize) -> u8 {
-    let mut b = [0u8; 8];
-    b[..header.len()].copy_from_slice(header);
-    b[1] = 0;
-    let h = (u64::from_le_bytes(b) ^ G).wrapping_mul(G) ^ total as u64;
-    (h.wrapping_mul(G) >> 56) as u8
-}
-
-/// Recomputes the check byte for the tag's header and the current length (no-op on blocks
-/// shorter than 2 bytes).
-pub fn seal(b: &mut [u8]) {
-    if let Some(&tag) = b.first() {
-        seal_as(b, header_len(tag));
-    }
-}
-
-/// [`seal`] for a header of `hl` bytes.
-pub fn seal_as(b: &mut [u8], hl: usize) {
-    if b.len() >= 2 {
-        b[1] = hdr_check(&b[..hl.min(b.len())], b.len());
-    }
-}
-
-/// Whether a block of this length is within the limit for `raw_len`.
-pub fn fits(block: &[u8], raw_len: usize) -> bool {
-    block.len() <= raw_len + MAX_OVERHEAD
+    t
 }
 
 /// The model's error classes (`Error` variant names).
@@ -132,237 +105,122 @@ pub enum MErr {
     EmptyInput,
     InputTooLarge,
     BadHeader,
-    /// A reserved tag.
+    /// An op count of 0.
     Unsupported,
     Corrupt,
     BadOffset,
     LengthMismatch,
 }
 
-/// Shortest varint (§1.6), value < 2^21.
-pub fn put_varint(out: &mut Vec<u8>, v: usize) {
-    assert!(v < 1 << 21);
-    if v < 0x80 {
-        out.push(v as u8);
-    } else if v < 0x4000 {
-        out.push(0x80 | (v & 0x3F) as u8);
-        out.push((v >> 6) as u8);
+/// Bytes of `n` stored offsets.
+pub fn offsets_len(n: usize, narrow: bool) -> usize {
+    if narrow {
+        (3 * n).div_ceil(2)
     } else {
-        out.push(0xC0 | (v & 0x1F) as u8);
-        out.push((v >> 5) as u8);
-        out.push((v >> 13) as u8);
+        2 * n
     }
 }
 
-fn varint(ext: &[u8], e: &mut usize) -> Result<usize, MErr> {
-    let i = *e;
-    let b0 = *ext.get(i).ok_or(MErr::Corrupt)? as usize;
-    let (v, n) = if b0 < 0x80 {
-        (b0, 1)
-    } else if b0 < 0xC0 {
-        let b1 = *ext.get(i + 1).ok_or(MErr::Corrupt)? as usize;
-        ((b0 & 0x3F) | (b1 << 6), 2)
-    } else if b0 < 0xE0 {
-        let b1 = *ext.get(i + 1).ok_or(MErr::Corrupt)? as usize;
-        let b2 = *ext.get(i + 2).ok_or(MErr::Corrupt)? as usize;
-        ((b0 & 0x1F) | (b1 << 5) | (b2 << 13), 3)
-    } else {
-        return Err(MErr::Corrupt);
-    };
-    *e = i + n;
-    Ok(v)
-}
-
-/// RLE literal section (§1.5): must consume exactly `sec` and produce exactly `n_lit` bytes.
-fn rle_decode(sec: &[u8], n_lit: usize) -> Result<Vec<u8>, MErr> {
-    let mut out = Vec::with_capacity(n_lit);
-    let mut r = 0;
-    while r < sec.len() {
-        let t = sec[r];
-        r += 1;
-        if t < 0x80 {
-            let len = t as usize + 1;
-            if r + len > sec.len() || out.len() + len > n_lit {
-                return Err(MErr::Corrupt);
-            }
-            out.extend_from_slice(&sec[r..r + len]);
-            r += len;
-        } else {
-            let len = (t & 0x7F) as usize + 4;
-            if r >= sec.len() || out.len() + len > n_lit {
-                return Err(MErr::Corrupt);
-            }
-            let v = sec[r];
-            r += 1;
-            out.extend(std::iter::repeat_n(v, len));
-        }
-    }
-    if out.len() != n_lit {
-        return Err(MErr::Corrupt);
-    }
-    Ok(out)
-}
-
-/// Greedy RLE literal encoding (any valid §1.5 encoding will do for hand-built vectors).
-pub fn rle_encode(lits: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut pending: Vec<u8> = Vec::new();
-    let flush = |pending: &mut Vec<u8>, out: &mut Vec<u8>| {
-        for c in pending.chunks(128) {
-            out.push((c.len() - 1) as u8);
-            out.extend_from_slice(c);
-        }
-        pending.clear();
-    };
-    let mut i = 0;
-    while i < lits.len() {
-        let b = lits[i];
-        let mut run = 1;
-        while i + run < lits.len() && lits[i + run] == b && run < 131 {
-            run += 1;
-        }
-        if run >= 4 {
-            flush(&mut pending, &mut out);
-            out.push(0x80 | (run - 4) as u8);
-            out.push(b);
-            i += run;
-        } else {
-            pending.push(b);
-            i += 1;
-        }
-    }
-    flush(&mut pending, &mut out);
-    out
-}
-
-/// Packs one group's values (`offset - 1`); `spare` fills the bits left over in the last byte of
-/// an odd number of 12-bit values.
-fn pack(vals: &[u16], width: Width, spare: u8) -> Vec<u8> {
-    match width {
-        Width::U8 => vals
-            .iter()
-            .map(|&v| u8::try_from(v).expect("builder: u8 offset"))
-            .collect(),
-        Width::U16 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        Width::B12 => {
-            let mut x = 0u64;
-            for (i, &v) in vals.iter().enumerate() {
-                assert!(v < 4096, "builder: 12-bit offset");
-                x |= (v as u64) << (12 * i);
-            }
-            if vals.len() % 2 == 1 {
-                x |= (spare as u64 & 15) << (12 * vals.len());
-            }
-            x.to_le_bytes()[..width.packed_len(vals.len())].to_vec()
-        }
-    }
-}
-
-/// The inverse of [`pack`]: `r` values and the spare bits.
-fn unpack(b: &[u8], width: Width, r: usize) -> (Vec<u16>, u8) {
-    let mut x = [0u8; 8];
-    x[..b.len()].copy_from_slice(b);
-    let x = u64::from_le_bytes(x);
-    let bits = match width {
-        Width::U8 => 8,
-        Width::U16 => 16,
-        Width::B12 => 12,
-    };
-    let vals = (0..r)
-        .map(|i| (x >> (bits * i) & ((1 << bits) - 1)) as u16)
-        .collect();
-    let used = bits * r;
-    let spare = if used < 8 * b.len() {
-        (x >> used) as u8
-    } else {
-        0
-    };
-    (vals, spare)
-}
-
-/// Bytes of the groups of `n_seq` sequences.
-pub fn groups_len(n_seq: usize, width: Width) -> usize {
-    n_seq + n_seq / 4 * width.packed_len(4) + width.packed_len(n_seq % 4)
-}
-
-/// A block whose structure is valid.
+/// A block whose sections are where they should be.
 #[derive(Clone, Debug)]
 pub enum Block {
     Raw(Vec<u8>),
-    Seq(Parts),
+    Coded(Parts),
 }
 
-/// Splits a block into its sections: the header rules, the limits and the section sizes. The
-/// contents of the literal runs and the sequences are checked by [`model_decode`].
+/// Splits a block into its sections (FORMAT.md §1.3). What the ops do is checked by
+/// [`model_decode`].
 pub fn parse(src: &[u8], raw_len: usize) -> Result<Block, MErr> {
     if raw_len == 0 {
         return Err(MErr::EmptyInput);
     }
-    if raw_len > MAX_BLOCK {
+    if raw_len > MAX_BLOCK || src.len() > raw_len {
         return Err(MErr::InputTooLarge);
     }
-    if src.len() < 2 {
+    if src.len() == raw_len {
+        return Ok(Block::Raw(src.to_vec()));
+    }
+    if src.len() < 3 {
         return Err(MErr::BadHeader);
     }
-    let tag = src[0];
-    let seq = seq_tag(tag);
-    if tag != RAW && seq.is_none() {
+    let head = u16::from_le_bytes([src[0], src[1]]);
+    let narrow = raw_len <= NARROW_MAX && head & NARROW != 0;
+    let n_ops = if narrow { head & !NARROW } else { head };
+    if n_ops == 0 {
         return Err(MErr::Unsupported);
     }
-    let hl = header_len(tag);
-    if src.len() < hl || src[1] != hdr_check(&src[..hl], src.len()) {
-        return Err(MErr::BadHeader);
-    }
-    if src.len() > raw_len + MAX_OVERHEAD {
-        return Err(MErr::InputTooLarge);
-    }
-    let Some((width, rle)) = seq else {
-        if src.len() != raw_len + 2 {
-            return Err(MErr::LengthMismatch);
-        }
-        return Ok(Block::Raw(src[2..].to_vec()));
-    };
-    let counts = u32::from_le_bytes([src[2], src[3], src[4], src[5]]);
-    let n_seq = (counts & 0x3FFF) as usize;
-    let n_lit = (counts >> 14 & 0x1_FFFF) as usize;
-    if counts >> 31 != 0 || n_seq > raw_len / 5 || n_lit > raw_len {
+    let body = &src[2..];
+    if n_ops as usize > body.len() {
         return Err(MErr::Corrupt);
     }
-    let lit_comp = rle.then(|| u16::from_le_bytes([src[6], src[7]]));
-    let lit_len = lit_comp.map_or(n_lit, usize::from);
-    let groups = groups_len(n_seq, width);
-    let body = &src[hl..];
-    if lit_len + groups > body.len() {
+    let (rest, toks) = body.split_at(body.len() - n_ops as usize);
+    let shapes = shapes();
+    let n_off = toks
+        .iter()
+        .filter(|&&t| shapes[t as usize].takes_offset())
+        .count();
+    let off_len = offsets_len(n_off, narrow);
+    if off_len > rest.len() {
         return Err(MErr::Corrupt);
     }
-    let (lit_sec, rest) = body.split_at(lit_len);
-    let (ext, mut g) = rest.split_at(rest.len() - groups);
-    let (mut toks, mut offs, mut spare) = (Vec::new(), Vec::new(), 0);
-    while toks.len() < n_seq {
-        let r = (n_seq - toks.len()).min(4);
-        toks.extend_from_slice(&g[..r]);
-        let end = r + width.packed_len(r);
-        let (vals, s) = unpack(&g[r..end], width, r);
-        offs.extend(vals);
-        spare |= s;
-        g = &g[end..];
-    }
-    if spare != 0 {
-        return Err(MErr::Corrupt);
-    }
-    Ok(Block::Seq(Parts {
-        tag,
-        n_seq: n_seq as u32,
-        n_lit: n_lit as u32,
-        bit31: false,
-        lit_comp,
-        lit_sec: lit_sec.to_vec(),
-        ext: ext.to_vec(),
-        toks,
+    let (lits, stored) = rest.split_at(rest.len() - off_len);
+    let (offs, spare) = unpack(stored, n_off, narrow);
+    Ok(Block::Coded(Parts {
+        narrow,
+        n_ops,
+        lits: lits.to_vec(),
         offs,
-        width,
+        toks: toks.to_vec(),
         spare,
     }))
+}
+
+/// Reads `n` offsets from the end of `stored` towards its start.
+fn unpack(stored: &[u8], n: usize, narrow: bool) -> (Vec<u16>, u8) {
+    let mut offs = Vec::new();
+    let mut spare = 0;
+    let mut at = stored.len();
+    while offs.len() < n {
+        if !narrow {
+            at -= 2;
+            offs.push(u16::from_le_bytes([stored[at], stored[at + 1]]));
+        } else if n - offs.len() >= 2 {
+            at -= 3;
+            let v =
+                stored[at] as u32 | (stored[at + 1] as u32) << 8 | (stored[at + 2] as u32) << 16;
+            offs.push((v >> 12) as u16);
+            offs.push((v & 0xFFF) as u16);
+        } else {
+            at -= 2;
+            let v = u16::from_le_bytes([stored[at], stored[at + 1]]);
+            offs.push(v >> 4);
+            spare = (v & 15) as u8;
+        }
+    }
+    assert_eq!(at, 0);
+    (offs, spare)
+}
+
+/// The inverse of [`unpack`].
+fn pack(offs: &[u16], narrow: bool, spare: u8) -> Vec<u8> {
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    if narrow {
+        for p in offs.chunks(2) {
+            assert!(p.iter().all(|&o| o < 4096), "builder: 12-bit offset");
+            chunks.push(match *p {
+                [first, second] => {
+                    let v = (first as u32) << 12 | second as u32;
+                    v.to_le_bytes()[..3].to_vec()
+                }
+                [last] => (last << 4 | spare as u16 & 15).to_le_bytes().to_vec(),
+                _ => unreachable!(),
+            });
+        }
+    } else {
+        chunks.extend(offs.iter().map(|o| o.to_le_bytes().to_vec()));
+    }
+    chunks.reverse();
+    chunks.concat()
 }
 
 /// The reference decoder: FORMAT.md §1 for one block of `raw_len` bytes against `dict`.
@@ -370,48 +228,42 @@ pub fn model_decode(src: &[u8], dict: &[u8], raw_len: usize) -> Result<Vec<u8>, 
     assert!(dict.len() <= MAX_DICT, "model: dictionary too large");
     let p = match parse(src, raw_len)? {
         Block::Raw(b) => return Ok(b),
-        Block::Seq(p) => p,
+        Block::Coded(p) => p,
     };
-    let n_lit = p.n_lit as usize;
-    let lits = if p.lit_comp.is_some() {
-        rle_decode(&p.lit_sec, n_lit)?
-    } else {
-        p.lit_sec.clone()
-    };
+    // A narrow block has no dictionary, even if the decoder has one.
+    let dict = if p.narrow { &[][..] } else { dict };
+    let shapes = shapes();
     let mut out: Vec<u8> = Vec::with_capacity(raw_len);
-    let mut l = 0usize; // literal cursor
-    let mut e = 0usize; // extras cursor
-    for (&t, &v) in p.toks.iter().zip(&p.offs) {
-        let mut ll = (t >> 4) as usize;
-        if ll == 15 {
-            ll += varint(&p.ext, &mut e)?;
+    let mut lits = p.lits.iter();
+    let mut offs = p.offs.iter();
+    let mut off = None;
+    for &t in &p.toks {
+        let s = shapes[t as usize];
+        for _ in 0..s.ll {
+            out.push(*lits.next().ok_or(MErr::Corrupt)?);
         }
-        let mut mlc = (t & 15) as usize;
-        if mlc == 15 {
-            mlc += varint(&p.ext, &mut e)?;
+        if s.ml == 0 {
+            continue;
         }
-        let ml = mlc + 5;
-        let off = v as usize + 1;
-        if l + ll > n_lit || out.len() + ll > raw_len {
+        if s.takes_offset() {
+            off = offs.next().map(|&o| o as usize);
+        }
+        let off = off.ok_or(MErr::Corrupt)?;
+        if off < s.ml {
             return Err(MErr::Corrupt);
         }
-        out.extend_from_slice(&lits[l..l + ll]);
-        l += ll;
         if off > out.len() + dict.len() {
             return Err(MErr::BadOffset);
         }
-        if out.len() + ml > raw_len {
-            return Err(MErr::Corrupt);
+        if out.len() + s.ml > raw_len {
+            return Err(MErr::LengthMismatch);
         }
-        copy_match(&mut out, dict, off, ml);
+        copy_match(&mut out, dict, off, s.ml);
     }
-    if e != p.ext.len() {
-        return Err(MErr::Corrupt);
-    }
-    if n_lit - l != raw_len - out.len() {
+    out.extend(lits);
+    if out.len() != raw_len {
         return Err(MErr::LengthMismatch);
     }
-    out.extend_from_slice(&lits[l..]);
     Ok(out)
 }
 
@@ -430,171 +282,170 @@ fn copy_match(out: &mut Vec<u8>, dict: &[u8], off: usize, ml: usize) {
 
 // ------------------------------------------------------------------ builder
 
-/// One sequence: `lits` literal bytes, then a match of `ml` (>= 5) bytes at `off` (1..=65,536).
-#[derive(Clone, Debug)]
+/// One op: `lits`, then `ml` bytes (0: no match) from `off` back. With `rep` the token says
+/// "the last offset", and `off` must be that one.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Op {
     pub lits: Vec<u8>,
     pub off: usize,
     pub ml: usize,
+    pub rep: bool,
 }
 
+/// An op that takes a new offset.
 pub fn op(lits: &[u8], off: usize, ml: usize) -> Op {
     Op {
         lits: lits.to_vec(),
         off,
         ml,
+        rep: false,
     }
 }
 
-/// The fields of a sequence block, editable before [`Parts::assemble`] (for reject vectors) and
-/// written as given: nothing here checks that counts and sections agree.
+/// `ml` more bytes at `off`, the offset of the op before.
+pub fn rep(off: usize, ml: usize) -> Op {
+    Op {
+        rep: true,
+        ..op(b"", off, ml)
+    }
+}
+
+/// An op of literals only: 1..=16, 32 or 48.
+pub fn lits(l: &[u8]) -> Op {
+    op(l, 0, 0)
+}
+
+/// The token of a shape, if there is one.
+pub fn token(s: Shape) -> Option<u8> {
+    shapes().iter().position(|&x| x == s).map(|t| t as u8)
+}
+
+/// Any number of literals and a match of any length >= 5 as ops: literals in ops of 48, 32 and
+/// up to 16, the match in pieces of up to 32 bytes that are not longer than `off` (>= 5).
+pub fn seq(l: &[u8], off: usize, ml: usize) -> Vec<Op> {
+    assert!(
+        off >= 5 && ml >= 5,
+        "no token for offset {off}, length {ml}"
+    );
+    let mut v = literal_ops(l);
+    let first = ml.min(off).min(32);
+    v.push(op(b"", off, first));
+    let mut rest = ml - first;
+    while rest > 0 {
+        let k = rest.min(off).min(32);
+        v.push(rep(off, k));
+        rest -= k;
+    }
+    v
+}
+
+/// `l` as ops without a match.
+pub fn literal_ops(mut l: &[u8]) -> Vec<Op> {
+    let mut v = Vec::new();
+    while !l.is_empty() {
+        let k = match l.len() {
+            48.. => 48,
+            32.. => 32,
+            n => n.min(16),
+        };
+        v.push(lits(&l[..k]));
+        l = &l[k..];
+    }
+    v
+}
+
+/// The fields of a coded block, editable before [`Parts::assemble`] (for invalid blocks) and
+/// written as given: nothing here checks that they agree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parts {
-    pub tag: u8,
-    pub n_seq: u32,
-    pub n_lit: u32,
-    /// The reserved top bit of the counts.
-    pub bit31: bool,
-    /// `Some` with RLE literals: the stored `lit_comp`.
-    pub lit_comp: Option<u16>,
-    pub lit_sec: Vec<u8>,
-    pub ext: Vec<u8>,
-    pub toks: Vec<u8>,
-    /// `offset - 1` of each token.
+    pub narrow: bool,
+    /// Without the narrow bit.
+    pub n_ops: u16,
+    pub lits: Vec<u8>,
+    /// In the order in which the ops use them.
     pub offs: Vec<u16>,
-    /// How `offs` are packed (the tag is independent of it).
-    pub width: Width,
-    /// The spare bits of a last group with an odd number of 12-bit values.
+    pub toks: Vec<u8>,
+    /// The 4 bits next to an odd last 12-bit offset.
     pub spare: u8,
 }
 
 impl Parts {
-    /// The parts of a block with these sections; the counts, the tag and `lit_comp` follow from
-    /// them, except `n_lit` (which RLE literals do not show).
-    pub fn new(
-        width: Width,
-        rle: bool,
-        n_lit: usize,
-        lit_sec: Vec<u8>,
-        ext: Vec<u8>,
-        toks: Vec<u8>,
-        offs: Vec<u16>,
-    ) -> Parts {
-        Parts {
-            tag: width.tag(rle),
-            n_seq: toks.len() as u32,
-            n_lit: n_lit as u32,
-            bit31: false,
-            lit_comp: rle.then(|| u16::try_from(lit_sec.len()).expect("builder: lit_comp")),
-            lit_sec,
-            ext,
-            toks,
-            offs,
-            width,
-            spare: 0,
-        }
-    }
-
-    /// The sealed block.
     pub fn assemble(&self) -> Vec<u8> {
-        assert_eq!(
-            self.toks.len(),
-            self.offs.len(),
-            "builder: a value per token"
-        );
-        assert!(self.n_seq < 1 << 14 && self.n_lit < 1 << 17);
-        let counts = self.n_seq | self.n_lit << 14 | (self.bit31 as u32) << 31;
-        let mut b = vec![self.tag, 0];
-        b.extend_from_slice(&counts.to_le_bytes());
-        if let Some(c) = self.lit_comp {
-            b.extend_from_slice(&c.to_le_bytes());
-        }
-        b.extend_from_slice(&self.lit_sec);
-        b.extend_from_slice(&self.ext);
-        for (t, v) in self.toks.chunks(4).zip(self.offs.chunks(4)) {
-            b.extend_from_slice(t);
-            b.extend(pack(v, self.width, self.spare));
-        }
-        seal(&mut b);
-        b
+        let head = if self.narrow {
+            assert!(self.n_ops < NARROW, "builder: op count of a narrow block");
+            self.n_ops | NARROW
+        } else {
+            self.n_ops
+        };
+        [
+            &head.to_le_bytes()[..],
+            &self.lits,
+            &pack(&self.offs, self.narrow, self.spare),
+            &self.toks,
+        ]
+        .concat()
     }
 
-    /// The largest offset (0 without sequences).
     pub fn max_offset(&self) -> usize {
-        self.offs.iter().map(|&v| v as usize + 1).max().unwrap_or(0)
-    }
-
-    /// The extras of a valid block with every varint in its shortest form.
-    pub fn shortest_extras(&self) -> Vec<u8> {
-        let (mut out, mut e) = (Vec::new(), 0);
-        for t in &self.toks {
-            for nibble in [t >> 4, t & 15] {
-                if nibble == 15 {
-                    put_varint(&mut out, varint(&self.ext, &mut e).expect("valid extras"));
-                }
-            }
-        }
-        out
+        self.offs.iter().copied().max().unwrap_or(0).into()
     }
 }
 
-/// Runs `ops` + `tail` against `dict` (the decode semantics) and returns the output.
+/// Runs `ops` and `tail` against `dict` and returns the output.
 pub fn execute(dict: &[u8], ops: &[Op], tail: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
+    let mut last = 0;
     for o in ops {
         out.extend_from_slice(&o.lits);
+        if o.ml == 0 {
+            continue;
+        }
+        let at = out.len();
         assert!(
-            o.ml >= 5 && o.off >= 1 && o.off <= out.len() + dict.len(),
-            "builder: bad op {o:?} at {}",
-            out.len()
+            o.off >= o.ml && o.off <= at + dict.len() && (!o.rep || o.off == last),
+            "builder: bad op {o:?} at {at}"
         );
+        last = o.off;
         copy_match(&mut out, dict, o.off, o.ml);
     }
     out.extend_from_slice(tail);
     out
 }
 
-/// A canonical sequence block for `ops` + `tail`. `width`: `None` picks the narrowest that holds
-/// every offset. Returns the parts and the expected output. The block may be longer than the
-/// format allows for that output ([`fits`]).
-pub fn plan(
-    dict: &[u8],
-    ops: &[Op],
-    tail: &[u8],
-    width: Option<Width>,
-    rle: bool,
-) -> (Parts, Vec<u8>) {
+/// The parts of the block for `ops` and `tail`, and its expected output. The block may be too
+/// long for that output to be valid ([`fits`]).
+pub fn plan(dict: &[u8], ops: &[Op], tail: &[u8], narrow: bool) -> (Parts, Vec<u8>) {
     let expected = execute(dict, ops, tail);
-    let max_off = ops.iter().map(|o| o.off).max().unwrap_or(1);
-    let width = width.unwrap_or_else(|| Width::narrowest(max_off));
-    let mut lits = Vec::new();
-    let (mut toks, mut offs, mut ext) = (Vec::new(), Vec::new(), Vec::new());
-    for o in ops {
-        lits.extend_from_slice(&o.lits);
-        let ll = o.lits.len();
-        let mlc = o.ml - 5;
-        toks.push(((ll.min(15) as u8) << 4) | mlc.min(15) as u8);
-        if ll >= 15 {
-            put_varint(&mut ext, ll - 15);
-        }
-        if mlc >= 15 {
-            put_varint(&mut ext, mlc - 15);
-        }
-        offs.push((o.off - 1) as u16);
-    }
+    let offs: Vec<u16> = ops
+        .iter()
+        .filter(|o| o.ml > 0 && !o.rep)
+        .map(|o| u16::try_from(o.off).expect("builder: offset"))
+        .collect();
+    let toks: Vec<u8> = ops
+        .iter()
+        .map(|o| {
+            let shape = Shape {
+                ll: o.lits.len(),
+                ml: o.ml,
+                rep: o.rep,
+            };
+            token(shape).unwrap_or_else(|| panic!("builder: no token for {shape:?}"))
+        })
+        .collect();
+    let mut lits: Vec<u8> = ops.iter().flat_map(|o| o.lits.iter().copied()).collect();
     lits.extend_from_slice(tail);
-    let n_lit = lits.len();
-    let lit_sec = if rle { rle_encode(&lits) } else { lits };
-    (
-        Parts::new(width, rle, n_lit, lit_sec, ext, toks, offs),
-        expected,
-    )
+    let p = Parts {
+        narrow,
+        n_ops: u16::try_from(toks.len()).expect("builder: op count"),
+        lits,
+        offs,
+        toks,
+        spare: 0,
+    };
+    (p, expected)
 }
 
-/// A raw block.
-pub fn raw_block(data: &[u8]) -> Vec<u8> {
-    let mut b = vec![RAW, 0];
-    b.extend_from_slice(data);
-    seal(&mut b);
-    b
+/// Whether a coded block is short enough for `raw_len`: one of that length is a raw block.
+pub fn fits(block: &[u8], raw_len: usize) -> bool {
+    block.len() < raw_len
 }

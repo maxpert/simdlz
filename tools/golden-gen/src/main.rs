@@ -107,7 +107,7 @@ fn main() {
         .map(|i| Compressor::with_isa(i).unwrap())
         .collect();
     let mut blocks_bin: Vec<u8> = Vec::new();
-    let mut tags = std::collections::BTreeMap::<u8, usize>::new();
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
     let mut differ_freq3_replay = 0;
     for kind in inputs::KINDS {
         for n in E1_SIZES {
@@ -129,7 +129,12 @@ fn main() {
                     "{ctx}: the model does not decode the block to the input: {:?}",
                     got.err()
                 );
-                *tags.entry(b[0]).or_default() += 1;
+                let kind_of_block = match format::parse(&b, n) {
+                    Ok(format::Block::Coded(p)) if p.narrow => "narrow",
+                    Ok(format::Block::Coded(_)) => "wide",
+                    _ => "raw",
+                };
+                *kinds.entry(kind_of_block).or_default() += 1;
                 let place = if n <= MAX_FILE_BLOCK {
                     let at = blocks_bin.len();
                     blocks_bin.extend_from_slice(&b);
@@ -148,18 +153,8 @@ fn main() {
             differ_freq3_replay += (by_dict[1] != by_dict[2]) as usize;
         }
     }
-    eprintln!("E1: blocks per tag {tags:02x?}; blocks.bin {} B; the two index builds differ on {differ_freq3_replay} inputs", blocks_bin.len());
-    assert!(tags.contains_key(&format::RAW), "E1 must hold raw blocks");
-    assert!(
-        tags.keys().any(|t| t & format::RLE != 0),
-        "E1 must hold RLE literals"
-    );
-    for w in format::WIDTHS {
-        assert!(
-            tags.contains_key(&w.tag(false)) || tags.contains_key(&w.tag(true)),
-            "E1 must hold {w:?} offsets"
-        );
-    }
+    eprintln!("E1: blocks {kinds:?}; blocks.bin {} B; the two index builds differ on {differ_freq3_replay} inputs", blocks_bin.len());
+    assert_eq!(kinds.len(), 3, "E1 must hold raw, narrow and wide blocks");
     assert!(
         differ_freq3_replay > 0,
         "E1 must contain an input where the two index builds give different blocks"

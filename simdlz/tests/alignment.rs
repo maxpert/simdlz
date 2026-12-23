@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::format::{op, plan, raw_block};
+use common::format::{literal_ops, op, plan, rep};
 use common::inputs::gen;
 use simdlz::{Dict, DictDecompressor};
 
@@ -25,12 +25,14 @@ fn ref_block_start_is_32_mod_64_for_every_dictionary_length() {
             let dict = gen("text", dl as u64, dl);
             let d = Dict::new(&dict).unwrap();
             let mut dd = DictDecompressor::with_isa(&d, isa).unwrap();
-            for n in [1usize, 100, 4096, 65_536] {
+            for n in [1usize, 200, 4096, 65_536] {
                 let data = gen("json", n as u64, n);
-                let mut blocks = vec![(raw_block(&data), data.clone())];
-                // Literals, then the last 64 bytes as one offset-1 match.
-                if n > 64 {
-                    let (p, out) = plan(&[], &[op(&data[..n - 64], 1, 64)], &[], None, false);
+                let mut blocks = vec![(data.clone(), data.clone())];
+                // Literals, three matches, literals.
+                if n > 100 {
+                    let mut ops = literal_ops(&data[..32]);
+                    ops.extend([op(b"", 32, 32), rep(32, 32), rep(32, 32)]);
+                    let (p, out) = plan(&[], &ops, &data[..n - 128], false);
                     blocks.push((p.assemble(), out));
                 }
                 for (block, want) in blocks {
@@ -63,14 +65,14 @@ fn placement_holds_after_rebind_reserve_and_growth() {
         for n in [1usize, 4096, 65_536, 17] {
             // A match reaching the dictionary's first byte (or as far as an offset goes) when
             // there is one, then literals.
-            let block = if dl > 0 {
+            let block = if dl >= 8 {
                 let n = n.max(12);
                 let tail = gen("random", 5, n - 12);
-                let off = (2 + dl).min(65_536);
-                let (p, _) = plan(&dict, &[op(b"ab", off, 10)], &tail, None, false);
+                let off = (2 + dl).min(65_535);
+                let (p, _) = plan(&dict, &[op(b"ab", off, 10)], &tail, false);
                 (p.assemble(), n)
             } else {
-                (raw_block(&gen("random", 5, n)), n)
+                (gen("random", 5, n), n)
             };
             let s = dd
                 .decompress_block_ref(&block.0, block.1)

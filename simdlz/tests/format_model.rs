@@ -1,113 +1,121 @@
-//! Checks of the FORMAT.md §1 model itself (`common/format.rs`) and of the hand-built vectors:
-//! the builder, the parser and the reference decoder against each other and against blocks worked
-//! out by hand. Nothing here runs the crate, so a failure is a mistake in the tests, not in
-//! simdlz.
+//! Checks of the FORMAT.md §1 model itself (`common/format.rs`) and of the hand-built vectors: the
+//! builder, the parser and the reference decoder against each other, against FORMAT.md and against
+//! blocks worked out by hand. Nothing here runs the crate, so a failure is a mistake in the tests
+//! or the document, not in simdlz.
 
 mod common;
 
-use common::format::{
-    groups_len, model_decode, op, parse, plan, Block, Op, Width, RAW, RLE, WIDTHS,
-};
-use common::vectors::{d1, d2, dict_bytes, Expect};
+use common::format::{model_decode, parse, plan, shapes, Block, ROWS};
+use common::golden::xxh3;
+use common::vectors::{d1, d2, dict_bytes, example, Expect};
 
-/// Blocks written out byte by byte from the format's description: one per tag shape and width.
+fn format_md() -> String {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../FORMAT.md");
+    std::fs::read_to_string(p).expect("FORMAT.md")
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    s.split_whitespace()
+        .map(|b| u8::from_str_radix(b, 16).expect("hex"))
+        .collect()
+}
+
+/// The example of FORMAT.md §1.7, narrow and wide, decoded there by hand.
 #[test]
-fn blocks_worked_out_by_hand() {
-    assert_eq!(
-        common::format::raw_block(b"abc"),
-        [0x80, 0xDD, 0x61, 0x62, 0x63]
-    );
-    // 5 sequences with u16 offsets: a full group (4 tokens, 4 values), then a group of 1.
-    let mut u16_ops = vec![op(b"0123456789", 10, 5)];
-    u16_ops.extend((1..=4).map(|off| op(b"", off, 5)));
-    // 3 sequences with 12-bit offsets 40, 50, 1 (stored 0x027, 0x031, 0x000) behind RLE literals.
-    let b12_ops = [op(&[b'k'; 40], 40, 10), op(b"", 50, 9), op(b"", 1, 19)];
-    let cases: [(&[Op], Width, bool, &[u8]); 3] = [
-        (
-            // Extras (0x04: match length 15 + 4 + 5) sit between the literals and the group.
-            &[op(b"abcdefgh", 8, 24)],
-            Width::U8,
-            false,
-            &[
-                0x81, 0x6E, 0x01, 0x00, 0x02, 0x00, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
-                0x04, 0x8F, 0x07,
-            ],
-        ),
-        (
-            &b12_ops,
-            Width::B12,
-            true,
-            &[
-                0x87, 0x2C, 0x03, 0x00, 0x0A, 0x00, 0x02, 0x00, 0xA4, 0x6B, 0x19, 0xF5, 0x04, 0x0E,
-                0x27, 0x10, 0x03, 0x00, 0x00,
-            ],
-        ),
-        (
-            &u16_ops,
-            Width::U16,
-            false,
-            &[
-                0x82, 0x19, 0x05, 0x80, 0x02, 0x00, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
-                0x38, 0x39, 0xA0, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00,
-                0x00, 0x03, 0x00,
-            ],
-        ),
-    ];
-    for (ops, width, rle, bytes) in cases {
-        let (p, out) = plan(&[], ops, b"", Some(width), rle);
-        assert_eq!(p.assemble(), bytes, "{width:?}");
-        assert_eq!(model_decode(bytes, &[], out.len()), Ok(out), "{width:?}");
+fn the_example_of_the_document() {
+    let out = b"abcdefghabcdefghabcdefgh123abcde-123abc!";
+    let narrow = hex("05 80 61 62 63 64 65 66 67 68 31 32 33 2D 21 90 00 13 80 00 95 CE F2 00 1D");
+    let wide = hex("05 00 61 62 63 64 65 66 67 68 31 32 33 2D 21 09 00 13 00 08 00 95 CE F2 00 1D");
+    let (ops, tail) = example();
+    let text = format_md();
+    for (b, is_narrow) in [(narrow, true), (wide, false)] {
+        assert_eq!(model_decode(&b, &[], 40).as_deref(), Ok(&out[..]));
+        let (p, e) = plan(&[], &ops, tail, is_narrow);
+        assert_eq!((p.assemble(), &e[..]), (b.clone(), &out[..]));
+        let shown: Vec<String> = b.iter().map(|x| format!("{x:02X}")).collect();
+        assert!(
+            text.contains(&shown.join(" ")),
+            "not in FORMAT.md: {shown:?}"
+        );
     }
 }
 
+/// The token table of FORMAT.md §1.4, read from the document, is the one of the model; so is its
+/// digest: the XXH3-64 of the 238 triples (repeat, literals, match).
 #[test]
-fn group_sizes() {
-    for (width, sizes) in [
-        (Width::U8, [0usize, 2, 4, 6, 8, 10, 12, 14, 16]),
-        (Width::B12, [0, 3, 5, 8, 10, 13, 15, 18, 20]),
-        (Width::U16, [0, 3, 6, 9, 12, 15, 18, 21, 24]),
-    ] {
-        for (n, want) in sizes.into_iter().enumerate() {
-            assert_eq!(groups_len(n, width), want, "{width:?}, {n} sequences");
-        }
+fn the_token_table_of_the_document() {
+    let text = format_md();
+    let at = text.find("### 1.4").expect("section 1.4");
+    let end = at + text[at..].find("### 1.5").expect("section 1.5");
+    let mut rows = Vec::new();
+    for l in text[at..end].lines() {
+        let f: Vec<&str> = l.trim_matches('|').split('|').map(str::trim).collect();
+        let (4, Some((first, _))) = (f.len(), f[0].split_once("..=").or(Some((f[0], "")))) else {
+            continue;
+        };
+        let (Ok(first), Ok(ll)) = (first.parse::<usize>(), f[2].parse::<u8>()) else {
+            continue;
+        };
+        let rep = match f[1] {
+            "new" => false,
+            "last" => true,
+            _ => continue,
+        };
+        let lengths: Vec<u8> = f[3]
+            .split(", ")
+            .flat_map(|r| {
+                let (a, b) = r.split_once("..=").unwrap_or((r, r));
+                a.parse::<u8>().unwrap()..=b.parse::<u8>().unwrap()
+            })
+            .collect();
+        rows.push((first, rep, ll, lengths));
     }
+    let mut next = 0;
+    let want: Vec<_> = ROWS
+        .iter()
+        .map(|(rep, ll, m)| {
+            let lengths: Vec<u8> = m.iter().cloned().flatten().collect();
+            let first = next;
+            next += lengths.len();
+            (first, *rep, *ll, lengths)
+        })
+        .collect();
+    assert_eq!(rows, want);
+    let triples: Vec<u8> = shapes()[..238]
+        .iter()
+        .flat_map(|s| [s.rep as u8, s.ll as u8, s.ml as u8])
+        .collect();
+    let digest = format!("{:016x}", xxh3(&triples));
+    assert_eq!(digest, "68226743475187b0");
+    assert!(text[at..end].contains(&digest), "digest not in FORMAT.md");
 }
 
 /// Every valid vector decodes to its expected bytes, and parsing then assembling it gives the
-/// same block. Between them the vectors use every tag, every last group and all varint sizes.
+/// same block. Between them they are raw, narrow and wide, with even and odd numbers of offsets.
 #[test]
 fn valid_vectors_decode_and_reassemble() {
-    let mut tags = Vec::new();
-    let mut last_groups = Vec::new();
+    let mut kinds = std::collections::BTreeSet::new();
     for v in d1() {
         let Expect::Ok(e) = &v.expect else {
             unreachable!()
         };
         let got = model_decode(&v.block, &dict_bytes(v.dict), v.raw_len);
         assert!(got.as_ref() == Ok(e), "{}: {:?}", v.name, got.err());
-        tags.push(v.block[0]);
-        match parse(&v.block, v.raw_len).unwrap() {
-            Block::Raw(b) => assert!(b == *e, "{}", v.name),
-            Block::Seq(p) => {
-                assert!(p.assemble() == v.block, "{}: reassembled", v.name);
-                last_groups.push((p.width.tag(false), p.n_seq % 4));
+        kinds.insert(match parse(&v.block, v.raw_len).unwrap() {
+            Block::Raw(b) => {
+                assert!(b == *e, "{}", v.name);
+                (None, 0)
             }
-        }
+            Block::Coded(p) => {
+                assert!(p.assemble() == v.block, "{}: reassembled", v.name);
+                (Some(p.narrow), p.offs.len() % 2)
+            }
+        });
     }
-    tags.sort();
-    tags.dedup();
-    let mut want = vec![RAW];
-    want.extend([1, 2, 3].map(|w| RAW + w));
-    want.extend([1, 2, 3].map(|w| RAW + w + RLE));
-    assert_eq!(tags, want);
-    for w in WIDTHS {
-        for r in 0..4 {
-            assert!(last_groups.contains(&(w.tag(false), r)), "{w:?}, rest {r}");
-        }
-    }
+    assert_eq!(kinds.len(), 5);
 }
 
-/// The model rejects every invalid vector with one of its named classes; names are unique.
+/// The model rejects every invalid vector with its class; names are unique.
 #[test]
 fn invalid_vectors_are_rejected_with_their_class() {
     let mut wrong = Vec::new();

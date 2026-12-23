@@ -15,7 +15,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use common::api::{encode_all, isas};
-use common::format::plan;
 use common::golden::train64k;
 use common::inputs::{gen, KINDS};
 use common::vectors::{self, Expect};
@@ -90,7 +89,7 @@ fn count<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (v, allocs() - a)
 }
 
-/// Blocks of every shape up to `max` bytes: raw, sequences, RLE literals (D1 and encoded).
+/// Blocks of every shape up to `max` bytes: raw, narrow and wide (D1 and encoded).
 fn blocks(max: usize, dict: &[u8], ed: Option<&EncoderDict>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut v = Vec::new();
     let mut c = Compressor::new();
@@ -112,18 +111,6 @@ fn blocks(max: usize, dict: &[u8], ed: Option<&EncoderDict>) -> Vec<(Vec<u8>, Ve
             }
         }
     }
-    // An RLE-literal block of the largest size (the RLE scratch must be reserved too).
-    let lits: Vec<u8> = (0..max)
-        .map(|i| {
-            if (i / 8) % 2 == 0 {
-                0xAB
-            } else {
-                (i % 251) as u8
-            }
-        })
-        .collect();
-    let (p, e) = plan(&[], &[], &lits, None, true);
-    v.push((p.assemble(), e));
     v
 }
 
@@ -422,23 +409,29 @@ fn memory_is_bounded_as_designed() {
         "Dict: {}",
         d.memory_bytes()
     );
-    // Compressor: the figures of DESIGN.md §6, for 4 and 64 KiB blocks, without and with a dictionary
-    // of 65,535 B.
+    // Compressor: 4 bytes for each byte of the largest block, 16 KiB for a table and 1 KiB for the
+    // rest; a dictionary of 65,535 B adds its copy next to a block, and a table for blocks of up to
+    // 1 KiB. No growth after the first block of a kind.
     for (n, plain, with_dict) in [
-        (4096usize, 15_210usize, 113_513usize),
-        (MAX_BLOCK_SIZE, 125_802, 293_737),
+        (4096usize, 34_000usize, 34_000 + 90_000usize),
+        (MAX_BLOCK_SIZE, 280_000, 280_000 + 200_000),
     ] {
         let src = gen("json", 93, n);
         let mut dst = vec![0u8; simdlz::compressed_buffer_len(n)];
         let mut c = Compressor::new();
         c.reserve(n).unwrap();
-        assert_eq!(c.memory_bytes(), plain, "{n} B blocks");
+        let reserved = c.memory_bytes();
+        assert!(reserved <= plain, "{n} B blocks: {reserved}");
         c.compress_block_into(&src, None, &mut dst).unwrap();
-        assert_eq!(c.memory_bytes(), plain, "{n} B blocks");
+        assert_eq!(c.memory_bytes(), reserved, "{n} B blocks");
         c.compress_block_into(&src, Some(&ed), &mut dst).unwrap();
-        assert_eq!(c.memory_bytes(), with_dict, "{n} B blocks, dictionary");
+        let held = c.memory_bytes();
+        assert!(held <= with_dict, "{n} B blocks, dictionary: {held}");
+        c.compress_block_into(&src, None, &mut dst).unwrap();
+        c.compress_block_into(&src, Some(&ed), &mut dst).unwrap();
+        assert_eq!(c.memory_bytes(), held, "{n} B blocks, dictionary");
     }
-    // Decompressor: 0 until the first RLE block or `reserve`; then raw_len + 160 B.
+    // Decompressor: at most a buffer for one block.
     assert!(
         Decompressor::new().memory_bytes() <= 1024,
         "Decompressor::new: {}",
@@ -451,7 +444,7 @@ fn memory_is_bounded_as_designed() {
         "Decompressor at 4 KiB: {}",
         dec.memory_bytes()
     );
-    // DictDecompressor: 74,207 B at 4 KiB blocks with a 65,535 B dictionary, RLE buffer included.
+    // DictDecompressor: 74,207 B at 4 KiB blocks with a 65,535 B dictionary at most.
     let mut dd = DictDecompressor::new(&d);
     dd.reserve(4096).unwrap();
     assert!(

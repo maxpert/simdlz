@@ -1,4 +1,4 @@
-//! Frame v1 (FORMAT.md §2, feature `frame`), golden set F1 and one reject per rule.
+//! Frame v2 (FORMAT.md §2, feature `frame`), golden set F1 and one reject per rule.
 //!
 //! The F1 frames are written by `tools/golden-gen` with the crate.
 //! `FrameOptions` defaults are not specified, so every test sets both options explicitly.
@@ -26,9 +26,9 @@ struct F1 {
     stored: Vec<u8>,
 }
 
-fn f1(dir: &str) -> Vec<F1> {
-    let bin = golden::read(&format!("{dir}frames.bin"));
-    golden::manifest_at(&format!("{dir}manifest.txt"))
+fn f1() -> Vec<F1> {
+    let bin = golden::read("frames.bin");
+    golden::manifest()
         .into_iter()
         .filter(|l| l.set == "F1")
         .map(|l| {
@@ -78,14 +78,14 @@ fn reseal(f: &mut [u8]) {
 }
 
 /// The content of a golden frame by FORMAT.md §2 and the model decoder: behind the header, each
-/// block after a u16 of its length less 3, then the checksum.
+/// block after a u16 of its length less 1, then the checksum.
 fn model_decode_frame(v: &F1) -> Vec<u8> {
     let f = &v.stored;
     let end = f.len() - if v.checksum { 4 } else { 0 };
     let mut at = header_len(f);
     let mut out = Vec::new();
     for chunk in v.content.chunks(v.block_size) {
-        let len = 3 + u16::from_le_bytes([f[at], f[at + 1]]) as usize;
+        let len = 1 + u16::from_le_bytes([f[at], f[at + 1]]) as usize;
         let block = &f[at + 2..at + 2 + len];
         let dict = v.dict.as_deref().unwrap_or(&[]);
         out.extend(
@@ -99,7 +99,7 @@ fn model_decode_frame(v: &F1) -> Vec<u8> {
 
 #[test]
 fn f1_golden_frames_encode_and_decode() {
-    for v in f1("") {
+    for v in f1() {
         let ed = v.dict.as_ref().map(|d| EncoderDict::new(d).unwrap());
         let f = frame::compress(&v.content, ed.as_ref(), &opts(v.checksum, v.block_size))
             .unwrap_or_else(|e| panic!("{}: {e:?}", v.name));
@@ -111,14 +111,6 @@ fn f1_golden_frames_encode_and_decode() {
         );
         check_stored_frame(&v);
     }
-}
-
-/// The frames of an earlier encoder, with blocks that this one no longer writes.
-#[test]
-fn frames_of_an_earlier_encoder_decode() {
-    let frames = f1("earlier/");
-    assert_eq!(frames.len(), 9);
-    frames.iter().for_each(check_stored_frame);
 }
 
 fn check_stored_frame(v: &F1) {
@@ -177,6 +169,23 @@ fn empty_content_is_a_frame_with_no_blocks() {
     }
 }
 
+/// A frame written out by hand: two raw blocks, of 256 bytes and of 1.
+#[test]
+fn a_frame_of_raw_blocks_byte_by_byte() {
+    let src = gen("random", 8, 257);
+    let mut want = b"SDLZ\x02\x00\x08\x00".to_vec();
+    want.extend(257u64.to_le_bytes());
+    want.push(xxh3(&want) as u8);
+    want.extend([255, 0]);
+    want.extend(&src[..256]);
+    want.extend([0, 0, src[256]]);
+    assert_eq!(
+        frame::compress(&src, None, &opts(false, 256)),
+        Ok(want.clone())
+    );
+    assert_eq!(frame::decompress(&want, None, 257), Ok(src));
+}
+
 #[test]
 fn round_trips_with_and_without_dictionary() {
     let t = golden::train64k();
@@ -210,7 +219,7 @@ fn round_trips_with_and_without_dictionary() {
 }
 
 /// The check of `content_size` against the input length must allow for the smallest blocks there
-/// are: 1-byte raw blocks (3 bytes), and full blocks of one repeated byte.
+/// are: 1-byte raw blocks (3 bytes with their length), and full blocks of one repeated byte.
 #[test]
 fn smallest_blocks_are_within_the_content_size_limit() {
     for bs in [256usize, 65_536] {
@@ -241,7 +250,7 @@ fn one_reject_per_rule() {
     let mut f = plain.clone();
     f[0] = b'X';
     assert_eq!(dec(&f, None).err(), Some(Error::BadMagic));
-    for v in [0u8, 2, 255] {
+    for v in [0u8, 1, 3, 255] {
         let mut f = plain.clone();
         f[4] = v;
         reseal(&mut f);
@@ -341,7 +350,7 @@ fn hostile_frames_never_panic() {
             }
             b
         } else {
-            common::api::mutate_bytes(&mut r, &base)
+            common::api::mutate(&mut r, &base)
         };
         if f.len() > 21 && r.below(2) == 0 {
             reseal(&mut f);

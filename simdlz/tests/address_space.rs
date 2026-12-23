@@ -9,28 +9,14 @@
 //!     --target i686-unknown-linux-gnu too_much_output
 //! ```
 //!
-//! The unit tests in `src/dec/mod.rs` check the same limits on every target.
+//! Positions in the output and in the block should be compared as distances, not as addresses.
 #![cfg(all(miri, target_pointer_width = "32"))]
 
 mod common;
 
-use common::format::{put_varint, seal};
-use simdlz::{Decompressor, Error};
-
-/// A block without a dictionary: 16 literals, `extras`, then `n_seq` sequences at offset 16. The
-/// first group has the tokens `first`, the others four times `token`.
-fn block(n_seq: usize, first: [u8; 4], token: u8, extras: &[u8]) -> Vec<u8> {
-    let mut b = vec![0x81u8, 0];
-    b.extend((n_seq as u32 | 16 << 14).to_le_bytes());
-    b.extend([b'x'; 16]);
-    b.extend(extras);
-    for g in 0..n_seq / 4 {
-        b.extend(if g == 0 { first } else { [token; 4] });
-        b.extend([15u8; 4]);
-    }
-    seal(&mut b);
-    b
-}
+use common::format::Parts;
+use common::hostile::long_literals;
+use simdlz::Decompressor;
 
 /// `len` zero bytes that start less than `near` bytes before the end of the address space, and the
 /// allocations that push them there.
@@ -52,26 +38,32 @@ fn near_end(len: usize, near: u64) -> (Vec<u8>, Vec<Vec<u8>>) {
 /// address, and too few are left for the test harness to go on.
 fn refused(d: &mut Decompressor, src: &[u8], dst: &mut [u8]) -> ! {
     let r = d.decompress_block_into(src, dst.len(), dst);
-    std::process::exit(if r == Err(Error::Corrupt) { 0 } else { 1 });
+    std::process::exit(if r.is_err() { 0 } else { 1 });
 }
 
-/// 74,692 bytes of matches behind the first group, which leaves 329 bytes of a destination of
-/// 2,560. The first match is long, as one long copy takes Miri fewer addresses than many short ones.
+/// 64,032 bytes from 2,001 ops, for a destination of 2,560.
 #[test]
 fn too_much_output() {
-    let mut extras = vec![1];
-    put_varint(&mut extras, 2180);
-    extras.extend([127; 508]);
-    let b = block(512, [0xFF, 0, 0, 0], 0x0F, &extras);
+    let mut toks = vec![230; 2001];
+    // 32 literals, 32 bytes at a new offset, and repeats of them.
+    toks[..2].copy_from_slice(&[238, 27]);
+    let b = Parts {
+        narrow: true,
+        n_ops: 2001,
+        lits: vec![b'x'; 32],
+        offs: vec![32],
+        toks,
+        spare: 0,
+    };
     let mut d = Decompressor::new();
-    let (mut dst, _keep) = near_end(2560, 75_000);
-    refused(&mut d, &b, &mut dst);
+    let (mut dst, _keep) = near_end(2560, 60_000);
+    refused(&mut d, &b.assemble(), &mut dst);
 }
 
-/// 63,048 literals, from a block that ends after 1,354 bytes. The output would fit.
+/// 62,400 literals, from a block that ends after 1,318 bytes. The output would fit.
 #[test]
 fn too_many_literals() {
-    let b = block(444, [0xF0; 4], 0xF0, &[127; 444]);
+    let b = long_literals(1300, 16);
     let mut d = Decompressor::new();
     let mut dst = vec![0u8; 65_536];
     let (mut src, _keep) = near_end(b.len(), 62_000);

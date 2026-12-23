@@ -1,14 +1,16 @@
 //! Helpers over the public simdlz API: every decode entry with the G3 checks (canaries,
 //! untouched `append` prefix, exact `ref` length), the sentinel harness (no decode result may
-//! depend on bytes past the end of `src`), every encode entry, seeds, mutants.
+//! depend on bytes outside `src`), every encode entry, seeds, mutants.
 //!
 //! Buffer-size API: every slice decode entry (`decompress_block_into` on both contexts,
 //! `block::decompress_into`) runs with the three `dst` capacities of [`DstSize`] (exact,
 //! one byte short of [`simdlz::decompressed_buffer_len`], and that length), between canaries.
 
+use std::ops::Range;
+
 use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa};
 
-use super::format::{header_len, model_decode, parse, seal, Block, MErr, Width, MAX_OVERHEAD};
+use super::format::{model_decode, parse, Block, MErr, NARROW_MAX};
 use super::inputs::Rng;
 
 pub const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
@@ -261,7 +263,7 @@ impl Decoders {
         let mut v: Results = Vec::new();
         let mut dsts: Vec<(Entry, Vec<u8>)> = Vec::new();
         // The whole dst is kept for the sentinel comparison (padding included: its bytes are
-        // unspecified, but they may not come from past the end of src); the result is
+        // unspecified, but they may not come from outside src); the result is
         // dst[..raw_len].
         let mut kept = |e: Entry, (r, d): (Result<(), Error>, Vec<u8>)| {
             let out = r.map(|()| d[..raw_len.min(d.len())].to_vec());
@@ -357,24 +359,25 @@ impl Decoders {
 // ------------------------------------------------------------------ sentinel harness
 
 /// Bytes placed after a block by the sentinel harness: more than the longest over-read a
-/// broken bound could produce (a literal length is below 2^21, but a copy is also bounded by
-/// `raw_len` <= 64 KiB), so an over-read lands in them instead of faulting.
+/// broken bound could produce (the literals of all ops are also bounded by `raw_len` <= 64 KiB),
+/// so an over-read lands in them instead of faulting.
 pub const SENTINEL_LEN: usize = 72 * 1024;
-/// The two sentinel fills. A decoder that reads past the end of `src` sees different bytes in
+/// The two sentinel fills. A decoder that reads outside `src` sees different bytes in
 /// the two placements; one that does not cannot tell them apart.
 pub const SENTINELS: [u8; 2] = [0xEE, 0x11];
 
-/// `block` at the start of a buffer, followed by `SENTINEL_LEN` bytes of `fill`. Decode
-/// `&buf[..block.len()]`.
-pub fn placed(block: &[u8], fill: u8) -> Vec<u8> {
-    let mut v = Vec::with_capacity(block.len() + SENTINEL_LEN);
-    v.extend_from_slice(block);
-    v.resize(block.len() + SENTINEL_LEN, fill);
-    v
+/// `block` in a buffer with `fill` on both sides: `SENTINEL_LEN` bytes behind it, and in front of
+/// it more than its tokens could take as offsets, which are read towards the start of the block.
+/// Decode `&buf[range]`.
+pub fn placed(block: &[u8], fill: u8) -> (Vec<u8>, Range<usize>) {
+    let at = 2 * block.len() + 4096;
+    let mut v = vec![fill; at + block.len() + SENTINEL_LEN];
+    v[at..at + block.len()].copy_from_slice(block);
+    (v, at..at + block.len())
 }
 
-/// Two [`Decoders`] on one ISA with the same history: one always sees the block followed by
-/// `SENTINELS[0]`, the other by `SENTINELS[1]`.
+/// Two [`Decoders`] on one ISA with the same history: one always sees the block between
+/// `SENTINELS[0]`, the other between `SENTINELS[1]`.
 pub struct SentinelDecoders {
     pub isa: Isa,
     a: Decoders,
@@ -390,9 +393,9 @@ impl SentinelDecoders {
         }
     }
 
-    /// [`Decoders::run`] on `block` placed before each sentinel. Panics if any entry's result
+    /// [`Decoders::run`] on `block` placed between the bytes of each sentinel. Panics if any entry's result
     /// (`Ok` bytes or error), or any `&mut [u8]` entry's `dst` after the call (on `Ok` and on
-    /// `Err`), differs between the two placements: the decoder read past the end of `src` and
+    /// `Err`), differs between the two placements: the decoder read outside `src` and
     /// the sentinel reached the caller. Returns the results.
     pub fn run(
         &mut self,
@@ -402,17 +405,18 @@ impl SentinelDecoders {
         fresh_with_dict: bool,
         ctx: &str,
     ) -> Results {
-        let pa = placed(block, SENTINELS[0]);
-        let pb = placed(block, SENTINELS[1]);
-        let n = block.len();
-        let ra = self.a.run(&pa[..n], dict, raw_len, fresh_with_dict, ctx);
-        let rb = self.b.run(&pb[..n], dict, raw_len, fresh_with_dict, ctx);
+        let (pa, at) = placed(block, SENTINELS[0]);
+        let (pb, _) = placed(block, SENTINELS[1]);
+        let ra = self
+            .a
+            .run(&pa[at.clone()], dict, raw_len, fresh_with_dict, ctx);
+        let rb = self.b.run(&pb[at], dict, raw_len, fresh_with_dict, ctx);
         assert_eq!(ra.len(), rb.len(), "{ctx}: entry lists differ");
         for ((e, x), (_, y)) in ra.iter().zip(&rb) {
             if x != y {
                 panic!(
-                    "{ctx} {e:?} ({:?}): the result depends on the bytes after src (read past \
-                     the end of src): {} with sentinel {:#04x}, {} with sentinel {:#04x}",
+                    "{ctx} {e:?} ({:?}): the result depends on the bytes around src (read \
+                     outside src): {} with sentinel {:#04x}, {} with sentinel {:#04x}",
                     self.isa,
                     describe(x),
                     SENTINELS[0],
@@ -451,7 +455,7 @@ pub fn assert_no_sentinel_in_dsts(
             panic!(
                 "{ctx} {e:?} ({isa:?}): sentinel bytes in dst: dst differs between the two \
                  placements from offset {i} ({:#04x} vs {:#04x}); {count} bytes are exactly \
-                 the sentinels (decoder read past the end of src)",
+                 the sentinels (decoder read outside src)",
                 x[i], y[i]
             );
         }
@@ -492,9 +496,9 @@ pub fn assert_matches_model(r: &Results, model: &Result<Vec<u8>, MErr>, ctx: &st
 
 // ------------------------------------------------------------------ encode
 
-/// What FORMAT.md asks of an encoder, for the block of `src`: the model decodes it to `src`; a
-/// sequence block is shorter than `src` (a raw block is written otherwise), its offsets are in the
-/// narrowest width that holds them all, and its varints are in their shortest form.
+/// What FORMAT.md §1.8 asks of an encoder, for the block of `src`: the model decodes it to `src`,
+/// a coded block saves more than 1/64 of `src`, has at least one op, and is narrow exactly if it
+/// has no dictionary and at most 4,096 bytes of input, with spare bits of 0.
 pub fn check_encoded(block: &[u8], src: &[u8], dict: &[u8], ctx: &str) {
     match model_decode(block, dict, src.len()) {
         Ok(b) => assert!(
@@ -503,28 +507,25 @@ pub fn check_encoded(block: &[u8], src: &[u8], dict: &[u8], ctx: &str) {
         ),
         Err(e) => panic!("{ctx}: the encoder wrote a block FORMAT.md rejects ({e:?})"),
     }
-    if let Ok(Block::Seq(p)) = parse(block, src.len()) {
+    if let Ok(Block::Coded(p)) = parse(block, src.len()) {
+        let (n, len) = (block.len(), src.len());
         assert!(
-            block.len() < src.len(),
-            "{ctx}: a sequence block of {} bytes for {} input bytes",
-            block.len(),
-            src.len()
+            len - n > len / 64,
+            "{ctx}: a coded block of {n} bytes for {len} input bytes"
         );
+        assert!(p.n_ops > 0, "{ctx}: no ops");
         assert_eq!(
-            p.width,
-            Width::narrowest(p.max_offset()),
-            "{ctx}: offset width for a largest offset of {}",
-            p.max_offset()
+            p.narrow,
+            dict.is_empty() && len <= NARROW_MAX,
+            "{ctx}: narrow, with {len} input bytes and a dictionary of {}",
+            dict.len()
         );
-        assert!(
-            p.ext == p.shortest_extras(),
-            "{ctx}: a varint is not in its shortest form"
-        );
+        assert_eq!(p.spare, 0, "{ctx}: spare bits");
     }
 }
 
 /// Runs every encode entry on `c` (and the one-call entries when `dict` is `None`), checks that
-/// they agree byte for byte, that the block is at most `raw_len + 2` bytes and what
+/// they agree byte for byte, that the block is at most `raw_len` bytes and what
 /// [`check_encoded`] asks, and that a `dst` of exactly the block length works while one byte less
 /// is `OutputTooSmall`. Returns the block.
 pub fn encode_all(
@@ -542,8 +543,8 @@ pub fn encode_all(
     })
     .unwrap_or_else(|e| panic!("{ctx} {isa:?} compress_block_into: {e:?}"));
     assert!(
-        n >= 3 && n <= src.len() + MAX_OVERHEAD,
-        "{ctx}: block of {n} bytes for {} input bytes (at most raw_len + 2)",
+        n >= 1 && n <= src.len(),
+        "{ctx}: block of {n} bytes for {} input bytes",
         src.len()
     );
     let block = into[..n].to_vec();
@@ -552,12 +553,6 @@ pub fn encode_all(
         src,
         dict.map_or(&[], |d| d.as_bytes()),
         &format!("{ctx} {isa:?}"),
-    );
-    // Stricter than the format: stored raw unless that costs more than 1/64.
-    assert!(
-        block[0] == super::format::RAW || src.len() - n > src.len() / 64,
-        "{ctx} {isa:?}: a sequence block of {n} bytes for {} input bytes",
-        src.len()
     );
     // A dst of compressed_buffer_len (the direct path): same length, same bytes, canaries intact.
     let direct = simdlz::compressed_buffer_len(src.len());
@@ -638,18 +633,8 @@ pub fn encode_all(
 
 // ------------------------------------------------------------------ mutants
 
-/// A mutant of the block `b` ([`mutate_bytes`]); three in four get the check byte recomputed so
-/// they reach the later checks.
-pub fn mutate(r: &mut Rng, b: &[u8]) -> Vec<u8> {
-    let mut m = mutate_bytes(r, b);
-    if r.below(4) != 0 {
-        seal(&mut m);
-    }
-    m
-}
-
 /// A mutant of `b`: bit flips, byte sets, truncation, extension, insertion, deletion.
-pub fn mutate_bytes(r: &mut Rng, b: &[u8]) -> Vec<u8> {
+pub fn mutate(r: &mut Rng, b: &[u8]) -> Vec<u8> {
     let mut m = b.to_vec();
     let len = m.len().max(1);
     match r.below(8) {
@@ -674,9 +659,14 @@ pub fn mutate_bytes(r: &mut Rng, b: &[u8]) -> Vec<u8> {
             }
         }
         4 => {
-            // The header after the check byte (counts, lit_comp), or the first content byte.
+            // The op count, one of the last tokens or what is right before the tokens.
             if m.len() > 2 {
-                let i = r.range(2, header_len(m[0]).min(m.len() - 1));
+                let ops = u16::from_le_bytes([m[0], m[1]]) as usize & 0x7FFF;
+                let i = match r.below(3) {
+                    0 => r.range(0, 1),
+                    1 => m.len() - r.range(1, m.len().min(8)),
+                    _ => m.len().saturating_sub(ops + r.range(1, 8)),
+                };
                 m[i] = match r.below(3) {
                     0 => r.byte(),
                     1 => m[i].wrapping_add(1),

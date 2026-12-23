@@ -5,7 +5,7 @@
 //!   run straight in `dst` at full speed. `const fn`, `>= raw_len`, monotonic, saturating.
 //! - `compressed_buffer_len(src_len)`: the `dst` capacity at which `compress_block_into` encodes
 //!   straight into `dst`. `const fn`, `>= max_compressed_len(src_len)`, monotonic, saturating.
-//!   `max_compressed_len` is the true bound `n + 2` (exact_len.rs).
+//!   `max_compressed_len` is the true bound `n` (exact_len.rs).
 //! - `Decompressor::decompress_block_into`, `DictDecompressor::decompress_block_into` and
 //!   `block::decompress_into` take `(src, raw_len, dst)`, accept any `dst.len() >= raw_len`,
 //!   return `Ok(raw_len)` with the block in `dst[..raw_len]`, leave `dst[raw_len..]` unspecified,
@@ -20,9 +20,9 @@
 mod common;
 
 use common::api::{dec_into_cap, encode_all, into_checked, isas, seeds};
-use common::format::{model_decode, plan};
+use common::format::{model_decode, NARROW_MAX};
 use common::inputs::{gen, Rng, KINDS};
-use common::vectors::{self, dict_bytes, random_program, Expect};
+use common::vectors::{self, dict_bytes, random_block, Expect};
 use simdlz::{
     Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, MAX_BLOCK_SIZE,
 };
@@ -345,7 +345,8 @@ fn dst_shorter_than_raw_len_is_output_too_small() {
 }
 
 /// A valid block decoded with the wrong `raw_len` is an error at every capacity, including one
-/// with room for the real length (a padded `dst` must not let a short `raw_len` through).
+/// with room for the real length (a padded `dst` must not let a short `raw_len` through). Only the
+/// length of the block itself is another valid one: then the same bytes are a raw block.
 #[test]
 fn wrong_raw_len_is_an_error_at_every_capacity() {
     let cases = valid();
@@ -356,7 +357,7 @@ fn wrong_raw_len_is_an_error_at_every_capacity() {
             let n = e.len();
             dd.rebind(&Dict::new(dict).unwrap());
             for m in [n - 1, n + 1, n.saturating_sub(32), n + 32] {
-                if m == 0 || m > MAX_BLOCK_SIZE {
+                if m == 0 || m > MAX_BLOCK_SIZE || m == b.len() {
                     continue;
                 }
                 for cap in [
@@ -413,14 +414,13 @@ fn random_capacities_match_the_model() {
         let di = r.below(3) as usize;
         let dict = &dicts[di];
         let n = match r.below(4) {
-            0 => r.range(1, 64),
-            1 => r.range(1, 4096),
+            0 => r.range(32, 100),
+            1 => r.range(32, 4096),
             2 => MAX_BLOCK_SIZE,
-            _ => r.range(1, MAX_BLOCK_SIZE),
+            _ => r.range(32, MAX_BLOCK_SIZE),
         };
-        let (ops, tail) = random_program(&mut r, dict.len(), n);
-        let (p, _) = plan(dict, &ops, &tail, None, r.below(2) == 0);
-        let mut b = p.assemble();
+        let narrow = dict.is_empty() && n <= NARROW_MAX && r.below(4) != 0;
+        let (mut b, _) = random_block(&mut r, dict, n, narrow);
         if r.below(3) == 0 {
             b = common::api::mutate(&mut r, &b);
         }

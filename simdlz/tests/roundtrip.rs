@@ -1,19 +1,19 @@
 //! Round trip: `decode(encode(x)) == x` through every encode and decode entry, with and
-//! without a dictionary (freq3 index, replay index, tiny dictionaries), at the size edges
-//! (1, 2, 31, 32, 33, 1,024, 4,096, 65,536 and neighbours: the encoder's tables change size above
-//! 1,024 and 4,096, and with a dictionary at 16,384), over
-//! incompressible, RLE-like and mixed data; plus a seeded random sweep (`SIMDLZ_SEEDS`, default 60; `SIMDLZ_SEED` replays one).
+//! without a dictionary (freq3 index, replay index, tiny dictionaries), at every size to 300 and at
+//! the size edges (1,024, 2,048, 4,096, 16,384, 65,536 and neighbours: the encoder's tables change
+//! size above 1,024 and 4,096, and with a dictionary at 16,384; offsets have 12 bits up to 4,096),
+//! over incompressible, repetitive and mixed data; plus a seeded random sweep (`SIMDLZ_SEEDS`, default 60; `SIMDLZ_SEED` replays one).
 
 mod common;
 
 use common::api::{assert_all_ok, encode_all, isas, seeds, Decoders};
-use common::format::{model_decode, parse, Block, Width, RAW};
+use common::format::{model_decode, parse, Block};
 use common::golden::train64k;
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
-use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, Isa, MAX_BLOCK_SIZE};
+use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, Error, Isa, MAX_BLOCK_SIZE};
 
-const SIZES: [usize; 14] = [
-    1, 2, 5, 31, 32, 33, 64, 1024, 1025, 4095, 4096, 4097, 65_535, 65_536,
+const SIZES: [usize; 16] = [
+    1, 2, 5, 33, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 16_384, 65_535, 65_536,
 ];
 
 /// (name, dictionary bytes, encoder dictionary) for every dictionary case.
@@ -90,6 +90,49 @@ fn every_kind_and_size_edge_with_dictionaries() {
                         ed.as_ref(),
                         &format!("{kind}-{n} dict {name} ({isa:?})"),
                     );
+                }
+            }
+        }
+    }
+}
+
+/// Every size from 1 to 300, on every instruction set, with no dictionary, a short one and a long
+/// one. There is no block of 0 bytes: the size is an error on both sides.
+#[test]
+fn every_small_size() {
+    let dicts = [vec![], gen("json", 6, 100), train64k()];
+    let eds: Vec<EncoderDict> = dicts.iter().map(|d| EncoderDict::new(d).unwrap()).collect();
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        let mut d = Decoders::new(isa);
+        for (dict, ed) in dicts.iter().zip(&eds) {
+            let ed = (!dict.is_empty()).then_some(ed);
+            let none = c.compress_block_append(&[], ed, &mut Vec::new());
+            assert_eq!(none, Err(Error::EmptyInput));
+            for n in 1..=300 {
+                for kind in ["zero", "runs", "json", "random"] {
+                    let src = gen(kind, n as u64, n);
+                    let ctx = format!("{kind}-{n} dict {} ({isa:?})", dict.len());
+                    round_trip(&mut c, &mut d, &src, dict, ed, &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// A decompressor with a dictionary takes the blocks that were compressed without one.
+#[test]
+fn blocks_without_a_dictionary_decode_behind_one() {
+    let mut c = Compressor::new();
+    for isa in isas() {
+        let mut d = Decoders::new(isa);
+        for dict in [vec![7], gen("json", 6, 100), train64k()] {
+            for kind in KINDS {
+                for n in [20usize, 300, 4096, 4097, 65_536] {
+                    let src = gen(kind, 5, n);
+                    let ctx = format!("{kind}-{n} behind {} B ({isa:?})", dict.len());
+                    let b = encode_all(&mut c, &src, None, &ctx);
+                    assert_all_ok(&d.run(&b, &dict, n, false, &ctx), &src, &ctx);
                 }
             }
         }
@@ -287,7 +330,7 @@ fn large_blocks_use_the_dictionary() {
             let b = encode_all(&mut c, &src, Some(&ed), &ctx);
             // Too few pieces to save 1/64 of the block, and it is raw.
             assert!(
-                b.len() < n + 2 - planted * 32 * 6 / 10 || planted * 32 * 6 / 10 < n / 64,
+                b.len() < n - planted * 32 * 6 / 10 || planted * 32 * 6 / 10 < n / 64,
                 "{ctx}, {planted} pieces: {}",
                 b.len()
             );
@@ -298,7 +341,7 @@ fn large_blocks_use_the_dictionary() {
             }
             let src: Vec<u8> = dict.iter().copied().cycle().take(n).collect();
             let b = encode_all(&mut c, &src, Some(&ed), &ctx);
-            let Ok(Block::Seq(p)) = parse(&b, n) else {
+            let Ok(Block::Coded(p)) = parse(&b, n) else {
                 panic!("{ctx}: raw block");
             };
             assert_eq!(p.max_offset(), len, "{ctx}");
@@ -479,7 +522,7 @@ fn largest_offset() {
         let ctx = format!("distance {}", n + shift);
         let b = encode_all(&mut Compressor::new(), &src, Some(&ed), &ctx);
         match parse(&b, src.len()) {
-            Ok(Block::Seq(p)) => {
+            Ok(Block::Coded(p)) => {
                 assert!(found && b.len() < src.len() * 6 / 10, "{ctx}: {}", b.len());
                 assert_eq!(p.max_offset(), n, "{ctx}");
             }
@@ -489,9 +532,9 @@ fn largest_offset() {
     }
 }
 
-/// A block is stored raw unless that costs more than 1/64: random bytes, the first of which
-/// come twice, one more in each step. The block turns from raw to compressed once, and the first
-/// compressed one saves just over 1/64.
+/// A block is stored raw unless that costs more than 1/64: random bytes, the first of which come
+/// twice, one more in each step. The first block that is not raw saves just over 1/64: a step
+/// removes a literal, and at most one token with it. Every other one saves as much or is raw.
 #[test]
 fn raw_unless_it_saves_a_64th() {
     for (mode, ed) in &both_modes() {
@@ -499,33 +542,32 @@ fn raw_unless_it_saves_a_64th() {
         for n in [640usize, 703, 4096, 65_536] {
             let ctx = format!("{n} B, {mode}");
             let noise = gen("random", 21, n);
-            let sizes: Vec<usize> = (5..n / 64 + 40)
+            let saved: Vec<usize> = (5..n / 64 + n / 40 + 60)
                 .map(|m| {
                     let src = [&noise[..m], &noise[..n - m]].concat();
                     let mut b = Vec::new();
                     c.compress_block_append(&src, ed.as_ref(), &mut b).unwrap();
-                    assert_eq!(b[0] == RAW, b.len() == n + 2, "{ctx}, {m}");
-                    b.len()
+                    assert!(b.len() < n || b == src, "{ctx}, {m}: not a raw block");
+                    n - b.len()
                 })
                 .collect();
-            let first = sizes.iter().position(|&k| k < n).expect("compressed");
-            assert!(first > 0, "{ctx}: never raw");
-            assert_eq!(n - sizes[first], n / 64 + 1, "{ctx}: {}", sizes[first]);
-            assert!(sizes[..first].iter().all(|&k| k == n + 2), "{ctx}");
-            assert!(sizes[first..].iter().all(|&k| k < n), "{ctx}");
+            assert_eq!(saved[0], 0, "{ctx}: not raw");
+            let first = saved.iter().copied().find(|&k| k > 0).expect("compressed");
+            let limit = n / 64;
+            assert!((limit + 1..=limit + 2).contains(&first), "{ctx}: {first}");
+            assert!(saved.iter().all(|&k| k == 0 || k > limit), "{ctx}");
         }
     }
 }
 
-/// Incompressible data falls back to a raw block of exactly raw_len + 2 bytes.
+/// Incompressible data is stored as it is.
 #[test]
-fn incompressible_is_raw_and_bounded() {
+fn incompressible_is_raw() {
     let mut c = Compressor::new();
     for &n in &SIZES {
         let src = gen("random", 9, n);
         let b = encode_all(&mut c, &src, None, &format!("random-{n}"));
-        assert_eq!(b.len(), n + 2, "random-{n}: expected a raw block");
-        assert_eq!(b[0], RAW, "random-{n}: tag");
+        assert!(b == src, "random-{n}: expected a raw block");
     }
 }
 
@@ -537,34 +579,6 @@ fn both_modes() -> [(&'static str, Option<EncoderDict>); 2] {
         ("no dict", None),
         ("dict", Some(EncoderDict::new(&d).unwrap())),
     ]
-}
-
-/// 64 random bytes, zeros, and the 64 bytes again: the zeros match at distance 1 and the repeat
-/// at one distance only, right behind a match, where an encoder has not begun to skip. The
-/// offsets are u8 if both fit, 12-bit up to 4,096 and u16 above. (That the width is the narrowest for the
-/// block's offsets is checked on every block of `encode_all`; this shows that each is used.)
-#[test]
-fn offset_width_follows_the_match_distance() {
-    for (mode, ed) in &both_modes() {
-        let mut c = Compressor::new();
-        for (dist, want) in [
-            (100usize, Width::U8),
-            (256, Width::U8),
-            (257, Width::B12),
-            (4096, Width::B12),
-            (4097, Width::U16),
-            (32_768, Width::U16),
-        ] {
-            let mark = gen("random", dist as u64, 64);
-            let src = [&mark[..], &vec![0; dist - 64], &mark].concat();
-            let ctx = format!("distance {dist}, {mode}");
-            let b = encode_all(&mut c, &src, ed.as_ref(), &ctx);
-            let Ok(Block::Seq(p)) = parse(&b, src.len()) else {
-                panic!("{ctx}: the repeat was not found (raw block)");
-            };
-            assert_eq!((p.max_offset(), p.width), (dist, want), "{ctx}");
-        }
-    }
 }
 
 /// Matches start at distance 1: a repeating pattern of any short period compresses.
@@ -672,9 +686,8 @@ fn wrong_dictionary_is_an_error_or_harmless() {
     }
 }
 
-/// Literal runs of every length 1..=320 before an in-range match, through every entry: the
-/// literal wild copy's chunk edges (32, 64, 96, ...) in every output mode, with the run's
-/// escape both in the 4x batches and in the 1x tail.
+/// Literal runs of every length 1..=320 before an in-range match, through every entry: every
+/// split of a run into ops of 48, 32 and up to 16 literals.
 #[test]
 fn literal_run_lengths_around_chunk_edges() {
     let anchor = gen("random", 7, 48);
@@ -723,10 +736,10 @@ fn literals_before_a_match_near_the_end() {
                         dict.len()
                     );
                     let block = encode_all(&mut c, &src, ed, &ctx);
-                    let Ok(Block::Seq(p)) = parse(&block, src.len()) else {
+                    let Ok(Block::Coded(p)) = parse(&block, src.len()) else {
                         panic!("{ctx}: raw block");
                     };
-                    assert_eq!((p.n_seq, p.n_lit as usize), (1, ll), "{ctx}");
+                    assert_eq!((p.offs.len(), p.lits.len()), (1, ll), "{ctx}");
                     let r = d.run(&block, dict, src.len(), false, &ctx);
                     assert_all_ok(&r, &src, &ctx);
                 }

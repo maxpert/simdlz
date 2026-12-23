@@ -47,12 +47,7 @@ impl Line {
 }
 
 pub fn manifest() -> Vec<Line> {
-    manifest_at("manifest.txt")
-}
-
-/// The lines of another manifest under `tests/golden/`.
-pub fn manifest_at(rel: &str) -> Vec<Line> {
-    let text = String::from_utf8(read(rel)).expect("manifest is UTF-8");
+    let text = String::from_utf8(read("manifest.txt")).expect("manifest is UTF-8");
     let mut out = Vec::new();
     for l in text.lines() {
         if l.starts_with('#') || l.trim().is_empty() {
