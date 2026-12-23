@@ -83,7 +83,7 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 | G3 | **Exact output** | Decompression yields exactly the requested number of bytes, or an error. It never writes outside the destination. Bytes of the destination past the output, and the whole destination after an error, are unspecified. The `_append` methods leave the contents of the `Vec` unchanged on error |
 | G4 | **Deterministic output** | For one version of the crate, a block depends only on the input, the dictionary (its bytes and match index) and the level. It does not depend on the CPU, the platform, the thread or earlier calls |
 | G5 | **Compatible decoding** | Every release decodes every version 1 block and frame written by an earlier release. This starts with 0.1.0 (§10) |
-| G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, except that `_append` may grow the caller's `Vec` |
+| G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, with two exceptions: `_append` may grow the caller's `Vec`, and a `Compressor` allocates its window (§6) for the first block with a dictionary, or with a longer one than before |
 | G7 | **Decoding is not an integrity check** | A damaged block can decode to wrong bytes without an error. Use the frame's checksum, or your own |
 | G8 | **Documented `unsafe`** | `unsafe` code is limited to the encoder, the decoder, the dictionary index, the SIMD kernels and the code that calls them. Training and the frame have none. Every `unsafe` block has a `// SAFETY:` comment |
 
@@ -166,7 +166,7 @@ The level is chosen once, when a context is created: `new` picks the best one av
 caller's choice.
 
 **One algorithm for all levels.** The encoder and decoder are generic Rust code over a small set of primitives, such
-as a 32-byte copy or a comparison of two byte strings. The code is compiled once per level, with that level's CPU
+as a 32-byte copy or the count of repeated bytes in a string. The code is compiled once per level, with that level's CPU
 features enabled, so the primitives are inlined. A context calls it through one function pointer per block.
 
 **The scalar code defines the output.** All levels make the same decisions, so they write the same bytes. A few loops
@@ -193,19 +193,25 @@ Pro, for 4 KiB blocks. There is no such measurement for SSE4.2.
 
 | Object | Holds | Size |
 |---|---|---|
-| `Compressor` | Hash table of 2, 8 or 16 KiB, a 64 KiB working copy of a dictionary's index (§11), and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 191,338 bytes for 64 KiB blocks |
-| `EncoderDict` | Dictionary bytes, and a match index of 64 KiB | 131,135 bytes for a 65,535-byte dictionary |
+| `Compressor`, without a dictionary | Hash table of 2, 8 or 16 KiB, and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 125,802 bytes for 64 KiB blocks |
+| `Compressor`, with a dictionary | Hash table of 16 or 32 KiB, the same buffers, and a window: a copy of the dictionary, and room for one block | 93,033 bytes for 4 KiB blocks and a 65,535-byte dictionary; 273,257 bytes for 64 KiB blocks |
+| `EncoderDict` | Dictionary bytes, and match indexes of 16 and 32 KiB | 114,703 bytes for a 65,535-byte dictionary |
 | `Dict` | Dictionary bytes | The dictionary's length |
 | `Decompressor` | Buffer for run-length encoded literals | Empty until needed, then about the length of the largest block |
 | `DictDecompressor` | Dictionary bytes, one block and working room | 74,207 bytes for 4 KiB blocks and a 65,535-byte dictionary; 197,087 bytes for 64 KiB blocks |
 
-These are the values of `memory_bytes()` after `reserve`. `DictDecompressor` includes the buffer for run-length encoded
-literals.
+These are the values of `memory_bytes()` after `reserve`, and with a dictionary after the first block that uses it.
+`DictDecompressor` includes the buffer for run-length encoded literals.
 
-**The working copy of the index** is only for blocks above 16 KiB with a dictionary. Without `reserve`, a `Compressor`
-allocates it for the first such block. `reserve` does not know whether a dictionary will be used, so it allocates the
-copy whenever the size it is given is above 16 KiB. A `Compressor` that never sees such a block and is not reserved for
-one does without it: 125,802 bytes for 64 KiB blocks.
+**The window of a `Compressor`** (§11) is allocated for the first block with a dictionary, because `reserve` does not
+know whether there will be one. It is replaced by a larger one if a longer dictionary or a larger block needs that. The
+room for a block is rounded up to a power of two, so slowly growing blocks do not allocate each time. The table is
+shared by blocks with and without a dictionary. With a dictionary it has 32 KiB if blocks of 16 KiB or more have been
+seen or reserved, and 16 KiB otherwise.
+
+The dictionary is copied when it differs from that of the last block that had one, and not for every block. To tell,
+the `Compressor` keeps a reference to a small shared allocation of the `EncoderDict`, which identifies it. It does not
+keep the dictionary alive.
 
 **`DictDecompressor` copies the dictionary.** The decoder is fastest when the dictionary sits directly before the
 output in memory, because a match can then be copied without checking which of the two it starts in. Each context
@@ -234,8 +240,9 @@ counted; `TrainParams` changes these values. On the benchmark data, compression 
 of the ratio achieved with zstd's dictionary builder, and training takes about a tenth of the time (13 ms instead of
 136 ms for 4 MiB of samples).
 
-**Two ways to build the match index.** The encoder finds matches in the dictionary through an index with one entry
-per hash value. When several positions in the dictionary share a hash value, one of them has to be chosen:
+**Two ways to build the match indexes.** The encoder finds matches in the dictionary through an index with one entry per
+hash value. There are two, of 2^14 entries for blocks of 16 KiB or more and of 2^13 for shorter ones (§11). When several
+positions in the dictionary share a hash value, one of them has to be chosen:
 
 | Function | How it chooses | Compressed size on the benchmark data |
 |---|---|---|
@@ -246,9 +253,10 @@ The first gives slightly smaller output but needs the samples. The second takes 
 dictionary. The choice affects only which matches the encoder finds: a decoder needs just the dictionary bytes, however
 the index was built.
 
-**Saving an index.** `EncoderDict::to_bytes` stores the dictionary with its index, so that an index built from samples
-can be reloaded without them. The stored form has a version and a checksum. Loading also validates every index entry,
-so damaged or hostile data results in an error and cannot make the encoder read out of bounds.
+**Saving the indexes.** `EncoderDict::to_bytes` stores the dictionary with both indexes, so that indexes built from
+samples can be reloaded without them, and give the same blocks. The stored form has a version and a checksum. Loading
+also validates every index entry, so damaged or hostile data results in an error and cannot make the encoder read out
+of bounds.
 
 ## 8. Repository layout and tests
 
@@ -288,8 +296,8 @@ simdlz only encodes and decodes blocks. Unless you use the frame format, your ap
 - detecting damaged data, for example with a checksum;
 - recording which dictionary a block was written with.
 
-A block that would not shrink is stored uncompressed with a 2-byte header. If your container can mark data as
-uncompressed itself, it can avoid that overhead.
+A block that would shrink by 1/64 or less is stored uncompressed with a 2-byte header. If your container can mark data
+as uncompressed itself, it can avoid that overhead.
 
 ## 10. Versioning
 
@@ -312,34 +320,41 @@ piece of variable size, so the position of the next token depends on the lengths
 and offsets are in groups of a fixed size behind the literals and the extras. The next group is always at a known
 position, and the four tokens of a group can be loaded together.
 
-**Finding matches.** The encoder makes one pass over the block, in one of three loops:
+**Finding matches.** The encoder makes one pass over the block, with one lookup at each position, in one of two loops:
 
 - Without a dictionary, it hashes 5 bytes at each position and looks in a table of earlier positions in the block.
-- With a dictionary and a block of up to 16 KiB, it also looks in the dictionary's index, by a hash of 6 bytes, and
-  takes the longer of the two matches. One multiplication gives both hashes.
-- With a dictionary and a larger block, it copies the index first and looks only in the copy. Positions in the block are
-  entered there too, and replace those of the dictionary.
+- With a dictionary, it copies the block directly behind the dictionary and searches both as one input, the *window*.
+  The table starts as a copy of the dictionary's index. Positions in the block are entered there too, and replace those
+  of the dictionary. The hash is of 6 bytes.
 
-Index entries hold 16 more bits of the hash, so most false candidates are rejected without reading the bytes. After
-repeated misses the encoder starts to skip positions, which keeps it fast on data that does not compress. It skips
-later in the second loop, for smaller blocks with a dictionary.
+After repeated misses the encoder starts to skip positions, which keeps it fast on data that does not compress.
 
-**Why large blocks use a copy.** One lookup at each position is faster than two, but the copy takes time for every
-block, which only a large one makes up for. Offsets are at most 65,535, so the part of a large dictionary that is in
-reach also shrinks along the block, and a separate lookup finds less there. The price is a slightly larger result,
-because a position in the block can replace one in the dictionary that would have given a longer match.
+**Why one window.** With the dictionary elsewhere in memory, each candidate needs a test of which side it is on, and a
+match can run from one into the other. Behind each other, the dictionary is only earlier input. Copying the block costs
+less than that. The price of one table is a slightly larger result on some data, because a position in
+the block can replace one in the dictionary that would have given a longer match.
 
-**Small state.** The table for positions in the block is cleared for every block, so it is small for short ones: 1,024
-entries of 2 bytes for blocks of up to 1 KiB, 4,096 up to 4 KiB, and 8,192 above. The dictionary index is read-only and
-shared by all threads; the working copy belongs to the `Compressor`.
+**Positions of 16 bits.** The window has up to 131,071 bytes, but a table entry keeps only the low 16 bits of a
+position, so that the table is small and quick to copy. Taken from the current position modulo 65,536, an entry always
+gives a distance that an offset can hold. If the real distance is larger, the entry names a wrong position, which is
+still inside the window; the bytes there are compared like those of any other candidate.
+
+**Small state.** The table is filled again for every block, so it is small for short ones. Without a dictionary it has
+1,024 entries of 2 bytes for blocks of up to 1 KiB, 4,096 up to 4 KiB, and 8,192 above. With one it has 8,192 for
+blocks below 16 KiB, and 16,384 from there. The dictionary's indexes are read-only and shared by all threads; the
+table and the window belong to the `Compressor`.
+
+**Match lengths.** Bytes are compared eight at a time in ordinary registers, on every instruction set. Most matches are
+short, and it takes longer to find the first difference in a vector register. Before a match is extended backwards, a
+test of one byte sorts out the many that do not extend.
 
 **Short distances.** Matches may start at any distance from 1, so a run or a short repeating pattern becomes one match.
 The decoder builds the pattern in a register before it copies.
 
 **Writing the block.** The encoder writes literals as it finds them, directly into the destination if that is large
 enough. At the end it run-length encodes them if that saves more than a sixteenth of their size. Offsets take 8, 12 or
-16 bits each, the least that holds every offset of the block. If the result is not smaller than the input, the block is
-stored uncompressed.
+16 bits each, the least that holds every offset of the block. The block is stored uncompressed unless
+that costs more than 1/64 of its size: a smaller saving is not worth the time to decode it.
 
 **Decoding without a dictionary** works on batches of up to 128 groups (512 sequences), in two steps:
 

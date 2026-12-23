@@ -81,7 +81,8 @@ The header is followed by the `raw_len` bytes. MUST reject `total ≠ raw_len + 
 
 An encoder MUST write a raw block when the sequence block would not be shorter than `raw_len` bytes in total. A block is
 therefore never longer than `max_compressed_len(raw_len) = raw_len + 2`. A decoder MUST still accept a valid sequence
-block of `raw_len` to `raw_len + 2` bytes, and MUST reject a longer one (`InputTooLarge`).
+block of `raw_len` to `raw_len + 2` bytes, and MUST reject a longer one (`InputTooLarge`). An encoder may write a raw
+block in other cases too. This crate does so unless a sequence block saves more than 1/64 of `raw_len`.
 
 ### 1.4 Sequence block
 
@@ -340,40 +341,45 @@ by [`vectors.rs`](simdlz/tests/common/vectors.rs) and stored as digests only.
 [`format.rs`](simdlz/tests/common/format.rs) is a simple decoder for §1 that was written from this document and shares
 no code with the crate. The tests check both decoders against each other.
 
-## 4. Encoder-dictionary blob v1
+## 4. Encoder-dictionary blob v2
 
-`EncoderDict::to_bytes` writes, and `EncoderDict::from_bytes` reads, the encoder side of a dictionary: its bytes and the
-match index of 2^14 slots ([DESIGN.md](DESIGN.md#7-dictionaries) §7). A reloaded `EncoderDict` writes the same blocks
-as the one that was saved. Only encoders use the index. A decoder needs just the dictionary bytes, whichever index a
+`EncoderDict::to_bytes` writes, and `EncoderDict::from_bytes` reads, the encoder side of a dictionary: its bytes and two
+match indexes, of 2^14 slots for blocks of 16 KiB or more and of 2^13 slots for shorter ones
+([DESIGN.md](DESIGN.md#7-dictionaries) §7). A reloaded `EncoderDict` writes the same blocks as the one that was saved,
+which is why both are stored: an index built from samples cannot be derived from the dictionary or from the other
+index. Only encoders use the indexes. A decoder needs just the dictionary bytes, whichever index a
 block was written with.
 
 **The blob is a cache for the encoder; do not keep it as the only copy of a dictionary.** A later release may write a
-new blob version and stop reading this one (`UnsupportedVersion`); when `from_bytes` fails, rebuild the index with
+new blob version and stop reading this one (`UnsupportedVersion`); when `from_bytes` fails, rebuild the indexes with
 `EncoderDict::new` from the dictionary bytes. Keep those bytes (`as_bytes()`) separately, or recover them with
 `Dict::from_encoder_blob`.
 
 ```
 0   4   magic           53 44 4C 44 ("SDLD")
-4   1   version         1
-5   1   index config    0 (the only index that this version defines)
-6   1   index_bits      14
+4   1   version         2
+5   1   index config    0 (the only pair of indexes that this version defines)
+6   1   index_bits      14 (of the large index; the small one has one bit less)
 7   1   reserved        MUST be 0
 8   4   dict_len        u32, 0..=65,535
 12  n   dictionary      dict_len bytes
---  4×2^14  slots       u32 each: (tag << 16) | position, or 0xFFFFFFFF (empty)
+--  2×2^14  large index u16 each: a position in the dictionary, or 0
+--  2×2^13  small index the same
 --  8   checksum        u64, XXH3-64 (seed 0) of every byte before it
 ```
 
+Version 1 had one index, of 2^14 slots of 4 bytes, and is no longer loaded.
+
 **Frozen prefix.** The first `12 + dict_len` bytes (magic, version, three configuration bytes, `dict_len`, the
 dictionary) have this layout in **every** blob version; only what follows the dictionary may change.
-`Dict::from_encoder_blob` reads the dictionary of a blob of any version (and verifies the checksum of a version 1 blob),
+`Dict::from_encoder_blob` reads the dictionary of a blob of any version (and verifies the checksum of versions 1 and 2),
 so data compressed with a saved blob stays readable.
 
 | Rule | |
 |---|---|
-| Length | A version 1 blob is exactly `12 + dict_len + 65,536 + 8` bytes; MUST reject trailing bytes and truncation |
-| Slot hash | For a position `p`, `x` = the 6 bytes at `p` as a little-endian integer, `h = (x << 16) × 0x9E3779B185EBCA87` modulo 2^64, bucket = `h >> 50`, tag = `(h >> 34) & 0xFFFF` |
-| Slot validity | Every slot MUST be empty, or hold a position `p ≤ dict_len − 6` whose bucket is the slot's index and whose tag is the slot's high 16 bits. A dictionary shorter than 6 bytes has only empty slots. A blob that breaks this is an error even when its checksum is valid, so no blob can make the encoder read outside the dictionary |
+| Length | A version 2 blob is exactly `12 + dict_len + 32,768 + 16,384 + 8` bytes; MUST reject trailing bytes and truncation |
+| Slot hash | For a position `p`, `x` = the 6 bytes at `p` as a little-endian integer, `h = (x << 16) × 0x9E3779B185EBCA87` modulo 2^64. The slot number is `h >> 50` in the large index and `h >> 51` in the small one |
+| Slot validity | Every slot MUST be 0, or a position `p ≤ dict_len − 6` whose slot number is that of the slot. A 0 is an empty slot or position 0; an encoder need not tell which, because it compares the bytes at a position before it uses them. In a dictionary shorter than 6 bytes, every slot is 0. A blob that breaks this is an error even when its checksum is valid, so no blob can make the encoder read outside the dictionary |
 | Versioning | A release either loads an old blob version or returns an error; it never misreads one ([DESIGN.md](DESIGN.md#10-versioning) §10) |
 
 `EncoderDict::from_bytes` makes these checks, in this order:
@@ -381,10 +387,10 @@ so data compressed with a saved blob stays readable.
 | Check | Error |
 |---|---|
 | At least 5 bytes, and the magic | `BadHeader` |
-| Version 1. It comes before the checksum, because another version may have another layout | `UnsupportedVersion(version)` |
+| Version 2. It comes before the checksum, because another version may have another layout | `UnsupportedVersion(version)` |
 | At least 20 bytes | `BadHeader` |
 | Checksum over all bytes but the last 8. A truncated blob normally fails here | `Corrupt` |
-| Index config 0 and `index_bits` 14 | `UnsupportedVersion(1)` |
+| Index config 0 and `index_bits` 14 | `UnsupportedVersion(2)` |
 | Reserved byte 0 | `Corrupt` |
 | `dict_len` at most 65,535 | `DictTooLarge` |
 | Exact length | `Corrupt` |
@@ -397,4 +403,4 @@ so data compressed with a saved blob stays readable.
 | At least 12 bytes, and the magic | `BadHeader` |
 | `dict_len` at most 65,535 | `DictTooLarge` |
 | The dictionary ends inside the blob | `Corrupt` |
-| Version 1 only: the checksum | `Corrupt` |
+| Versions 1 and 2 only: the checksum | `Corrupt` |

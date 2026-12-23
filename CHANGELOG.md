@@ -20,6 +20,16 @@ read data written by another.
   CPU.
 - Frames, with the `frame` feature: a container for data of any length, with an optional checksum.
 
+### Changed
+
+- The compressor writes different blocks, which earlier versions can read. It is faster with a dictionary: it now
+  searches the dictionary and the block as one input. Blocks of up to 16 KiB with a dictionary are 3 to 4% larger for
+  it. It stores a block uncompressed unless that costs more than 1/64 of its size, because a smaller saving is not worth
+  decompressing.
+- Saved encoder dictionaries have version 2. Version 1 can no longer be loaded with `EncoderDict::from_bytes`; use
+  `Dict::from_encoder_blob` and `EncoderDict::new`, or train again. The new ones are 16 KiB smaller.
+- `Compressor::reserve` no longer allocates memory for a dictionary. The first block that uses one does.
+
 ### Known limitations
 
 - The crate needs the standard library: it does not build without the default `std` feature.
