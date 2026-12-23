@@ -189,8 +189,8 @@ other than copies. The table gives the speed of the NEON level relative to the s
 
 | | Compression | Decompression |
 |---|---|---|
-| Without a dictionary | 1.0x | 1.4x |
-| With a 64 KiB dictionary | 1.0x | 1.2x |
+| Without a dictionary | 1.0x | 1.2x |
+| With a 64 KiB dictionary | 1.0x | 1.1x |
 
 ## 6. Memory
 
@@ -406,9 +406,17 @@ The room after the output depends on the call:
 | Room | Used by | Behaviour |
 |---|---|---|
 | Own buffer | `DictDecompressor` with a dictionary | Decodes behind the dictionary in the context's buffer; `decompress_block_into` then copies the result out |
-| Padded | `Decompressor::decompress_block_append`, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination. The 32-byte copies can read bytes that the block has not written yet, so `decompress_block_append` fills the new part of the `Vec` with zeros first |
+| Padded | `Decompressor::decompress_block_append`, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination, which for `decompress_block_append` is the spare capacity of the `Vec`, as it is |
 | Exact | Shorter destinations | Blocks of up to 4 KiB are decoded in the context's buffer and copied out. For longer ones, the same loop while there is room, then exact copies up to the end |
 
-On an Apple M3 Pro, for 4 KiB blocks, the exact form takes up to 1.3x the time of a padded slice, and
-`decompress_block_append` up to 1.4x, because of the zeros. A `DictDecompressor` bound to an empty dictionary uses the
+**Uninitialised memory.** The spare capacity of a `Vec` may never have been written. A copy of 32 bytes from a match
+closer than that can then read uninitialised bytes, and write them behind the match. They are copied, but never influence
+the result: the copies move them as `MaybeUninit`, which allows any bytes, and no branch, comparison or arithmetic
+depends on a byte of the output. They are not in the result either. A match is not longer than its offset, so its own
+bytes come from output that is complete, and each op writes all of its bytes, over what earlier copies left there. The
+length of the `Vec` changes only when the whole block has been decoded and checked. A block that is stored uncompressed is
+copied directly.
+
+On an Apple M3 Pro, for 4 KiB blocks, `decompress_block_append` is as fast as a padded slice, and the exact form takes up to
+1.3x the time. A `DictDecompressor` bound to an empty dictionary uses the
 padded or exact form, like a `Decompressor`.

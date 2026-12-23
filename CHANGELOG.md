@@ -27,7 +27,8 @@ read data written by another.
   as it is, without a header, so `max_compressed_len(n)` is `n`, and `compressed_buffer_len(n)` is `n + 16`.
 - Frames have version 2. They contain the new blocks and store the length of each as one less than it is. Version 1 can
   no longer be read.
-- `Decompressor::decompress_block_append` fills the memory that it adds with zeros before it decodes.
+- `Decompressor::decompress_block_append` decodes directly into the spare capacity of the `Vec`. The decoder may copy
+  bytes there that nothing has written, but they never influence the result.
 - Decompression into a slice of the exact size goes through a buffer of the `Decompressor` for blocks of up to 4 KiB.
 - The compressor is faster with a dictionary: it now
   searches the dictionary and the block as one input. On average, blocks of 1, 4 and 16 KiB with a dictionary are 2 to

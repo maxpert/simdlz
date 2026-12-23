@@ -190,7 +190,9 @@ magic, version, dictionary id or checksum.** They belong to the container (§1.9
   check both.
 - An offset can be less than 32 when the match is short. A copy of 32 bytes in one piece then also reads bytes that have
   not been written yet. The same holds for a copy of 16 bytes at an offset under 16. What it writes past the match is
-  overwritten later, but a decoder must not read memory that was never initialised.
+  overwritten later, and in a valid block no such byte gets into the output. But the output may be memory that was
+  never initialised, and in many languages reading that is undefined behaviour. A decoder then has to copy with
+  operations that allow it, and must not branch on such bytes or compute with them.
 
 ### 1.7 Worked example
 
