@@ -194,7 +194,7 @@ Pro, for 4 KiB blocks. There is no such measurement for SSE4.2.
 | Object | Holds | Size |
 |---|---|---|
 | `Compressor`, without a dictionary | Hash table of 2, 8 or 16 KiB, and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 125,802 bytes for 64 KiB blocks |
-| `Compressor`, with a dictionary | Hash table of 16 or 32 KiB, the same buffers, and a window: a copy of the dictionary, and room for one block | 93,033 bytes for 4 KiB blocks and a 65,535-byte dictionary; 273,257 bytes for 64 KiB blocks |
+| `Compressor`, with a dictionary | Hash table of 16 or 32 KiB, the same buffers, a window (a copy of the dictionary, and room for one block), and 20 KiB for blocks of up to 1 KiB: a table and a log | 113,513 bytes for 4 KiB blocks and a 65,535-byte dictionary; 293,737 bytes for 64 KiB blocks |
 | `EncoderDict` | Dictionary bytes, and match indexes of 16 and 32 KiB | 114,703 bytes for a 65,535-byte dictionary |
 | `Dict` | Dictionary bytes | The dictionary's length |
 | `Decompressor` | Buffer for run-length encoded literals | Empty until needed, then about the length of the largest block |
@@ -207,7 +207,7 @@ These are the values of `memory_bytes()` after `reserve`, and with a dictionary 
 know whether there will be one. It is replaced by a larger one if a longer dictionary or a larger block needs that. The
 room for a block is rounded up to a power of two, so slowly growing blocks do not allocate each time. The table is
 shared by blocks with and without a dictionary. With a dictionary it has 32 KiB if blocks of 16 KiB or more have been
-seen or reserved, and 16 KiB otherwise.
+seen or reserved, and 16 KiB otherwise. Blocks of up to 1 KiB with a dictionary have a table of their own (§11).
 
 The dictionary is copied when it differs from that of the last block that had one, and not for every block. To tell,
 the `Compressor` keeps a reference to a small shared allocation of the `EncoderDict`, which identifies it. It does not
@@ -252,6 +252,11 @@ positions in the dictionary share a hash value, one of them has to be chosen:
 The first gives slightly smaller output but needs the samples. The second takes about 2 ms and needs only the
 dictionary. The choice affects only which matches the encoder finds: a decoder needs just the dictionary bytes, however
 the index was built.
+
+Often neither gives a reason to prefer one position: nothing in the dictionary repeats, or no sample used it. Then a hash
+of the slot number picks one of them. Taking the newest instead would leave the start of the dictionary without entries,
+because most positions there have a newer one with the same hash value. The hash is fixed, so the same input gives the
+same indexes on every platform.
 
 **Saving the indexes.** `EncoderDict::to_bytes` stores the dictionary with both indexes, so that indexes built from
 samples can be reloaded without them, and give the same blocks. The stored form has a version and a checksum. Loading
@@ -342,11 +347,23 @@ still inside the window; the bytes there are compared like those of any other ca
 **Small state.** The table is filled again for every block, so it is small for short ones. Without a dictionary it has
 1,024 entries of 2 bytes for blocks of up to 1 KiB, 4,096 up to 4 KiB, and 8,192 above. With one it has 8,192 for
 blocks below 16 KiB, and 16,384 from there. The dictionary's indexes are read-only and shared by all threads; the
-table and the window belong to the `Compressor`.
+tables and the window belong to the `Compressor`.
+
+**Undoing instead of copying.** For a block of up to 1 KiB, copying the index of 16 KiB takes a large part of the time. Such
+blocks use a second table, which holds a copy of the small index all the time. The encoder logs each entry that it
+replaces there, and puts the old ones back, newest first, when the search is over. The loop has one exit, and the block is
+only written after that, so the table is restored whether the block fits its destination or not, and whether it is stored
+compressed or not. No other kind of block uses this table, and it is filled anew when the dictionary changes. A block
+enters each of its positions at most once, so the log needs one entry for each byte of the longest such block.
 
 **Match lengths.** Bytes are compared eight at a time in ordinary registers, on every instruction set. Most matches are
-short, and it takes longer to find the first difference in a vector register. Before a match is extended backwards, a
-test of one byte sorts out the many that do not extend.
+short, and it takes longer to find the first difference in a vector register. A candidate is first tested for 4 equal
+bytes. The next compare starts behind those, so that more matches end in it. On ARM, that was slower without a
+dictionary, so there it starts at the first byte; the lengths found are the same. Before a match is extended backwards,
+a test of one byte sorts out the many that do not extend.
+
+**After a match.** With a dictionary, matches often follow directly on each other. The first position behind a match is
+therefore looked up apart from the loop, with a branch of its own, which the CPU predicts better.
 
 **Short distances.** Matches may start at any distance from 1, so a run or a short repeating pattern becomes one match.
 The decoder builds the pattern in a register before it copies.

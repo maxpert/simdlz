@@ -26,6 +26,9 @@ read data written by another.
   searches the dictionary and the block as one input. Blocks of up to 16 KiB with a dictionary are 3 to 4% larger for
   it. It stores a block uncompressed unless that costs more than 1/64 of its size, because a smaller saving is not worth
   decompressing.
+- Dictionaries are indexed more evenly, so data that is like the start of a dictionary is found as well as data that is
+  like its end. This changes the blocks and the saved encoder dictionaries, but not their formats.
+- Blocks of up to 1 KiB are compressed faster with a dictionary. A `Compressor` that uses one needs 20 KiB more memory.
 - Saved encoder dictionaries have version 2. Version 1 can no longer be loaded with `EncoderDict::from_bytes`; use
   `Dict::from_encoder_blob` and `EncoderDict::new`, or train again. The new ones are 16 KiB smaller.
 - `Compressor::reserve` no longer allocates memory for a dictionary. The first block that uses one does.
