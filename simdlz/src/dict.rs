@@ -325,12 +325,45 @@ fn load_index(d: &[u8], n: usize, slots: &[u8], bits: u32) -> Result<Vec<u16>, E
     Ok(index)
 }
 
-const NONE: u32 = u32::MAX;
+/// No position: the ones in the chains are at most `MAX_DICT_SIZE` - 6.
+const NONE: u16 = u16::MAX;
+
+/// The positions of the `n`-byte dictionary by their slot in an index of 2^`bits` slots, as chains
+/// from the newest to the oldest: the first of each slot, and the one after each position. `d` is
+/// the padded copy, and `n >= 6`.
+fn chains(d: &[u8], n: usize, bits: u32) -> (Vec<u16>, Vec<u16>) {
+    let mut head = vec![NONE; 1 << bits];
+    let mut next = vec![NONE; n];
+    for (i, nx) in next[..=n - 6].iter_mut().enumerate() {
+        let b = bucket(rd64(d, i), bits);
+        *nx = head[b];
+        head[b] = i as u16;
+    }
+    (head, next)
+}
+
+/// A position for slot `b` when nothing tells its positions apart: one of them by a hash of `b`.
+///
+/// The newest of each would leave the start of a dictionary without slots, because the positions
+/// there nearly always have a newer one in their chain. Chosen like this, the slots are spread evenly
+/// over the dictionary. The chain of `b` must not be empty.
+fn spread(head: &[u16], next: &[u16], b: usize) -> u16 {
+    let chain = || {
+        core::iter::successors(Some(head[b]), |&c| {
+            Some(next[c as usize]).filter(|&c| c != NONE)
+        })
+    };
+    let len = chain().count() as u32;
+    // 16 bits of hash and a length below 2^16.
+    let k = (((b as u32).wrapping_mul(0x9E37_79B1) >> 16) * len) >> 16;
+    chain().nth(k as usize).unwrap_or(head[b])
+}
 
 /// The index from the dictionary bytes alone, with 2^`bits` slots (group 64, cap 64): per bucket,
 /// among the newest 64 chain entries, the one whose exact 6 bytes recur most among them wins; ties
 /// go to the largest summed common prefix (capped at 64 bytes, clipped at the dictionary end) with those
-/// copies, then to the newest. `d` is the padded copy of an `n`-byte dictionary.
+/// copies, then to the newest. If none of them recurs, [`spread`] chooses. `d` is the padded copy of
+/// an `n`-byte dictionary.
 fn freq3(d: &[u8], n: usize, bits: u32) -> Vec<u16> {
     const MAXG: usize = 64;
     const CAP: usize = 64;
@@ -338,13 +371,7 @@ fn freq3(d: &[u8], n: usize, bits: u32) -> Vec<u16> {
     if n < 6 {
         return tab;
     }
-    let mut head = vec![NONE; 1 << bits];
-    let mut next = vec![NONE; n];
-    for (i, nx) in next[..=n - 6].iter_mut().enumerate() {
-        let b = bucket(rd64(d, i), bits);
-        *nx = head[b];
-        head[b] = i as u32;
-    }
+    let (head, next) = chains(d, n, bits);
     // Common prefix of d[i..] and d[j..], at most lim (<= 64 and <= n - max(i, j)) bytes;
     // the 8-byte reads stay inside the 64 bytes of padding.
     let lcp_w = |i: usize, j: usize, lim: usize| -> usize {
@@ -394,7 +421,11 @@ fn freq3(d: &[u8], n: usize, bits: u32) -> Vec<u16> {
                 bi = ii;
             }
         }
-        tab[b] = ent[bi] as u16;
+        tab[b] = if cnt[bi] == 0 {
+            spread(&head, &next, b)
+        } else {
+            ent[bi] as u16
+        };
     }
     tab
 }
@@ -408,8 +439,8 @@ const MM: usize = 5;
 
 /// Index replay: chains of the dictionary's 6-byte hashes; every 16th position of the training
 /// data `prefix` probes up to 4 chain entries and credits the longest match (>= 5, capped at
-/// 64) to its entry; each of the 2^`bits` buckets keeps its most credited entry (the newest when
-/// none is).
+/// 64) to its entry; each of the 2^`bits` buckets keeps its most credited entry (the one that
+/// [`spread`] chooses when none is).
 fn replay(dict: &[u8], prefix: &[u8], bits: u32) -> Vec<u16> {
     let n = dict.len();
     let d = padded(dict);
@@ -417,14 +448,7 @@ fn replay(dict: &[u8], prefix: &[u8], bits: u32) -> Vec<u16> {
     if n < 6 {
         return tab;
     }
-    const NO: u16 = u16::MAX; // positions <= n - 6 <= 65529
-    let mut head = vec![NO; 1 << bits];
-    let mut next = vec![NO; n];
-    for (i, nx) in next[..=n - 6].iter_mut().enumerate() {
-        let b = bucket(rd64(&d, i), bits);
-        *nx = head[b];
-        head[b] = i as u16;
-    }
+    let (head, next) = chains(&d, n, bits);
     let mut score = vec![0u32; n];
     if prefix.len() > 16 {
         // A credit is at most RP_LCAP per probed position: below 2^32 in all, no score can
@@ -442,17 +466,18 @@ fn replay(dict: &[u8], prefix: &[u8], bits: u32) -> Vec<u16> {
     }
     for b in 0..1 << bits {
         let mut c = head[b];
-        let (mut bs, mut bc) = (0u32, head[b]);
-        while c != NO {
+        if c == NONE {
+            continue;
+        }
+        let (mut bs, mut bc) = (0u32, c);
+        while c != NONE {
             if score[c as usize] > bs {
                 bs = score[c as usize];
                 bc = c;
             }
             c = next[c as usize];
         }
-        if bc != NO {
-            tab[b] = bc;
-        }
+        tab[b] = if bs == 0 { spread(&head, &next, b) } else { bc };
     }
     tab
 }
@@ -474,7 +499,6 @@ unsafe fn replay_credit<const SAT: bool>(
     score: &mut [u32],
     bits: u32,
 ) {
-    const NO: u16 = u16::MAX;
     let pl = prefix.len();
     let pp = prefix.as_ptr();
     let dpp = d.as_ptr();
@@ -486,8 +510,8 @@ unsafe fn replay_credit<const SAT: bool>(
         unsafe {
             let x = u64::from_le(core::ptr::read_unaligned(pp.add(p) as *const u64));
             let mut c = *head.get_unchecked(bucket(x, bits));
-            let (mut best, mut bc, mut cnt) = (0usize, NO, 0);
-            while c != NO && cnt < RP_MAXC {
+            let (mut best, mut bc, mut cnt) = (0usize, NONE, 0);
+            while c != NONE && cnt < RP_MAXC {
                 let ci = c as usize;
                 if u32::from_le(core::ptr::read_unaligned(dpp.add(ci) as *const u32)) == x as u32 {
                     let lim = RP_LCAP.min(n - ci).min(pl - p);
