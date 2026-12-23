@@ -128,9 +128,10 @@ each block size on each machine, with 15 passes for 4 KiB blocks and 7 for 1, 16
 
 **Method.** Of the bytes read from each file, the first 4 MiB train the dictionaries and the rest is the test data, cut
 into independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
-passes. Each one compresses and then decompresses all blocks with each codec in turn, starting with a different codec
-every time. One extra pass comes first and is discarded, and each figure is the median of the others. Everything runs on
-one thread.
+passes. Each one goes through all thirteen files, and for each file compresses and then decompresses all blocks with each
+codec in turn, starting with a different codec every time. Repeating one file at a time instead leaves part of its data in
+the CPU caches, which made the fastest decompressors look up to 5% faster on the M3 Pro and LZ4 about 1%. One extra pass
+comes first and is discarded, and each figure is the median of the others. Everything runs on one thread.
 
 **Codecs.** Each library is called in the fastest way we found. Dictionaries hold at most 65,535 bytes, except that the
 one for LZ4 has 65,536, because LZ4 has a faster loop for exactly that size.
