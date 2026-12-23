@@ -1,278 +1,286 @@
 # simdlz format specification
 
-This document specifies version 1 of the three formats that simdlz 0.1 reads and writes:
+This document specifies the three formats that simdlz 0.1 reads and writes:
 
-- the [block](#1-block-v1), the unit of compression;
-- the [frame](#2-frame-v1-optional-crate-feature-frame), an optional container of blocks;
-- the [encoder-dictionary blob](#4-encoder-dictionary-blob-v1), a saved dictionary with its match index.
+- the [block](#1-block), the unit of compression;
+- the [frame](#2-frame-v2-optional-crate-feature-frame), an optional container of blocks;
+- the [encoder-dictionary blob](#4-encoder-dictionary-blob-v2), a saved dictionary with its match indexes.
 
 It is meant for anyone who writes a compatible encoder or decoder. A decoder needs §1, and §2 if it reads frames.
-[§1.9](#19-worked-example) decodes two real blocks by hand, and [§3](#3-test-vectors) lists the test vectors.
+[§1.7](#17-worked-example) decodes a block by hand, and [§3](#3-test-vectors) lists the test vectors.
 
-**Status:** until simdlz 0.1.0 is released, these formats can change without a new tag or version. From that release on,
-version 1 is frozen: any change to the bytes takes a new block tag, frame version or blob version, which a version 1
-decoder rejects ([DESIGN.md](DESIGN.md#10-versioning) §10).
+**Status:** until simdlz 0.1.0 is released, these formats can change without a new version. From that release on they are
+frozen. Later kinds of blocks use an op count of 0 (§1.3), which today's decoder rejects. Any other change takes a new
+frame version or blob version, which older decoders reject as well ([DESIGN.md](DESIGN.md#10-versioning) §10).
 
 **Conventions**
 
 - MUST, MUST NOT and MAY have the meaning of [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 - Every multi-byte integer is **little-endian**. Bit 0 is the least significant bit. `a..b` includes `a` and excludes
   `b`; `a..=b` includes both.
-- `raw_len` is the decoded length of a block, and `total` its encoded length, header included. The block stores neither:
+- `raw_len` is the decoded length of a block, and `total` its encoded length. The block stores neither:
   the caller, or the frame, supplies both, and both MUST be exact.
 - "MUST reject" means that the decoder returns an error. It never panics, loops without progress, or reads or writes
   outside its buffers.
 - Names such as `Corrupt` are the errors that this crate returns. Another decoder can report errors differently. If
   input breaks several rules, any of their errors can be returned.
 
-## 1. Block v1
+## 1. Block
 
-A block is an LZ77 encoding of 1 to 65,536 bytes. It is a list of *sequences*, each of which copies some *literals*
-(bytes stored in the block) and then a *match* (bytes that already occurred, at a given offset back). Literals, lengths
-and offsets are stored in separate sections. A block that would not shrink is stored raw.
+A block holds 1 to 65,536 bytes of content. It is raw or coded.
+
+- A **raw** block is the content itself.
+- A **coded** block is a list of *ops*. An op copies some *literals* (bytes stored in the block), and then a *match*
+  (bytes that came earlier, at a given *offset* back). Either can be missing. A coded block has four sections: a header
+  of 2 bytes, the literals, the offsets and the tokens. A *token* is one byte that says what one op does.
+
+A block does not store its own length or that of its content. The caller has to know `total` and `raw_len`.
 
 ### 1.1 Limits
 
 | Name | Value | Rule |
 |---|---|---|
-| `MAX_BLOCK_SIZE` | 65,536 | `1 ≤ raw_len ≤ 65,536`. There is no empty block. MUST reject 0 (`EmptyInput`) and more (`InputTooLarge`) |
-| `MAX_DICT_SIZE` | 65,535 | `0 ≤ dict_len ≤ 65,535` (0 = no dictionary) |
-| Block length | 3 ≤ `total` ≤ `raw_len + 2` | A decoder MUST reject a longer block |
-| Match length | ≥ 5 | |
-| Offset | 1..=65,536 | Stored as `offset − 1` |
-| `n_seq` | ≤ `raw_len / 5`, rounded down | Every sequence produces at least 5 bytes. At most 13,107, which fits in 14 bits |
-| `n_lit` | ≤ `raw_len` | At most 65,536, which fits in 17 bits |
+| `raw_len` | 1..=65,536 | There is no empty block |
+| `dict_len` | 0..=65,535 | 0 means no dictionary |
+| `total` | 1..=`raw_len` | A block is never longer than its content. A coded block has at least 5 bytes |
+| Offset | 5..=65,535 | 1 to 4 cannot occur: this follows from the rules, and needs no check of its own |
 
-A block is decoded against at most one dictionary, placed logically immediately before the block's first byte: offset
-`k` at output position `d` addresses output byte `d − k` when `k ≤ d`, else dictionary byte `dict_len − (k − d)`.
-Blocks are independent: no block refers to another block's bytes.
+A block uses at most one dictionary. It lies directly before the content: offset `k` at output position `d` means output
+byte `d − k` if `k ≤ d`, else dictionary byte `dict_len − (k − d)`.
 
-### 1.2 Tag and check byte
+### 1.2 Raw or coded
 
-Every block starts with a tag and a check byte.
+- `total = raw_len`: the block is raw. The content is the block.
+- `total < raw_len`: the block is coded.
+- `total > raw_len`: MUST reject.
 
-| Tag | Block | Header |
+A raw block has no header, so nothing in it can be checked.
+
+### 1.3 Sections of a coded block
+
+```
+0   u16  header       the number of ops, and for short blocks a flag
+2   --   literals     n_lit bytes: what the other sections leave
+--  --   offsets      the last one first
+--  --   tokens       n_ops bytes, the first one first; they end the block
+```
+
+**The header** is a little-endian integer.
+
+| `raw_len` | Bits 0..15 | Bit 15 |
 |---|---|---|
-| `0x80` | Raw | 2 bytes |
-| `0x81` | Sequences, offsets of 8 bits | 6 bytes |
-| `0x82` | Sequences, offsets of 16 bits | 6 bytes |
-| `0x83` | Sequences, offsets of 12 bits | 6 bytes |
-| `0x85`, `0x86`, `0x87` | As `0x81`, `0x82`, `0x83`, with run-length encoded literals | 8 bytes |
+| Up to 4,096 | `n_ops`, the number of ops | 1: the block is *narrow*. 0: it is *wide* |
+| More than 4,096 | The low 15 bits of `n_ops` | The top bit of `n_ops`. The block is wide |
 
-**Every other value is reserved**: MUST reject (`Unsupported`).
+A **narrow** block stores its offsets in 12 bits. It has no dictionary: a decoder that has one decodes the block as if
+`dict_len` were 0. A **wide** block stores its offsets in 16 bits. It can be used with or without a dictionary.
 
-The check byte covers the header and the length of the block:
+**`n_ops` = 0 is reserved** for later kinds of blocks. In those, a byte that names the kind follows the header. A decoder
+of this version MUST reject `n_ops` = 0, whatever bit 15 is.
 
-```
-G     = 0x9E3779B97F4A7C15
-w     = the header as a u64, with byte 1 and the bytes past the header's end taken as 0
-check = ((((w ^ G) * G) ^ total) * G) >> 56        multiplications modulo 2^64
-```
+To find the sections:
 
-A decoder MUST reject a block that is shorter than its header, or whose check byte does not match (`BadHeader`).
+1. The tokens start at `total − n_ops`.
+2. `n_off` is the number of tokens that take a new offset (§1.4).
+3. The offsets take `2 × n_off` bytes in a wide block, and `1.5 × n_off` bytes, rounded up, in a narrow one. They end
+   where the tokens start.
+4. The literals are the bytes from 2 to the start of the offsets.
 
-The check byte does not cover the body: a block with a damaged body can decode without error to wrong bytes. **A block
-carries no magic, version, dictionary id or content checksum.** Integrity and dictionary binding belong to the container
-(the frame of §2, or the caller's own).
+A decoder does not need `n_off` in advance. It can read the offsets from the start of the tokens downwards, one whenever
+a token takes one, and check at the end that the sections meet.
 
-### 1.3 Raw block
+### 1.4 Tokens
 
-The header is followed by the `raw_len` bytes. MUST reject `total ≠ raw_len + 2` (`LengthMismatch`).
+Tokens 0 to 237 have a match. The table is part of the format. Within a row, the tokens count up with the match length.
+"New" means that the op takes the next offset of the block. "Last" means that it uses the same offset as the match
+before it.
 
-An encoder MUST write a raw block when the sequence block would not be shorter than `raw_len` bytes in total. A block is
-therefore never longer than `max_compressed_len(raw_len) = raw_len + 2`. A decoder MUST still accept a valid sequence
-block of `raw_len` to `raw_len + 2` bytes, and MUST reject a longer one (`InputTooLarge`). An encoder may write a raw
-block in other cases too. This crate does so unless a sequence block saves more than 1/64 of `raw_len`.
+| Tokens | Offset | Literals | Match length |
+|---|---|---|---|
+| 0..=27 | new | 0 | 5..=32 |
+| 28..=45 | new | 1 | 5..=19, 30..=32 |
+| 46..=61 | new | 2 | 5..=18, 30, 32 |
+| 62..=82 | new | 3 | 5..=20, 22, 28, 30..=32 |
+| 83..=100 | new | 4 | 5..=16, 18..=19, 21, 30..=32 |
+| 101..=118 | new | 5 | 5..=18, 20, 25, 29, 32 |
+| 119..=134 | new | 6 | 5..=17, 19, 25, 28 |
+| 135..=145 | new | 7 | 5..=14, 16 |
+| 146..=156 | new | 8 | 5..=15 |
+| 157..=163 | new | 9 | 5..=11 |
+| 164..=170 | new | 10 | 5..=11 |
+| 171..=176 | new | 11 | 5..=10 |
+| 177..=182 | new | 12 | 5..=10 |
+| 183..=187 | new | 13 | 5..=9 |
+| 188..=193 | new | 14 | 5..=10 |
+| 194..=198 | new | 15 | 5..=9 |
+| 199..=230 | last | 0 | 1..=32 |
+| 231..=235 | last | 1 | 5..=7, 15, 32 |
+| 236 | last | 2 | 6 |
+| 237 | last | 9 | 7 |
 
-### 1.4 Sequence block
+Tokens 238 to 255 have no match and no offset:
 
-```
-0   u8   tag
-1   u8   check
-2   u32  counts        bits 0..14 n_seq, the number of sequences;
-                       bits 14..31 n_lit, the number of literal bytes after literal decoding;
-                       bit 31 MUST be 0
-6   u16  lit_comp      only with run-length encoded literals: bytes of the literal section
---  literals           n_lit bytes, or lit_comp bytes (§1.5)
---  extras             varints, in sequence order (§1.6)
---  groups             tokens and offsets (below)
-```
-
-The groups end with the block. Their length follows from `n_seq` and the offset width, so the length of the extras is
-what the other sections leave:
-
-```
-full        = n_seq / 4, rounded down          r = n_seq % 4
-groups_len  = full * (4 + bytes for four) + r + bytes for r        (table below)
-groups      start at total − groups_len
-extras_len  = total − header − literal section − groups_len
-```
-
-A block without sequences has no groups.
-
-Each **group** holds four sequences: their four tokens, one byte each, then their four offsets, each stored as
-`offset − 1`:
-
-| Offset width | Largest offset | Bytes for four | Bytes for `r` in the last group | Value `i` of a group |
-|---|---|---|---|---|
-| 8 bits | 256 | 4 | `r` | Byte `i` |
-| 12 bits | 4,096 | 6 | `1.5 r`, rounded up | Bits `12 i .. 12 i + 12` of the bytes read as one little-endian integer |
-| 16 bits | 65,536 | 8 | `2 r` | Bytes `2 i` and `2 i + 1` |
-
-If `n_seq` is not a multiple of 4, the last group holds the remaining `r` = 1 to 3 sequences: `r` tokens, then their
-offsets. With 12-bit offsets and an odd `r`, the 4 highest bits of the last byte are spare and MUST be 0.
-
-MUST reject (`Corrupt`): `n_seq` or `n_lit` over the limits of §1.1; bit 31 of `counts` set; sections that do not fit in
-`total` (a negative `extras_len`); spare bits that are not 0.
-
-An encoder can use any width that holds every offset of the block. The one in this crate uses the narrowest.
-
-### 1.5 Literal section
-
-- **Plain** (tags `0x81` to `0x83`): the `n_lit` literal bytes.
-- **Run-length encoded** (tags `0x85` to `0x87`): a list of runs that MUST consume exactly `lit_comp` bytes
-  and produce exactly `n_lit` bytes. A decoder MUST reject any other list (`Corrupt`).
-
-| First byte `t` | Meaning |
+| Token | Literals |
 |---|---|
-| `t < 0x80` | The next `t + 1` bytes are literals (1..=128) |
-| `t ≥ 0x80` | The next byte repeated `(t & 0x7F) + 4` times (4..=131) |
+| 238 | 32 |
+| 239 | 48 |
+| 240 to 255 | `token − 239`, so 1 to 16 |
 
-### 1.6 Sequences
+Two examples: token 28 is a new offset, 1 literal and a match of 5 bytes. Token 43 is the same with a match of 30 bytes.
 
-Sequence `i` is token `i % 4` and offset `i % 4` of group `i / 4`, and 0, 1 or 2 varints from the extras.
+To check a copy of the table, write tokens 0 to 237 as triples of bytes, in order: 0 for new or 1 for last, the literals,
+the match length. The XXH3-64 (seed 0) of these 714 bytes is `68226743475187b0`.
 
-| Field | Value |
-|---|---|
-| Literal length `ll` | `token >> 4`; if 15, add the next varint |
-| Match length `ml` | `token & 15`; if 15, add the next varint (after the one for `ll`); then add 5 |
-| Offset | Stored value + 1 |
+**How the table was made.** 60 of the tokens are there so that an encoder can write any literals and any match of 5 bytes
+or more: a new offset without literals for matches of 5 to 32 bytes, and the last offset without literals for matches of
+1 to 32 bytes. The other 178 are the ops that were used most often in a set of files compressed in blocks of 4 KiB, with
+and without a dictionary. The files are generated JSON, CSV, key-value lines and binary records, source code in Rust, C
+and Python, and a program file. None of them is in the benchmark. The tokens are sorted by offset, literals and length.
 
-To decode a sequence, copy the next `ll` literals to the output, then copy `ml` bytes from `offset` bytes back. The
-match is copied as if byte by byte: it may overlap its own output, so offset 1 repeats the last byte. After the last
-sequence, copy the remaining literals to the output.
+### 1.5 Offsets
 
-Varint (1 to 3 bytes; value < 2^21):
+The offsets are stored from the end to the start: the first offset that the ops take is right before the tokens. Each is
+stored as it is, without subtracting 1.
 
-| First byte `b0` | Bytes | Value |
-|---|---|---|
-| `< 0x80` | 1 | `b0` |
-| `0x80..=0xBF` | 2 | `(b0 & 0x3F) \| b1 << 6` |
-| `0xC0..=0xDF` | 3 | `(b0 & 0x1F) \| b1 << 5 \| b2 << 13` |
-| `≥ 0xE0` | n/a | MUST reject |
+- **Wide:** offset `i` (from 0) is the little-endian u16 that starts `2 × (i + 1)` bytes before the tokens.
+- **Narrow:** two offsets take 3 bytes. Read as a little-endian integer of 24 bits, the first of the two is in the
+  **high** 12 bits and the second in the low 12 bits. The first pair is in the 3 bytes right before the tokens, the next
+  pair in the 3 bytes before those.
+- **Narrow, with an odd number of offsets:** the last offset has 2 bytes, right after the literals. Read as a
+  little-endian u16, the offset is in the high 12 bits. The low 4 bits are spare. An encoder MUST write 0 there. A
+  decoder ignores them.
 
-An encoder MUST write the shortest form. A decoder does not check this: the decoder of this crate accepts a longer form,
-and one of the valid test vectors (`varint-non-shortest`) has one.
+### 1.6 Decoding
+
+Start with no output and no last offset. For each token, in order:
+
+1. Copy the literals of the op to the output. They are the next ones of the literal section.
+2. If the op has a match and takes a new offset, read it. It becomes the last offset.
+3. If the op has a match, copy its bytes from that offset back to the output.
+
+After the last op, copy the literals that are left to the output. There may be none.
+
+The match of an op is never longer than its offset, so it does not overlap the bytes that it writes. A longer match, or
+one that repeats a short pattern, is written as several ops with the last offset.
 
 MUST reject:
 
-| Condition | Error |
+| Rule that is broken | Error |
 |---|---|
-| A literal copy that would pass `n_lit`, or output that would pass `raw_len` | `Corrupt` |
-| An offset greater than (output bytes so far, this sequence's literals included) + `dict_len` | `BadOffset` |
-| A varint that starts with a byte `≥ 0xE0` or runs past the extras | `Corrupt` |
-| Extras left over after the last sequence | `Corrupt` |
-| After the last sequence, a number of remaining literals that is not the number of output bytes still missing | `LengthMismatch` |
+| `raw_len` is 0 | `EmptyInput` |
+| `raw_len` is more than 65,536, or `total > raw_len` | `InputTooLarge` |
+| `total < raw_len`, and `total` is less than 3 | `BadHeader` |
+| `n_ops` is 0 | `Unsupported` |
+| The tokens or the offsets do not fit between the header and the end of the block | `Corrupt` |
+| The first op with a match does not take a new offset | `Corrupt` |
+| An offset is less than the match length of an op that uses it, new or last | `Corrupt` |
+| An offset is more than the bytes before the match: the output so far, with the literals of this op, and `dict_len` | `BadOffset` |
+| The ops use more literals than there are | `Corrupt` |
+| `n_lit` and the match lengths of all ops do not add up to `raw_len` | `LengthMismatch` |
 
-**Implementation note.** The literals are not at the end of the block, so a decoder can copy them in chunks of 16 or 32
-bytes and read past their end while staying inside the block. This holds only if the extras and groups are long enough,
-which the format does not promise: a decoder has to check it.
+An offset of 0 is less than any match length, so it is rejected too.
 
-### 1.7 Determinism
+These checks do not find all damage: a damaged block can decode without error to wrong bytes. **A block carries no
+magic, version, dictionary id or checksum.** They belong to the container (§1.9).
+
+**Implementation notes**
+
+- The lengths of an op are small, so a decoder can copy a fixed number of bytes for each op and advance by the real
+  length. This is right only while there is enough room behind the op, in the block and in the output. A decoder has to
+  check both.
+- An offset can be less than 32 when the match is short. A copy of 32 bytes in one piece then also reads bytes that have
+  not been written yet. The same holds for a copy of 16 bytes at an offset under 16. What it writes past the match is
+  overwritten later, but a decoder must not read memory that was never initialised.
+
+### 1.7 Worked example
+
+Both blocks decode to these 40 bytes, without a dictionary:
+
+```
+abcdefghabcdefghabcdefgh123abcde-123abc!
+```
+
+**The narrow block**, 25 bytes in hexadecimal:
+
+```
+05 80 61 62 63 64 65 66 67 68 31 32 33 2D 21 90 00 13 80 00 95 CE F2 00 1D
+```
+
+| Position | Bytes | Section | Meaning |
+|---|---|---|---|
+| 0 | `05 80` | header | `0x8005`. `raw_len` is at most 4,096, so bit 15 is the flag: narrow, and `n_ops` = 5 |
+| 20 | `95 CE F2 00 1D` | tokens | The last 5 bytes: 25 − 5 = 20 |
+| 15 | `90 00 13 80 00` | offsets | Tokens `95`, `00` and `1D` take a new offset. 3 offsets have 4.5 bytes, rounded up to 5 |
+| 2 | `61 .. 68 31 32 33 2D 21` | literals | The 13 bytes that are left: `abcdefgh123-!` |
+
+The offsets, from the tokens downwards:
+
+- `13 80 00` is `0x008013`. The high 12 bits are `0x008` = 8, the first offset. The low 12 bits are `0x013` = 19, the
+  second.
+- `90 00` is `0x0090`. The high 12 bits are `0x009` = 9, the third offset. The spare bits are 0.
+
+The ops:
+
+| Token | Literals | Match | Offset | Output of the op | Length so far |
+|---|---|---|---|---|---|
+| `95` = 149 | 8 | 8 | 8, new | `abcdefgh` `abcdefgh` | 16 |
+| `CE` = 206 | 0 | 8 | 8, last | `abcdefgh` | 24 |
+| `F2` = 242 | 3 | none | | `123` | 27 |
+| `00` = 0 | 0 | 5 | 19, new | `abcde` | 32 |
+| `1D` = 29 | 1 | 6 | 9, new | `-` `123abc` | 39 |
+
+One literal is left, `!`. It brings the output to 40 bytes, which is `raw_len`. The sums agree: 13 literals and
+8 + 8 + 5 + 6 = 27 match bytes are 40.
+
+**The same block, wide**, 26 bytes:
+
+```
+05 00 61 62 63 64 65 66 67 68 31 32 33 2D 21 09 00 13 00 08 00 95 CE F2 00 1D
+```
+
+Only the header and the offsets differ: `08 00` is the first offset, then downwards `13 00` and `09 00`.
+
+### 1.8 Rules for encoders
+
+- A coded block MUST be shorter than its content. Otherwise the encoder writes a raw block. This crate does so unless a
+  coded block saves more than 1/64 of `raw_len` (rounded down).
+- An encoder never needs `n_ops` = 0. A block without a match would not be shorter than its content, so it is raw.
+- The header holds every op count that can occur. An op takes at least one byte of the block, so in a block that is
+  shorter than its content `n_ops` is less than `raw_len`: at most 65,535, and at most 4,095 when bit 15 is the flag.
+- An encoder MUST NOT write a narrow block if it was given a dictionary with at least one byte. This crate writes a
+  narrow block whenever there is none and `raw_len` is at most 4,096.
+- Any match of 5 bytes or more, at an offset of 5 or more, can be written. Take the literals in ops of 48, 32 and up to
+  16. Then write the match in pieces that are not longer than 32 bytes or than the offset: the first with the new offset,
+  and at least 5 bytes long, the others with the last one.
+- To write a pattern that repeats at an offset under 5, use a multiple of that offset.
 
 The format does not fix the encoder's choices: different encoders may write different valid blocks for the same input.
 For one version of this crate, the encoder's output depends only on the input, the dictionary (its bytes and match
-index) and the level ([DESIGN.md](DESIGN.md#3-guarantees) §3). A decoder that conforms to this document decodes every
-version 1 block from any release of the crate.
+index) and the level ([DESIGN.md](DESIGN.md#3-guarantees) §3). It is the same on every CPU.
 
-### 1.8 Differences from ZXC
+### 1.9 What a container can rely on
 
-The block format is derived from that of [ZXC](https://github.com/hellobertrand/zxc) 1.1.0 (format v9). It keeps the
-tokens, varints and run-length encoding of ZXC's SPL block. The two are not compatible:
+A container stores blocks one after another, for example in a file or a stream. Later kinds of blocks will keep to these
+rules as well:
 
-| | simdlz | ZXC SPL block |
-|---|---|---|
-| Header | 2, 6 or 8 bytes | 20 to 28 bytes |
-| Padding | None: every byte of a block is used | Short blocks are padded |
-| Tokens and offsets | In groups of four, after the extras | In two sections, before the extras |
-| Offset widths | 8, 12 or 16 bits | 8 or 16 bits |
-| Entropy coding | None | Optional |
-| Checksum of the content | None in a block; optional in the frame (§2) | Optional for each block |
+- **A block needs three things to be decoded:** its own bytes, `raw_len` and the dictionary, if it was written with one.
+- **Blocks are independent.** Nothing carries over from the block before: no output, no last offset, no table. Blocks can
+  be decoded in any order, and at the same time.
+- **`total` is 1 to `raw_len`,** and `total = raw_len` means that the block is stored raw.
+- **The first two bytes of a coded block show a later kind:** `n_ops` is 0, and the next byte names the kind.
 
-### 1.9 Worked example
+A container has to store or imply `total` and `raw_len`, and which dictionary was used. A wrong `raw_len` can change how
+the block is read (raw or coded, narrow or wide), so a checksum of the container should cover the two lengths as well as
+the block.
 
-Both blocks are encoder output from the golden test vectors (§3), written without a dictionary. All bytes are in
-hexadecimal.
-
-**A block of 16 bytes** that decodes to 31 bytes (vector `runs-1-31`):
-
-```
-81 19 01 C0 01 00 EE 2F 10 BE 0E 91 70 04 3F 00
-```
-
-| Position | Bytes | Field | Meaning |
-|---|---|---|---|
-| 0 | `81` | tag | Sequences, 8-bit offsets, plain literals: the header has 6 bytes |
-| 1 | `19` | check | See below |
-| 2 | `01 C0 01 00` | counts | `0x0001C001`: `n_seq` = `0x0001C001 & 0x3FFF` = 1, `n_lit` = `0x0001C001 >> 14` = 7 |
-| 6 | `EE 2F 10 BE 0E 91 70` | literals | 7 bytes |
-| 13 | `04` | extras | 16 − 6 − 7 − 2 = 1 byte |
-| 14 | `3F 00` | groups | One group with `r` = 1: a token and an offset, 2 bytes |
-
-The check byte, with `total` = 16:
-
-```
-w                           = 0x00000001C0010081
-(w ^ G) * G                 = 0xB70B3263B050E824
-(0xB70B3263B050E824 ^ 16) * G = 0x1900E7BD92243C44, and its top byte is 0x19
-```
-
-The only sequence has the token `3F` and the stored offset `00`:
-
-- `ll` = 3.
-- The low half of the token is 15, so `ml` = 15 + the varint `04` + 5 = 24.
-- The offset is 0 + 1 = 1.
-
-| Step | Output | Length so far |
-|---|---|---|
-| Copy 3 literals | `EE 2F 10` | 3 |
-| Copy 24 bytes from 1 back | `10`, 24 times | 27 |
-| Copy the remaining 4 literals | `BE 0E 91 70` | 31 |
-
-The extras are used up and the output has `raw_len` = 31 bytes, so the block is valid.
-
-**A block with run-length encoded literals**, 47 bytes that decode to 100 (vector `runs-1-100`):
-
-```
-85 84 03 C0 08 00 1F 00
-0B EE 2F 10 BE 0E 91 70 7A 7D E3 C0 7C 80 EA 0C DA 94 E7 62 5F 03 81 11 E5 98 9B 8C 7B 82 EC
-04 0C
-3F 64 EF 00 00 00
-```
-
-- Header: 8-bit offsets and run-length encoded literals; `counts` = `0x0008C003`, so `n_seq` = 3 and `n_lit` = 35;
-  `lit_comp` = `0x001F` = 31.
-- Literals, 31 bytes in four runs: `0B`, the next 12 bytes; `80`, `EA` 4 times; `0C`, the next 13 bytes; `82`, `EC` 6
-  times. That makes 12 + 4 + 13 + 6 = 35 literals.
-- Extras: the varints `04` and `0C`, 47 − 8 − 31 − 6 = 2 bytes.
-- Groups: one group with `r` = 3, the tokens `3F 64 EF` and the stored offsets `00 00 00`.
-
-| Token | `ll` | `ml` | Offset | Length so far |
-|---|---|---|---|---|
-| `3F` | 3 | 15 + 4 + 5 = 24 | 1 | 27 |
-| `64` | 6 | 4 + 5 = 9 | 1 | 42 |
-| `EF` | 14 | 15 + 12 + 5 = 32 | 1 | 88 |
-
-The sequences use 3 + 6 + 14 = 23 literals. The remaining 12 bring the output to 100 bytes.
-
-## 2. Frame v1 (optional, crate feature `frame`)
+## 2. Frame v2 (optional, crate feature `frame`)
 
 A frame is a self-describing container of blocks for callers with no framing of their own. The content size is
 part of the header, so it must be known before the frame is written.
 
 ```
 0   4   magic            53 44 4C 5A  ("SDLZ")
-4   1   version          1; MUST reject any other value
+4   1   version          2; MUST reject any other value
 5   1   flags            bit 0 = dict_id present, bit 1 = content checksum present; bits 2..=7 reserved, MUST be 0
 6   1   block_log2       8..=16: every block but the last decodes to 1 << block_log2 bytes; MUST reject others
 7   1   reserved         MUST be 0
@@ -280,7 +288,7 @@ part of the header, so it must be known before the frame is written.
 16  4   dict_id          u32, only if flags bit 0
 --  1   header_check     low byte of XXH3-64 of all header bytes before it
 --      blocks           content_size / block size, rounded up: that many blocks of §1, each after its length:
-                         u16, total − 3
+                         u16, total − 1
 --  4   content_check    u32, only if flags bit 1: low 32 bits of XXH3-64 of the decoded content
 ```
 
@@ -291,11 +299,11 @@ encoder-dictionary blob (§4) use no other hash function for their checksums.
 | Rule | |
 |---|---|
 | Decoded lengths | The `raw_len` of every block is the block size, except that the last block has the remainder. They are not stored |
-| Encoded lengths | A block has 3 to 65,538 bytes, so `total − 3` always fits in a u16. MUST reject a block that extends past the end of the block section |
+| Encoded lengths | A block has 1 to 65,536 bytes, so `total − 1` always fits in a u16. MUST reject a block that extends past the end of the block section |
 | `dict_id` | Low 32 bits of XXH3-64 of the dictionary bytes. With bit 0 set, the decoder MUST reject the frame unless it is given a dictionary with this id. With bit 0 clear, blocks use no dictionary, and one that the decoder is given is ignored |
 | Dictionary scope | Every block of the frame uses the same dictionary; blocks stay independent |
 | Trailing bytes | MUST reject bytes after the last field. Concatenated frames are not a frame |
-| Limits | A block with its length takes at least 5 bytes, so `content_size ≤ (bytes of the block section / 5, rounded down) × block size`. A decoder MUST check that, and the caller's limit, before it allocates from `content_size` |
+| Limits | A block with its length takes at least 3 bytes, so `content_size ≤ (bytes of the block section / 3, rounded down) × block size`. A decoder MUST check that, and the caller's limit, before it allocates from `content_size` |
 | Reserved | A new use of flags bits 2..=7, for example an unknown content size for streaming, takes a new version |
 
 | Condition | Error |
@@ -313,7 +321,7 @@ encoder-dictionary blob (§4) use no other hash function for their checksums.
 
 ```
 53 44 4C 5A              magic
-01                       version 1
+02                       version 2
 02                       flags: content checksum, no dictionary
 0C                       block_log2 = 12: blocks of 4,096 bytes
 00                       reserved
@@ -331,8 +339,8 @@ by [`vectors.rs`](simdlz/tests/common/vectors.rs) and stored as digests only.
 
 | Set | Contents |
 |---|---|
-| D1: valid blocks | Raw blocks; sequence blocks with offsets of 8, 12 and 16 bits, last groups of 1 to 3 sequences, plain and run-length encoded literals, varints of 1, 2 and 3 bytes, matches that overlap their own output, matches that reach the first byte of the dictionary; the smallest and largest block and dictionary sizes |
-| D2: invalid blocks | Blocks that break the rules of §1: reserved tags, exceeded limits, spare bits, unconsumed extras, offsets out of range, truncated sections |
+| D1: valid blocks | Raw blocks; the example of §1.7; narrow and wide blocks with even and odd numbers of offsets, with and without a dictionary; the shortest and longest coded blocks; the most ops; the largest offsets; matches that reach the first byte of the dictionary; random ops |
+| D2: invalid blocks | One block or more for each rule of §1.6, narrow, wide and with a dictionary |
 | D3: encoded blocks | The stored blocks of E1, for testing a decoder |
 | E1: encoder output | Inputs with and without a dictionary, with the digest of the block that the crate writes. The format does not require other encoders to match them |
 | F1: frames | Frames of zero, one and several blocks, with and without a dictionary and a checksum |
