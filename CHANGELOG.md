@@ -31,9 +31,9 @@ read data written by another.
   content there is a check of each block as it is stored, so damage is found before a block is decompressed. A writer
   can flush: a block before the last one may be short. A trailer has a tag that says what it holds, and readers skip
   tags that they do not know.
-- `frame::decompress` also reads joined frames, with one limit for all of them. For a content size that a frame claims, it first
-  reserves at most 32 times the length of the input. If the output has to grow, its capacity doubles, up to the limit of
-  the caller.
+- `frame::decompress` also reads joined frames, with one limit for all of them. For a content size that a frame claims,
+  it first reserves at most 32 times the length of the input. If the output has to grow, its capacity doubles, up to the
+  limit of the caller.
 - A frame that is cut short gives the new error `Truncated`. `ChecksumMismatch` and `LimitExceeded` have new texts.
 - `Decompressor::decompress_block_append` decodes directly into the spare capacity of the `Vec`. The decoder may copy
   bytes there that nothing has written, but they never influence the result.

@@ -25,8 +25,9 @@ The following are out of scope for 0.1:
 
 - blocks over 65,536 bytes, and matches that cross a block boundary;
 - functions to compress or decompress a stream in pieces. The frame format is ready for them: a writer does not need the
-  content size and can flush, and a reader needs one record at a time ([FORMAT.md](FORMAT.md#2-frame-v2-optional-crate-feature-frame)
-  §2). `frame::compress` and `frame::decompress` work in memory;
+  content size and can flush, and a reader needs one record at a time
+  ([FORMAT.md](FORMAT.md#2-frame-v2-optional-crate-feature-frame) §2). `frame::compress` and `frame::decompress` work in
+  memory;
 - entropy coding, which makes blocks smaller but slower to decompress;
 - compatibility with the formats of LZ4, zstd, ZXC or any other library;
 - `no_std`, big-endian targets, AVX-512 and SVE.

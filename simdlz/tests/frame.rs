@@ -509,11 +509,11 @@ fn one_reject_per_rule() {
     }
     for checks in [false, true] {
         let h = Header::new(256, checks);
-        for i in 0..3 {
+        for (i, r) in rs.iter().enumerate() {
             let both = Record {
-                word: rs[i].word | LAST | SHORT,
+                word: r.word | LAST | SHORT,
                 raw_len: Some(88),
-                ..rs[i].clone()
+                ..r.clone()
             };
             no(&bad(&h, i, both), "Corrupt", "short and last");
         }

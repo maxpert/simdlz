@@ -440,10 +440,10 @@ does not wait for a block that it will reject. The first rule that is broken giv
   less than 32 times as long as the frame. This is not a rule for frames: later kinds of blocks may be shorter.
 
 **What is noticed.** With checks, a reader that starts at record 0 misses damaged, missing, repeated or moved records
-once in 2^32 times. **Without
-checks, damage may go unnoticed:** in a raw block all of it, and in a coded one much of it. A truncated frame is always
-noticed, because it has no last record. Joined frames that are cut exactly between two frames are not. A damaged header passes `header_check` once in 256 times. Then the first check
-of a record fails, if there are checks.
+once in 2^32 times. **Without checks, damage may go unnoticed:** in a raw block all of it, and in a coded one much of
+it. A truncated frame is always noticed, because it has no last record. Joined frames that are cut exactly between two
+frames are not. A damaged header passes `header_check` once in 256 times. Then the first check of a record fails, if
+there are checks.
 
 **What is not noticed.** The checks cover the stored bytes. They do not find an error of the encoder or decoder. **They
 are no protection against an attacker:** XXH3 is not a cryptographic hash. Anyone can make a frame with valid checks.
@@ -517,13 +517,13 @@ It has 8 + 12 + 7 + 14 = 41 bytes.
   need it can still be raw.
 - A block that is neither short nor the last one has exactly BS bytes of content. A full block can also be written as a
   short one, but that takes 2 bytes more.
-- One content has several valid frames. They differ in the block size, the checks, `content_size`, the short blocks, the end, the
-  trailer and the blocks (§1.8). Compare contents and not frames.
+- One content has several valid frames. They differ in the block size, the checks, `content_size`, the short blocks, the
+  end, the trailer and the blocks (§1.8). Compare contents and not frames.
 
-`frame::compress` has the whole content, so it never writes a short block. It writes `content_size` only if the content is longer than one block, and ends
-with the last block, never with an empty end behind a full block. Empty content is a header and an empty end. So content
-in one block takes 17 bytes more than the block, with checks and without a dictionary. Longer content takes 18 bytes more
-than its blocks, and 7 for each of them.
+`frame::compress` has the whole content, so it never writes a short block. It writes `content_size` only if the content
+is longer than one block, and ends with the last block, never with an empty end behind a full block. Empty content is a
+header and an empty end. So content in one block takes 17 bytes more than the block, with checks and without a
+dictionary. Longer content takes 18 bytes more than its blocks, and 7 for each of them.
 
 ## 3. Test vectors
 

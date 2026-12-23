@@ -54,7 +54,8 @@ decodes the blocks of D1, E1 and F1. The frames of F1 are read by a second model
 the same way.
 
 F1 has only frames that `frame::compress` writes. The other valid frames of FORMAT.md §2, for example those of unknown
-content size and those with short blocks or a trailer, are built by the tests in [`frame.rs`](../frame.rs). So are the invalid ones.
+content size and those with short blocks or a trailer, are built by the tests in [`frame.rs`](../frame.rs). So are the
+invalid ones.
 `frames.bin` holds the frames of the F1 lines in their order and nothing else.
 
 The dictionary column of an E1 line is `none`, or a prefix and the name of a dictionary:
