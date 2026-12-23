@@ -51,8 +51,8 @@ Rust 1.95.
 [FORMAT.md](FORMAT.md) specifies the formats. A change to them needs, in the same pull request:
 
 - the new rules in FORMAT.md;
-- the same change in the model decoder, `simdlz/tests/common/format.rs`. It is written from FORMAT.md and must not share
-  code with the crate;
+- the same change in the models, `format.rs` (blocks) and `frame.rs` (frames) in `simdlz/tests/common/`. They are written
+  from FORMAT.md and must not share code with the crate;
 - valid and invalid examples in `simdlz/tests/common/vectors.rs`;
 - regenerated golden files;
 - an entry in [CHANGELOG.md](CHANGELOG.md).

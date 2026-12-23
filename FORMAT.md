@@ -7,7 +7,8 @@ This document specifies the three formats that simdlz 0.1 reads and writes:
 - the [encoder-dictionary blob](#4-encoder-dictionary-blob-v2), a saved dictionary with its match indexes.
 
 It is meant for anyone who writes a compatible encoder or decoder. A decoder needs §1, and §2 if it reads frames.
-[§1.7](#17-worked-example) decodes a block by hand, and [§3](#3-test-vectors) lists the test vectors.
+[§1.7](#17-worked-example) decodes a block by hand and [§2.7](#27-worked-example) a frame. [§3](#3-test-vectors) lists
+the test vectors.
 
 **Status:** until simdlz 0.1.0 is released, these formats can change without a new version. From that release on they are
 frozen. Later kinds of blocks use an op count of 0 (§1.3), which today's decoder rejects. Any other change takes a new
@@ -23,7 +24,7 @@ frame version or blob version, which older decoders reject as well ([DESIGN.md](
 - "MUST reject" means that the decoder returns an error. It never panics, loops without progress, or reads or writes
   outside its buffers.
 - Names such as `Corrupt` are the errors that this crate returns. Another decoder can report errors differently. If
-  input breaks several rules, any of their errors can be returned.
+  input breaks several rules, any of their errors can be returned; for frames, §2.6 is stricter.
 
 ## 1. Block
 
@@ -277,60 +278,201 @@ the block.
 
 ## 2. Frame v2 (optional, crate feature `frame`)
 
-A frame is a self-describing container of blocks for callers with no framing of their own. The content size is
-part of the header, so it must be known before the frame is written.
+A frame holds content of any length. It is a header and a list of *records*, with one block of §1 in each. It stores all
+that §1.9 asks of a container.
+
+A frame can be written and read as a stream:
+
+- A writer does not need to know the content size. It can write each record as soon as it has the content of one block.
+- A reader takes the bytes in order. It needs memory for one record and one decoded block, however long the frame is.
+- Each record has a check of its stored bytes, so a reader finds damage before it decodes the block.
+
+```
+header | record 0 | record 1 | .. | last record | trailer (optional)
+```
+
+`low32(x)` is the low 32 bits of XXH3-64 of the bytes `x`, with seed 0. XXH3-64 is defined in the
+[xxHash specification](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md). The frame and the
+encoder-dictionary blob (§4) use no other hash function.
+
+### 2.1 Header
+
+The header has 8 to 20 bytes:
 
 ```
 0   4   magic            53 44 4C 5A  ("SDLZ")
-4   1   version          2; MUST reject any other value
-5   1   flags            bit 0 = dict_id present, bit 1 = content checksum present; bits 2..=7 reserved, MUST be 0
-6   1   block_log2       8..=16: every block but the last decodes to 1 << block_log2 bytes; MUST reject others
-7   1   reserved         MUST be 0
-8   8   content_size     u64, decoded bytes of the whole frame (0 is valid: no blocks follow)
-16  4   dict_id          u32, only if flags bit 0
---  1   header_check     low byte of XXH3-64 of all header bytes before it
---      blocks           content_size / block size, rounded up: that many blocks of §1, each after its length:
-                         u16, total − 1
---  4   content_check    u32, only if flags bit 1: low 32 bits of XXH3-64 of the decoded content
+4   1   version          2
+5   1   flags            bit 0      dict_id is present
+                         bit 1      every record has a check
+                         bit 2      content_size is present
+                         bit 3      a trailer follows the last record
+                         bit 4      reserved for a checksum of the content; MUST be 0
+                         bits 5..8  reserved; MUST be 0
+6   1   block_log2       8..=16. The block size BS is 1 << block_log2: 256 to 65,536 bytes
+--  8   content_size     u64, only if flags bit 2 is set: the length of the content of this frame
+--  4   dict_id          u32, only if flags bit 0 is set: low32(the bytes of the dictionary)
+--  1   header_check     the low byte of H
 ```
 
-XXH3-64 is the 64-bit XXH3 hash with seed 0, as defined in the
-[xxHash specification](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md). The frame and the
-encoder-dictionary blob (§4) use no other hash function for their checksums.
+**`H`** is `low32(all bytes of the header before header_check)`. The checks of the records use all 32 bits of it.
 
-| Rule | |
-|---|---|
-| Decoded lengths | The `raw_len` of every block is the block size, except that the last block has the remainder. They are not stored |
-| Encoded lengths | A block has 1 to 65,536 bytes, so `total − 1` always fits in a u16. MUST reject a block that extends past the end of the block section |
-| `dict_id` | Low 32 bits of XXH3-64 of the dictionary bytes. With bit 0 set, the decoder MUST reject the frame unless it is given a dictionary with this id. With bit 0 clear, blocks use no dictionary, and one that the decoder is given is ignored |
-| Dictionary scope | Every block of the frame uses the same dictionary; blocks stay independent |
-| Trailing bytes | MUST reject bytes after the last field. Concatenated frames are not a frame |
-| Limits | A block with its length takes at least 3 bytes, so `content_size ≤ (bytes of the block section / 3, rounded down) × block size`. A decoder MUST check that, and the caller's limit, before it allocates from `content_size` |
-| Reserved | A new use of flags bits 2..=7, for example an unknown content size for streaming, takes a new version |
+The first 6 bytes tell how long the header is: 8 bytes, 8 more with bit 2 and 4 more with bit 0. The reserved bits do
+not change that, and never will in version 2. So a reader can verify `header_check` first, and then report a reserved bit
+as `Unsupported` and not as damage.
 
-| Condition | Error |
-|---|---|
-| Fewer than 4 bytes, or another magic | `BadMagic` |
-| Another version | `UnsupportedVersion(version)` |
-| A truncated header, a wrong `header_check`, a reserved bit or byte that is not 0, `block_log2` out of range, a block past the end of the block section | `BadHeader` |
-| A dictionary is needed and none was given; its id does not match | `DictRequired`; `DictMismatch` |
-| `content_size` over one of the limits | `LimitExceeded` |
-| An invalid block | The error of the block (§1) |
-| Bytes after the last field | `Corrupt` |
-| A wrong `content_check` | `ChecksumMismatch` |
+**The dictionary.** With flags bit 0, all blocks of the frame use the same dictionary, and a reader needs one with this
+`dict_id`. Without it, no block uses one, and a reader ignores one that it is given.
 
-**Example.** An empty frame with a content checksum and 4 KiB blocks has 21 bytes (vector `frame-empty-checksum`):
+Version 1 had another layout. This crate no longer reads it.
+
+### 2.2 Records
+
+```
+0   3   word             u24: bits 0..17   total, the length of the block in bytes
+                              bit 17       last: this is the last record
+                              bits 18..24  reserved; MUST be 0
+3   2   raw_len − 1      u16, only if last is 1 and total is not 0
+--  n   block            total bytes: a block of §1
+--  4   check            u32, only if flags bit 1 is set
+```
+
+There are three kinds:
+
+| Record | `last` | `total` | `raw_len` | Bytes before the block |
+|---|---|---|---|---|
+| Full block | 0 | 1..=BS | BS. It is not stored | 3 |
+| Last block | 1 | 1..=`raw_len` | 1..=BS. It is stored, less 1 | 5 |
+| Empty end | 1 | 0 | 0. There is no block | 3 |
+
+- Exactly one record has `last` = 1. It ends the list.
+- The content is the decoded blocks, one after another. If `content_size` is present, it MUST be their length.
+- As in §1.2, `total = raw_len` means that the block is raw.
+
+A frame can end its content in two ways: with a last block, which can be a full one, or with an empty end behind a full
+block. A writer that has just filled a block and does not know whether more follows writes a full block. If nothing
+follows, it writes an empty end. Both ways are valid with and without `content_size`.
+
+### 2.3 Checks
+
+The check of record `i`, counted from 0:
+
+```
+check(i)  = low32(record i without its check) + H + i + check(i − 1)      modulo 2^32
+check(−1) = 0
+```
+
+The hash covers the word, the stored `raw_len` and the block. The checks form a chain: each depends on all records before
+it, and on the header. So a record that is damaged, missing, repeated, moved or from another frame does not fit.
+
+A reader that starts at record 0 uses the check that it has computed for the record before. A reader that jumps to record
+`i` > 0 takes the 4 bytes before that record, which are `check(i − 1)`.
+
+### 2.4 Trailer
+
+If flags bit 3 is set, this follows the last record:
+
+```
+0   4   n                u32
+4   4   n_check          low32(the 4 bytes of n) + H, modulo 2^32
+8   n   opaque bytes
+```
+
+A reader MUST verify `n_check`, also if the records have no checks, and MUST skip the `n` bytes. It does not have to
+store them. They are for later uses, such as an index of the blocks. Damage in them is not noticed, so what is stored
+there needs a checksum of its own. This crate does not write a trailer.
+
+### 2.5 Joined frames
+
+Frames can be joined: the content of the whole is the contents of the frames, one after another. `frame::decompress`
+reads one frame or more, up to the end of its input. Any other bytes behind a frame are an error, zeros included. Each
+frame has its own options. The checks do not show that a whole frame is missing or in the wrong place.
+
+### 2.6 Rules for readers
+
+The rules are in the order in which a reader checks them. It MUST check each as soon as it has the bytes for it, so it
+does not wait for a block that it will reject. The first rule that is broken gives the error.
+
+| Where | MUST reject | Error |
+|---|---|---|
+| Anywhere | The input ends before the field, the block or the trailer is complete. Also an input without any bytes | `Truncated` |
+| Header | A byte of the magic is wrong, also if fewer than 4 bytes are there | `BadMagic` |
+| | Another version | `UnsupportedVersion(version)` |
+| | A wrong `header_check`, or `block_log2` out of range | `BadHeader` |
+| | A reserved flag is set | `Unsupported` |
+| | A dictionary is needed: none is given; one with another id is given | `DictRequired`; `DictMismatch` |
+| | `content_size` is over the caller's limit | `LimitExceeded` |
+| Record | A reserved bit of the word is set | `Corrupt` |
+| | `total` is 0 without `last` | `Corrupt` |
+| | `raw_len` is over BS, or `total` is over `raw_len` | `Corrupt` |
+| | With this record, the content is longer than `content_size`. Or it is the last one, and the content is shorter | `Corrupt` |
+| | With this record, the content is longer than the caller's limit | `LimitExceeded` |
+| | A wrong `check` | `ChecksumMismatch` |
+| | An invalid block | The error of the block (§1.6) |
+| Trailer | A wrong `n_check` | `ChecksumMismatch` |
+
+- A reader needs no look-ahead. The first 3 bytes of a record tell whether `raw_len` follows, and then where it ends.
+- The caller's limit holds for the content of all joined frames together.
+- **A few bytes can claim a large `content_size`.** A reader MUST check the caller's limit first. It MUST NOT allocate
+  memory from `content_size` alone. The coded blocks of §1 decode to less than 32 times their length, so the content is
+  less than 32 times as long as the frame. This is not a rule for frames: later kinds of blocks may be shorter.
+
+**What is noticed.** With checks, damaged, missing, repeated or moved records are missed once in 2^32 times. Without
+them, much damage is missed: in a raw block, all of it. A truncated frame is always noticed, because it has no last
+record. A damaged header passes `header_check` once in 256 times. Then the first check of a record fails, if there are
+checks.
+
+**What is not noticed.** The checks cover the stored bytes. They do not find an error of the encoder or decoder. XXH3 is
+not a cryptographic hash: anyone can make a frame with valid checks.
+
+### 2.7 Worked example
+
+An empty frame with checks and blocks of 4 KiB has 15 bytes:
 
 ```
 53 44 4C 5A              magic
 02                       version 2
-02                       flags: content checksum, no dictionary
-0C                       block_log2 = 12: blocks of 4,096 bytes
-00                       reserved
-00 00 00 00 00 00 00 00  content_size = 0, so there are no blocks
-1F                       header_check: low byte of the XXH3-64 of the 16 bytes above
-C2 94 D3 38              content_check: 0x38D394C2; the XXH3-64 of no bytes is 0x2D06800538D394C2
+02                       flags: checks
+0C                       block_log2 = 12: BS = 4,096
+CA                       header_check: H = 0xCE6E74CA
+00 00 02                 word 0x020000: last, total = 0
+FA D3 14 64              check: low32(00 00 02) = 0x95A65F30, + H + 0 + 0 = 0x6414D3FA
 ```
+
+The second frame has checks, BS = 256 and no `content_size`. Its content has 259 bytes: `abcdefgh` 32 times, then `123`.
+
+```
+53 44 4C 5A 02 02 08     magic, version 2, flags: checks, block_log2 = 8
+1F                       header_check: H = 0xBF70FE1F
+
+18 00 00                 word 0x000018: not last, total = 24. So raw_len = BS = 256
+09 80 61 62 63 64 65 66  the block of 24 bytes, a narrow one
+67 68 00 02 10 80 00 95
+0B 1B E6 E6 E6 E6 E6 E6
+17 61 76 F0              check(0) = low32(the 27 bytes) + H + 0 + 0
+                                  = 0x310562F8 + 0xBF70FE1F = 0xF0766117
+
+03 00 02                 word 0x020003: last, total = 3
+02 00                    raw_len − 1 = 2, so raw_len = 3 = total: the block is raw
+31 32 33                 the block: 123
+21 5C 4B 8C              check(1) = low32(the 8 bytes) + H + 1 + check(0)
+                                  = 0xDC63FCEA + 0xBF70FE1F + 1 + 0xF0766117
+                                  = 0x8C4B5C21 modulo 2^32
+```
+
+It has 8 + 31 + 12 = 51 bytes.
+
+### 2.8 Rules for writers
+
+- A writer writes a dictionary's id if it was given a dictionary, and then uses it for every block. A block that does not
+  need it can still be raw.
+- All blocks but the last have exactly BS bytes of content.
+- One content has several valid frames. They differ in the block size, the checks, `content_size`, the end and the blocks
+  (§1.8). Compare contents and not frames.
+
+`frame::compress` has the whole content. It writes `content_size` only if the content is longer than one block, and ends
+with the last block, never with an empty end behind a full block. Empty content is a header and an empty end. So content
+in one block takes 17 bytes more than the block, with checks and without a dictionary. Longer content takes 18 bytes more
+than its blocks, and 7 for each of them.
 
 ## 3. Test vectors
 
@@ -345,11 +487,12 @@ by [`vectors.rs`](simdlz/tests/common/vectors.rs) and stored as digests only.
 | D2: invalid blocks | One block or more for each rule of §1.6, narrow, wide and with a dictionary |
 | D3: encoded blocks | The stored blocks of E1, for testing a decoder |
 | E1: encoder output | Inputs with and without a dictionary, with the digest of the block that the crate writes. The format does not require other encoders to match them |
-| F1: frames | Frames of zero, one and several blocks, with and without a dictionary and a checksum |
+| F1: frames | Frames of `frame::compress`: zero, one and several blocks, with and without a dictionary and checks |
 | T1: training | Digests of trained dictionaries. They pin the crate's trainer, which is not part of a format |
 
 [`format.rs`](simdlz/tests/common/format.rs) is a simple decoder for §1 that was written from this document and shares
-no code with the crate. The tests check both decoders against each other.
+no code with the crate. [`frame.rs`](simdlz/tests/common/frame.rs) is a reader and writer for §2, made in the same way.
+The tests check them and the crate against each other.
 
 ## 4. Encoder-dictionary blob v2
 
