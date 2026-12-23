@@ -278,7 +278,7 @@ macro_rules! level_entries {
         $(#[target_feature(enable = $feat)])?
         unsafe fn plain_loop<const BITS: u32>(e: &mut $crate::enc::EncScratch, src: &[u8], dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
             // SAFETY: forwarded caller contract (the table's level is available).
-            unsafe { $crate::enc::encode_plain::<$S, BITS>(e, src, dst, cap) }
+            unsafe { $crate::enc::encode_plain::<$S, BITS, { $crate::enc::PLAIN_AT }>(e, src, dst, cap) }
         }
         pub(crate) unsafe fn encode_plain(e: &mut $crate::enc::EncScratch, src: &[u8], dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
             // SAFETY: forwarded caller contract; the table size is that of the block.

@@ -46,6 +46,12 @@ pub(crate) const IX_HSH: u32 = 64 - 8 * 6;
 pub(crate) const IX_SMALL_BITS: u32 = 13;
 pub(crate) const IX_LARGE_BITS: u32 = 14;
 const IX_LARGE_MIN: usize = 16 * 1024;
+/// Where the first compare of a match starts without a dictionary ([`diff`]): behind the 4 bytes that
+/// are known to agree on x86, where that is faster, and at the match elsewhere, because it was 4 to 7%
+/// slower on ARM. The lengths found, and so the blocks written, are the same.
+pub(crate) const PLAIN_AT: usize = if cfg!(target_arch = "x86_64") { 4 } else { 0 };
+/// The same with a dictionary, on every CPU.
+const DICT_AT: usize = 4;
 /// A block is stored raw unless it saves more than its length shifted right by this: a smaller
 /// saving is not worth decoding.
 const MIN_SAVING_SHIFT: u32 = 6;
@@ -322,15 +328,59 @@ impl Out {
     }
 }
 
-/// The length of the match of `sp[r..]` and `sp[ip..]`, at least 4: `x` is the xor of
-/// their first 8 bytes. `lim` >= 8 bytes are left at `ip`.
+/// The xor of 8 bytes at `sp[r..]` and `sp[q..]`, which agree in their first 4: of the bytes from
+/// `AT` on, which is 0 or 4.
+///
+/// With 4, more matches end within these 8 bytes, so [`match_len`] goes on less often: that is a
+/// branch which is hard to predict.
+///
+/// `r <= q`, and `AT + 8` bytes are readable at `q`.
 #[inline(always)]
-unsafe fn match_len(sp: *const u8, r: usize, ip: usize, x: u64, lim: usize) -> usize {
-    if x != 0 {
-        return (x.trailing_zeros() >> 3) as usize;
+unsafe fn diff<const AT: usize>(sp: *const u8, r: usize, q: usize) -> u64 {
+    // SAFETY: caller contract; r <= q, so as many bytes are readable at r.
+    unsafe { rd64(sp.add(q + AT)) ^ rd64(sp.add(r + AT)) }
+}
+
+/// As [`diff`], where only `lim` >= 8 bytes are left at `q`. For the bytes behind them the result
+/// says that they differ.
+#[inline(always)]
+unsafe fn diff_at_end<const AT: usize>(sp: *const u8, r: usize, q: usize, lim: usize) -> u64 {
+    // SAFETY: caller contract; the reads end at AT + 8 <= lim, or at lim.
+    unsafe {
+        if AT == 0 || lim >= AT + 8 {
+            return diff::<AT>(sp, r, q);
+        }
+        cold_path();
+        // The last 8 bytes, moved down so that byte AT is the lowest. Here AT is 4 and lim 8 to 11:
+        // both shifts are below 64.
+        let x = rd64(sp.add(q + lim - 8)) ^ rd64(sp.add(r + lim - 8));
+        (x >> (8 * (AT + 8 - lim))) | (1 << (8 * (lim - AT)))
     }
-    // SAFETY: r < ip, and lim bytes are readable at ip.
-    unsafe { 8 + common(sp.add(r + 8), sp.add(ip + 8), lim - 8) }
+}
+
+/// Whether at least [`MM`] bytes agree, by the [`diff`] of a candidate whose first 4 do.
+#[inline(always)]
+fn enough<const AT: usize>(x: u64) -> bool {
+    x << (8 * (AT + 8 - MM)) == 0
+}
+
+/// The length of the match of `sp[r..]` and `sp[ip..]`: `x` is their [`diff`], or their
+/// [`diff_at_end`]. `lim` bytes are left at `ip`.
+#[inline(always)]
+unsafe fn match_len<const AT: usize>(
+    sp: *const u8,
+    r: usize,
+    ip: usize,
+    x: u64,
+    lim: usize,
+) -> usize {
+    if x != 0 {
+        return AT + (x.trailing_zeros() >> 3) as usize;
+    }
+    let k = AT + 8;
+    // SAFETY: r < ip, and lim bytes are readable at ip. x = 0 means that the first k agree and are
+    // among them: diff_at_end gives no 0 for fewer.
+    unsafe { k + common(sp.add(r + k), sp.add(ip + k), lim - k) }
 }
 
 /// Extends the match of `sp[ip..]` with `sp[r..]` backwards, to `anchor` at most. Returns where it
@@ -398,7 +448,7 @@ macro_rules! start {
 /// (whose `cap` bytes must then be initialised) if it fits (`OutputTooSmall` if not). Called
 /// only through a level's entry point.
 #[inline(always)]
-pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
+pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32, const AT: usize>(
     sc: &mut EncScratch,
     src: &[u8],
     dst: *mut u8,
@@ -409,10 +459,11 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
     let sp = src.as_ptr();
     let mut anchor = 0usize;
     debug_assert!(sc.table.len() >= 1 << BITS);
-    // SAFETY: a probe is at ip < limit = len - 8, so 8 bytes are readable there; four at once load
-    // the 8 bytes at the first of them. Table entries are 0 or an earlier probe or match, so below
-    // ip >= 1; hashes are below 1 << BITS. A match ends at most at len. The literals go to a buffer
-    // of len + ENC_ROOM bytes (dst or the scratch).
+    // SAFETY: a probe is at q < limit = len - 8, so 8 bytes are readable there, which is what
+    // diff_at_end asks; four at once load the 8 bytes at the first of them. Table entries are 0 or an
+    // earlier probe or match, so below q >= 1, and what is readable at q is readable there; hashes
+    // are below 1 << BITS. A match ends at most at len. The literals go to a buffer of len + ENC_ROOM
+    // bytes (dst or the scratch).
     unsafe {
         let (lits, mut out) = start!(sc, dst, cap, len);
         let table = sc.table.as_mut_ptr();
@@ -422,48 +473,43 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
         let mut ip = 1usize;
         'outer: loop {
             let (r, x) = 'search: {
-                while ip + 3 < limit {
-                    // One load for four positions: the 5 bytes at ip + 3 that the hash and the
-                    // first test use are its last ones.
-                    let w = rd64(sp.add(ip));
-                    macro_rules! at {
-                        ($k:literal) => {
-                            let y = w >> (8 * $k);
-                            let e = table.add(hash(y));
-                            let r = *e as usize;
-                            *e = (ip + $k) as u16;
-                            if rd32(sp.add(r)) == y as u32 {
-                                let x = rd64(sp.add(ip + $k)) ^ rd64(sp.add(r));
-                                // At least MM equal bytes.
-                                if x << 24 == 0 {
-                                    ip += $k;
-                                    break 'search (r, x);
-                                }
-                                cold_path();
+                // Looks up ip + $k and enters it; $w holds the 8 bytes at ip. The hash and the first
+                // test use 5 bytes.
+                macro_rules! at {
+                    ($w:ident, $k:literal) => {
+                        let q = ip + $k;
+                        let y = $w >> (8 * $k);
+                        let e = table.add(hash(y));
+                        let r = *e as usize;
+                        *e = q as u16;
+                        if rd32(sp.add(r)) == y as u32 {
+                            let x = diff_at_end::<AT>(sp, r, q, len - q);
+                            if enough::<AT>(x) {
+                                ip = q;
+                                break 'search (r, x);
                             }
-                        };
-                    }
-                    at!(0);
-                    at!(1);
-                    at!(2);
-                    at!(3);
+                            cold_path();
+                        }
+                    };
+                }
+                while ip + 3 < limit {
+                    // One load for four positions: the 5 bytes of the last are its last ones.
+                    let w = rd64(sp.add(ip));
+                    at!(w, 0);
+                    at!(w, 1);
+                    at!(w, 2);
+                    at!(w, 3);
                     ip += 4;
                     ip += (ip - anchor) >> SKIP;
                 }
                 while ip < limit {
-                    let x = rd64(sp.add(ip));
-                    let e = table.add(hash(x));
-                    let r = *e as usize;
-                    *e = ip as u16;
-                    let x = x ^ rd64(sp.add(r));
-                    if x << 24 == 0 {
-                        break 'search (r, x);
-                    }
+                    let w = rd64(sp.add(ip));
+                    at!(w, 0);
                     ip += 1;
                 }
                 break 'outer;
             };
-            let end = ip + match_len(sp, r, ip, x, len - ip);
+            let end = ip + match_len::<AT>(sp, r, ip, x, len - ip);
             let p = extend_back(sp, ip, r, anchor);
             out.put_seq::<S>(sp, len, anchor, p, end - p, ip - r);
             anchor = end;
@@ -500,7 +546,7 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
     let n = ix.dict.len();
     let (end_all, limit) = (n + len, n + search_limit(len));
     // Both copies are checked: from here on the window has at least end_all bytes, and the table
-    // 1 << BITS entries that this block has set.
+    // 1 << BITS entries, which are those of the index.
     sc.window[n..end_all].copy_from_slice(src);
     let index = if BITS == IX_LARGE_BITS {
         ix.large
@@ -516,31 +562,47 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
     // up to 65,535 and any len up to 65,536, whatever wrapped.
     //
     // SAFETY: hashes are below 1 << BITS. A probe is at q < limit = end_all - 8, so 8 bytes are
-    // readable there and at r <= q; two probes at once load the 8 bytes at the first. end - 2 is
-    // hashed only if n + MM <= end < limit. A match has r < q and ends at most at end_all, and
-    // extend_back stays in the window. The literals go to a buffer of len + ENC_ROOM bytes.
+    // readable there and at r <= q; two probes at once load the 8 bytes at the first. All but the
+    // probes that use diff_at_end are at most at limit - 4 = end_all - 12, so that diff may read 12
+    // bytes at q and r. end - 2 is hashed only if n + MM <= end < limit. A match has r < q and ends
+    // at most at end_all, and extend_back stays in the window. The literals go to a buffer of len +
+    // ENC_ROOM bytes.
     unsafe {
         let (lits, mut out) = start!(sc, dst, cap, len);
         let wp = sc.window.as_ptr();
         let table = sc.table.as_mut_ptr();
         let hash = |x: u64| (hmul(x, IX_HSH) >> (64 - BITS)) as usize;
+        // Puts position $q into slot $h; the value is what was there.
+        macro_rules! enter {
+            ($h:expr, $q:expr) => {{
+                let h: usize = $h;
+                let e = table.add(h);
+                let old = *e;
+                *e = $q as u16;
+                old
+            }};
+        }
         let mut anchor = n;
         let mut ip = n;
         'outer: loop {
             let (r, x) = 'search: {
                 // Looks up ip + $k and enters it; $w holds the 8 bytes at that position or at the
-                // one before it. The hash and the first test use 6 bytes.
+                // one before it. The hash and the first test use 6 bytes. $end: fewer than 12 bytes
+                // may be left.
                 macro_rules! at {
-                    ($w:ident, $k:literal) => {
+                    ($w:ident, $k:literal, $end:literal) => {
                         let q = ip + $k;
                         let y = $w >> (8 * ($k & 1));
-                        let e = table.add(hash(y));
-                        let r = q - (q as u16).wrapping_sub(*e) as usize;
-                        *e = q as u16;
+                        let old = enter!(hash(y), q);
+                        let r = q - (q as u16).wrapping_sub(old) as usize;
                         if rd32(wp.add(r)) == y as u32 {
-                            let x = rd64(wp.add(q)) ^ rd64(wp.add(r));
+                            let x = if $end {
+                                diff_at_end::<DICT_AT>(wp, r, q, end_all - q)
+                            } else {
+                                diff::<DICT_AT>(wp, r, q)
+                            };
                             // At least MM equal bytes, and not q itself.
-                            if (x << 24 == 0) & (r != q) {
+                            if enough::<DICT_AT>(x) & (r != q) {
                                 ip = q;
                                 break 'search (r, x);
                             }
@@ -548,31 +610,38 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
                         }
                     };
                 }
-                while ip + 3 < limit {
+                // The first position apart from the loop: a match often follows directly on another,
+                // and a branch of its own is predicted better.
+                if ip + 7 <= limit {
                     let w0 = rd64(wp.add(ip));
-                    at!(w0, 0);
-                    at!(w0, 1);
+                    at!(w0, 0, false);
+                    ip += 1;
+                }
+                while ip + 7 <= limit {
+                    let w0 = rd64(wp.add(ip));
+                    at!(w0, 0, false);
+                    at!(w0, 1, false);
                     let w2 = rd64(wp.add(ip + 2));
-                    at!(w2, 2);
-                    at!(w2, 3);
+                    at!(w2, 2, false);
+                    at!(w2, 3, false);
                     ip += 4;
                     ip += (ip - anchor) >> SKIP;
                 }
                 while ip < limit {
                     let w0 = rd64(wp.add(ip));
-                    at!(w0, 0);
+                    at!(w0, 0, true);
                     ip += 1;
                 }
                 break 'outer;
             };
-            let end = ip + match_len(wp, r, ip, x, end_all - ip);
+            let end = ip + match_len::<DICT_AT>(wp, r, ip, x, end_all - ip);
             let p = extend_back(wp, ip, r, anchor);
             out.put_seq::<S>(wp, end_all, anchor, p, end - p, ip - r);
             anchor = end;
             if end >= limit {
                 break;
             }
-            *table.add(hash(rd64(wp.add(end - 2)))) = (end - 2) as u16;
+            enter!(hash(rd64(wp.add(end - 2))), end - 2);
             ip = end;
         }
         assemble::<S>(sc, src, dst, cap, lits, out, anchor - n)
@@ -822,6 +891,95 @@ unsafe fn assemble<S: Simd>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simd::scalar::Scalar;
+
+    /// The compare finds the same length from byte 0 and from byte 4 on, for every length and every
+    /// distance to the end of the input, in memory that ends there.
+    #[test]
+    fn match_lengths_from_either_byte() {
+        fn length<const AT: usize>(a: &[u8], lim: usize, end: bool) -> (bool, usize) {
+            let (sp, q) = (a.as_ptr(), a.len() - lim);
+            // SAFETY: r = 0 < q, lim >= 8 bytes are left at q, and AT + 8 unless `end`.
+            unsafe {
+                let x = if end {
+                    diff_at_end::<AT>(sp, 0, q, lim)
+                } else {
+                    diff::<AT>(sp, 0, q)
+                };
+                (enough::<AT>(x), match_len::<AT>(sp, 0, q, x, lim))
+            }
+        }
+        for lim in 8..=40usize {
+            for ml in 4..=lim {
+                let mut a: Vec<u8> = (0..lim as u8).chain(0..lim as u8).collect();
+                if ml < lim {
+                    a[lim + ml] ^= 0x80;
+                }
+                let want = (ml >= MM, ml);
+                assert_eq!(length::<0>(&a, lim, false), want, "{ml} of {lim}");
+                assert_eq!(length::<0>(&a, lim, true), want, "{ml} of {lim}");
+                assert_eq!(length::<4>(&a, lim, true), want, "{ml} of {lim}");
+                if lim >= 12 {
+                    assert_eq!(length::<4>(&a, lim, false), want, "{ml} of {lim}");
+                }
+            }
+        }
+    }
+
+    /// Pieces of earlier data and new bytes: `n` bytes with matches of all lengths.
+    fn mixture(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(P64) | 1;
+        let mut next = |below: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % below
+        };
+        let mut v: Vec<u8> = Vec::with_capacity(n + 64);
+        while v.len() < n {
+            for _ in 0..next(20) {
+                v.push(next(256) as u8);
+            }
+            if !v.is_empty() {
+                let from = next(v.len());
+                for i in from..from + next(40) {
+                    v.push(v[i % v.len()]);
+                }
+            }
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// [`PLAIN_AT`] depends on the CPU, and the blocks do not.
+    #[test]
+    fn plain_blocks_do_not_depend_on_the_first_compare() {
+        fn block<const BITS: u32, const AT: usize>(sc: &mut EncScratch, src: &[u8]) -> Vec<u8> {
+            let mut out = vec![0u8; src.len() + DIRECT_ROOM];
+            sc.reserve(src.len());
+            // SAFETY: the scratch is reserved, and out has out.len() initialised bytes.
+            let n = unsafe {
+                encode_plain::<Scalar, BITS, AT>(sc, src, out.as_mut_ptr(), out.len()).unwrap()
+            };
+            out.truncate(n);
+            out
+        }
+        fn same<const BITS: u32>(sc: &mut EncScratch, src: &[u8]) {
+            assert!(
+                block::<BITS, 0>(sc, src) == block::<BITS, 4>(sc, src),
+                "{} B",
+                src.len()
+            );
+        }
+        let sc = &mut EncScratch::new();
+        for n in 1..if cfg!(miri) { 40 } else { 300 } {
+            same::<BITS_1K>(sc, &mixture(n as u64, n));
+        }
+        if !cfg!(miri) {
+            same::<BITS_4K>(sc, &mixture(1, 4096));
+            same::<BITS_64K>(sc, &mixture(2, MAX_BLOCK_SIZE));
+        }
+    }
 
     /// The run-of-4 count of the scalar level (word-at-a-time `run4_count`, then the byte
     /// tail) equals a byte-by-byte count, for every length up to 120 on run-rich and run-poor
@@ -832,7 +990,6 @@ mod tests {
     /// {00, 80, 01} of length 11 and 12 (one full word step, then the tail).
     #[test]
     fn scalar_run4_total_matches_bytewise() {
-        use crate::simd::scalar::Scalar;
         fn bytewise(l: &[u8]) -> usize {
             l.windows(4)
                 .filter(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
