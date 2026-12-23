@@ -2,7 +2,7 @@
 //! dictionary of up to 64 KiB and without one, on one thread.
 //!
 //! ```sh
-//! SIMDLZ_DATA=<dir> cargo run -p simdlz-bench --release -- [block-size] [passes]
+//! SIMDLZ_DATA=<dir> cargo run -p simdlz-bench --release -- [block-size] [passes] [mode]
 //! ```
 //!
 //! DESIGN.md §4 describes the data and the method.
@@ -54,6 +54,17 @@ const GROUPS: [Group; 2] = [
     },
 ];
 
+/// How the blocks are decompressed. Compression is the same in all modes.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// In the order of the file, with spare room behind the output.
+    InOrder,
+    /// In a random order, which is another one in every pass and the same one for every codec.
+    Random,
+    /// In the order of the file, without a dictionary, into a slice of exactly a block's length.
+    Exact,
+}
+
 /// Compressed size as a fraction of the input, and nanoseconds per block in each direction.
 struct Figures {
     ratio: f64,
@@ -73,8 +84,14 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() > 2 {
-        return Err("usage: simdlz-bench [block-size] [passes]".into());
+    let mode = match args.get(2).map(String::as_str) {
+        None | Some("in-order") => Mode::InOrder,
+        Some("random") => Mode::Random,
+        Some("exact") => Mode::Exact,
+        Some(other) => return Err(format!("mode {other:?} is not in-order, random or exact")),
+    };
+    if args.len() > 3 {
+        return Err("usage: simdlz-bench [block-size] [passes] [mode]".into());
     }
     let block = argument(&args, 0, "block size", 4096)?;
     let passes = argument(&args, 1, "passes", 31)?;
@@ -100,15 +117,20 @@ fn run() -> Result<(), String> {
         .collect::<Result<Vec<_>, String>>()?;
 
     println!(
-        "block {block} isa {} {} passes {passes}",
+        "block {block} isa {} {} mode {} passes {passes}",
         simdlz::Isa::detect().name(),
-        codecs::versions()
+        codecs::versions(),
+        match mode {
+            Mode::InOrder => "in-order",
+            Mode::Random => "random",
+            Mode::Exact => "exact",
+        }
     );
     let mut runs: Vec<Vec<Run>> = groups
         .iter()
         .map(|(_, data)| {
             data.iter()
-                .map(|(_, bytes)| Run::new(bytes, block))
+                .map(|(_, bytes)| Run::new(bytes, block, mode))
                 .collect()
         })
         .collect();
@@ -203,6 +225,9 @@ struct Run<'a> {
     codecs: Vec<(&'static str, Box<dyn Codec>)>,
     /// Per codec, the compressed blocks.
     blocks: Vec<Vec<Vec<u8>>>,
+    /// The blocks in the order in which they are decompressed.
+    order: Vec<usize>,
+    mode: Mode,
     /// Per codec, nanoseconds per block in each pass, for compression and decompression.
     times: Vec<[Vec<f64>; 2]>,
     buf: Vec<u8>,
@@ -211,11 +236,14 @@ struct Run<'a> {
 
 impl<'a> Run<'a> {
     /// Trains the dictionaries and checks every block of every codec.
-    fn new(bytes: &'a [u8], block: usize) -> Self {
+    fn new(bytes: &'a [u8], block: usize, mode: Mode) -> Self {
         let (training, test) = bytes.split_at(TRAINING);
-        let mut codecs = codecs::all(training, block);
+        let (mut codecs, room) = match mode {
+            Mode::Exact => (codecs::exact(block), block),
+            _ => (codecs::all(training, block), codecs::output_len(block)),
+        };
         let mut buf = vec![0u8; 2 * block + 1024];
-        let mut out = vec![0u8; codecs::output_len(block)];
+        let mut out = vec![0u8; room];
         let blocks = codecs
             .iter_mut()
             .map(|(label, codec)| {
@@ -235,6 +263,8 @@ impl<'a> Run<'a> {
             test,
             codecs,
             blocks,
+            order: (0..test.len() / block).collect(),
+            mode,
             times,
             buf,
             out,
@@ -244,6 +274,9 @@ impl<'a> Run<'a> {
     /// Times every codec once, starting with a different one in each pass. Pass 0 is not recorded.
     fn pass(&mut self, pass: usize, block: usize) {
         let count = (self.test.len() / block) as f64;
+        if self.mode == Mode::Random {
+            shuffle(&mut self.order, pass as u64);
+        }
         for i in 0..self.codecs.len() {
             let k = (pass + i) % self.codecs.len();
             let codec = &mut self.codecs[k].1;
@@ -253,7 +286,8 @@ impl<'a> Run<'a> {
             }
             let compress = start.elapsed().as_nanos() as f64 / count;
             let start = Instant::now();
-            for b in &self.blocks[k] {
+            for &b in &self.order {
+                let b = &self.blocks[k][b];
                 black_box(codec.decompress(black_box(b), block, &mut self.out));
             }
             let decompress = start.elapsed().as_nanos() as f64 / count;
@@ -281,6 +315,19 @@ impl<'a> Run<'a> {
                 (*label, figures)
             })
             .collect()
+    }
+}
+
+/// Fisher-Yates with SplitMix64, so that every run of the benchmark uses the same orders.
+fn shuffle(order: &mut [usize], seed: u64) {
+    let mut state = seed;
+    for i in (1..order.len()).rev() {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        order.swap(i, (z % (i as u64 + 1)) as usize);
     }
 }
 

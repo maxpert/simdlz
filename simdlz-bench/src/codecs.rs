@@ -19,8 +19,8 @@ const SAMPLE: usize = 4096;
 pub trait Codec {
     /// Compresses `src` into `dst` and returns the length of the block.
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize;
-    /// Decompresses `block`, which holds `raw_len` bytes, and returns them: in `out`, or with a
-    /// dictionary possibly in a buffer of the codec, directly behind its copy of the dictionary.
+    /// Decompresses `block`, which holds `raw_len` bytes, and returns them: in `out`, or in a buffer
+    /// of the codec, which with a dictionary is directly behind its copy of the dictionary.
     fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8];
 }
 
@@ -34,6 +34,17 @@ pub fn all(training: &[u8], block: usize) -> Vec<(&'static str, Box<dyn Codec>)>
         ("zstd+dict", Box::new(ZstdDict::new(training, block))),
         ("zstd", Box::new(Zstd::new())),
         ("zxc+dict", Box::new(Zxc::new(block, train_zxc(training)))),
+        ("zxc", Box::new(Zxc::new(block, Vec::new()))),
+    ]
+}
+
+/// The codecs without a dictionary, as [`all`] has them, except that simdlz writes to `out`. For
+/// destinations of exactly the length of a block.
+pub fn exact(block: usize) -> Vec<(&'static str, Box<dyn Codec>)> {
+    vec![
+        ("simdlz", Box::new(SimdlzSlice(Simdlz::new()))),
+        ("lz4", Box::new(Lz4::new())),
+        ("zstd", Box::new(Zstd::new())),
         ("zxc", Box::new(Zxc::new(block, Vec::new()))),
     ]
 }
@@ -93,6 +104,8 @@ impl Prefix {
 struct Simdlz {
     c: Compressor,
     d: Decompressor,
+    /// The decompressed block.
+    plain: Vec<u8>,
 }
 
 impl Simdlz {
@@ -100,6 +113,7 @@ impl Simdlz {
         Simdlz {
             c: Compressor::new(),
             d: Decompressor::new(),
+            plain: Vec::new(),
         }
     }
 }
@@ -108,12 +122,25 @@ impl Codec for Simdlz {
     fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
         self.c.compress_block_into(src, None, dst).expect("simdlz")
     }
-    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
-        let n = self
-            .d
-            .decompress_block_into(block, raw_len, out)
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, _: &'a mut [u8]) -> &'a [u8] {
+        self.plain.clear();
+        self.d
+            .decompress_block_append(block, raw_len, &mut self.plain)
             .expect("simdlz");
-        &out[..n]
+        &self.plain
+    }
+}
+
+/// simdlz without a dictionary, decompressing into a slice.
+struct SimdlzSlice(Simdlz);
+
+impl Codec for SimdlzSlice {
+    fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        self.0.compress(src, dst)
+    }
+    fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8] {
+        let n = self.0.d.decompress_block_into(block, raw_len, out);
+        &out[..n.expect("simdlz")]
     }
 }
 
