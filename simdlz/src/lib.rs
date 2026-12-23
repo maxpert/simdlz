@@ -22,7 +22,7 @@
 //!   calls. Use one of each per thread.
 //! - [`EncoderDict`] and [`DictDecompressor`]: for blocks that share a dictionary.
 //! - `simdlz::frame` (feature `frame`): for data of any length. A frame stores the lengths and, by
-//!   default, a checksum.
+//!   default, a check of each block.
 //!
 //! # Dictionaries
 //!
@@ -186,9 +186,11 @@ pub enum Error {
     InvalidParams,
     /// This CPU, or this build, does not support the requested instruction set.
     IsaUnavailable(Isa),
-    /// The header of a block, a frame or a saved [`EncoderDict`] is cut short or damaged.
+    /// The header of a block, a frame or a saved [`EncoderDict`] is damaged, or that of a block or a
+    /// saved [`EncoderDict`] is cut short.
     BadHeader,
-    /// The block is of a kind that this version cannot read, or it is damaged.
+    /// The block is of a kind, or the frame has an option, that this version cannot read; or the
+    /// block is damaged.
     Unsupported,
     /// The data is damaged in a way that no other variant describes.
     Corrupt,
@@ -210,13 +212,15 @@ pub enum Error {
     /// The frame was compressed with a dictionary other than the one given.
     #[cfg(feature = "frame")]
     DictMismatch,
-    /// The decompressed content does not match the frame's checksum.
+    /// A part of the frame does not match its check: it is damaged, or in the wrong place.
     #[cfg(feature = "frame")]
     ChecksumMismatch,
-    /// The content size stored in the frame is more than the caller's limit, more than a frame of
-    /// this length can hold, or more than can be allocated.
+    /// The content is larger than the caller's limit, or larger than can be allocated.
     #[cfg(feature = "frame")]
     LimitExceeded,
+    /// The input ends before the frame does.
+    #[cfg(feature = "frame")]
+    Truncated,
 }
 
 impl fmt::Display for Error {
@@ -243,9 +247,11 @@ impl fmt::Display for Error {
             #[cfg(feature = "frame")]
             Error::DictMismatch => f.write_str("frame was written with another dictionary"),
             #[cfg(feature = "frame")]
-            Error::ChecksumMismatch => f.write_str("frame content checksum mismatch"),
+            Error::ChecksumMismatch => f.write_str("frame does not match its checksum"),
             #[cfg(feature = "frame")]
-            Error::LimitExceeded => f.write_str("frame content larger than the limit or the input"),
+            Error::LimitExceeded => f.write_str("frame content larger than the limit"),
+            #[cfg(feature = "frame")]
+            Error::Truncated => f.write_str("frame is cut short"),
         }
     }
 }

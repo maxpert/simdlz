@@ -218,6 +218,7 @@ fn all_errors() -> Vec<Error> {
         Error::DictMismatch,
         Error::ChecksumMismatch,
         Error::LimitExceeded,
+        Error::Truncated,
     ]);
     v
 }

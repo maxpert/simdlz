@@ -1,8 +1,8 @@
 //! Frames: a container for data of any length (feature `frame`).
 //!
-//! A frame splits its content into blocks and stores the content length, a checksum (optional) and
-//! an identifier of the dictionary, if there is one. The content is compressed and decompressed in
-//! memory; there is no streaming interface.
+//! A frame splits its content into blocks. It stores their lengths, a check of each block (optional)
+//! and an identifier of the dictionary, if there is one. The layout is made for streams, but this
+//! version only has functions that compress and decompress in memory.
 //!
 //! ```
 //! use simdlz::frame::{self, FrameOptions};
@@ -15,22 +15,58 @@
 //! assert_eq!(back, data);
 //! # Ok::<(), simdlz::Error>(())
 //! ```
+//!
+//! # What the checks find
+//!
+//! With checks (the default), a block that is damaged, missing, repeated or in the wrong place is an
+//! error, except once in 2^32 times. The checks cover the stored bytes. They do not find a mistake
+//! made while compressing or decompressing.
+//!
+//! **Without checks, damage may go unnoticed.** Blocks that do not compress are stored as they are,
+//! and no damage in them is noticed.
+//!
+//! **The checks are no protection against an attacker.** They are XXH3 hashes without a key: anyone
+//! can change a frame and make the checks fit.
+
+// The layout is in FORMAT.md, section 2. Each part has functions that take the bytes that are there and say how
+// many the part needs, so they work for input that arrives in pieces: `header_len` and
+// `Header::parse`, `head_len` and `Records::next`, `Records::verify`, `trailer_len`. None of them
+// needs more than one record in memory.
 
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::enc::DIRECT_ROOM;
 use crate::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, APPEND_ROOM};
 
 const MAGIC: [u8; 4] = *b"SDLZ";
 const VERSION: u8 = 2;
-const F_DICT: u8 = 1;
-const F_CHECK: u8 = 2;
-/// The shortest block. A frame stores each block's length less this, as a u16: the longest block has
-/// 65,536 bytes.
-const MIN_BLOCK: usize = 1;
-/// Bytes of a block's length.
-const LEN_BYTES: usize = 2;
 
-/// Options for [`compress`]: the checksum and the block size.
+// The flags of the header. The other bits are reserved.
+const DICT: u8 = 1;
+const CHECKS: u8 = 2;
+const SIZE: u8 = 4;
+const TRAILER: u8 = 8;
+
+/// Magic, version, flags and block_log2: what every header starts with.
+const HEADER_FIXED: usize = 7;
+const HEADER_MAX: usize = HEADER_FIXED + 8 + 4 + 1;
+
+/// Bytes of a record's word, and of the word with `raw_len` behind it.
+const WORD: usize = 3;
+const HEAD_MAX: usize = WORD + 2;
+/// Bits 0..17 of the word: the length of the block.
+const TOTAL: u32 = (1 << 17) - 1;
+/// Bit 17 of the word: the record is the last one.
+const LAST: u32 = 1 << 17;
+const CHECK: usize = 4;
+
+/// The bytes of a trailer before the opaque ones.
+const TRAILER_HEAD: usize = 8;
+
+/// A coded block decodes to less than this many times its length.
+const MAX_EXPANSION: usize = 32;
+
+/// Options for [`compress`]: the checks and the block size.
 ///
 /// ```
 /// use simdlz::frame::FrameOptions;
@@ -47,14 +83,18 @@ pub struct FrameOptions {
 }
 
 impl FrameOptions {
-    /// The default options: a checksum, and blocks of 65,536 bytes.
+    /// The default options: checks, and blocks of 65,536 bytes.
     pub fn new() -> FrameOptions {
         FrameOptions {
             checksum: true,
             block_log2: 16,
         }
     }
-    /// Sets whether the frame stores a checksum of its content. The default is `true`.
+    /// Sets whether the frame stores a check of each block. The default is `true`.
+    ///
+    /// A check takes 4 bytes and covers the bytes as they are stored, so damage is found before a
+    /// block is decompressed. Without checks, damage may go unnoticed; in a block that is stored
+    /// uncompressed, it always does.
     pub fn checksum(mut self, on: bool) -> FrameOptions {
         self.checksum = on;
         self
@@ -80,9 +120,256 @@ impl Default for FrameOptions {
     }
 }
 
-fn dict_id(d: &[u8]) -> [u8; 4] {
-    (xxh3_64(d) as u32).to_le_bytes()
+fn low32(b: &[u8]) -> u32 {
+    xxh3_64(b) as u32
 }
+
+/// The little-endian integer in `b`, of at most 8 bytes.
+fn int(b: &[u8]) -> u64 {
+    b.iter().rev().fold(0, |v, &x| v << 8 | x as u64)
+}
+
+/// The first `n` bytes of `b`, and the rest.
+fn split(b: &[u8], n: usize) -> Result<(&[u8], &[u8]), Error> {
+    b.split_at_checked(n).ok_or(Error::Truncated)
+}
+
+// ------------------------------------------------------------------ header
+
+/// The fields of a header.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Header {
+    block_log2: u8,
+    checks: bool,
+    trailer: bool,
+    content_size: Option<u64>,
+    dict_id: Option<u32>,
+}
+
+/// The length of the header that starts with `b`, as far as `b` tells: if it is more than there is,
+/// more may be needed once that many bytes are there. Checks the magic and the version.
+fn header_len(b: &[u8]) -> Result<usize, Error> {
+    let there = b.len().min(MAGIC.len());
+    if b[..there] != MAGIC[..there] {
+        return Err(Error::BadMagic);
+    }
+    match b.get(4) {
+        Some(&v) if v != VERSION => return Err(Error::UnsupportedVersion(v)),
+        _ => {}
+    }
+    if b.len() < HEADER_FIXED {
+        return Ok(HEADER_FIXED);
+    }
+    let size = if b[5] & SIZE != 0 { 8 } else { 0 };
+    let dict = if b[5] & DICT != 0 { 4 } else { 0 };
+    Ok(HEADER_FIXED + size + dict + 1)
+}
+
+impl Header {
+    /// Reads the header `b`, of [`header_len`] bytes. Also returns H, the hash that the checks use.
+    fn parse(b: &[u8]) -> Result<(Header, u32), Error> {
+        let (hashed, header_check) = b.split_at(b.len() - 1);
+        let h = low32(hashed);
+        let (flags, block_log2) = (b[5], b[6]);
+        if header_check[0] != h as u8 || !(8..=16).contains(&block_log2) {
+            return Err(Error::BadHeader);
+        }
+        if flags & !(DICT | CHECKS | SIZE | TRAILER) != 0 {
+            return Err(Error::Unsupported);
+        }
+        let fields = &hashed[HEADER_FIXED..];
+        let (size, id) = fields.split_at(if flags & SIZE != 0 { 8 } else { 0 });
+        let header = Header {
+            block_log2,
+            checks: flags & CHECKS != 0,
+            trailer: flags & TRAILER != 0,
+            content_size: (flags & SIZE != 0).then(|| int(size)),
+            dict_id: (flags & DICT != 0).then(|| int(id) as u32),
+        };
+        Ok((header, h))
+    }
+    /// Writes the header to `dst`. Returns its length and H.
+    fn write(&self, dst: &mut [u8; HEADER_MAX]) -> (usize, u32) {
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        dst[..4].copy_from_slice(&MAGIC);
+        dst[4] = VERSION;
+        dst[5] = flag(self.dict_id.is_some(), DICT)
+            | flag(self.checks, CHECKS)
+            | flag(self.content_size.is_some(), SIZE)
+            | flag(self.trailer, TRAILER);
+        dst[6] = self.block_log2;
+        let mut n = HEADER_FIXED;
+        if let Some(size) = self.content_size {
+            dst[n..n + 8].copy_from_slice(&size.to_le_bytes());
+            n += 8;
+        }
+        if let Some(id) = self.dict_id {
+            dst[n..n + 4].copy_from_slice(&id.to_le_bytes());
+            n += 4;
+        }
+        let h = low32(&dst[..n]);
+        dst[n] = h as u8;
+        (n + 1, h)
+    }
+    fn block_size(&self) -> usize {
+        1 << self.block_log2
+    }
+}
+
+// ------------------------------------------------------------------ records
+
+/// The lengths in the head of a record: its word and, in a last block, `raw_len`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Record {
+    /// The length of the head.
+    head: usize,
+    /// The length of the block, or 0 if there is none.
+    total: usize,
+    raw_len: usize,
+    last: bool,
+}
+
+/// The length of the head of a record whose block has `total` bytes.
+fn head_bytes(total: usize, last: bool) -> usize {
+    if last && total > 0 {
+        HEAD_MAX
+    } else {
+        WORD
+    }
+}
+
+/// The length of the record head that starts with `b`, as far as `b` tells, like [`header_len`].
+/// Checks the word.
+fn head_len(b: &[u8]) -> Result<usize, Error> {
+    let Some(word) = b.get(..WORD) else {
+        return Ok(WORD);
+    };
+    let word = int(word) as u32;
+    let (total, last) = (word & TOTAL, word & LAST != 0);
+    if word & !(TOTAL | LAST) != 0 || (total == 0 && !last) {
+        return Err(Error::Corrupt);
+    }
+    Ok(head_bytes(total as usize, last))
+}
+
+/// Writes the head of a record to `dst`, which has [`head_bytes`] bytes.
+fn write_head(dst: &mut [u8], total: usize, raw_len: usize, last: bool) {
+    let word = total as u32 | if last { LAST } else { 0 };
+    dst[..WORD].copy_from_slice(&word.to_le_bytes()[..WORD]);
+    if dst.len() == HEAD_MAX {
+        // 1 <= raw_len <= 65,536.
+        dst[WORD..].copy_from_slice(&((raw_len - 1) as u16).to_le_bytes());
+    }
+}
+
+/// The checks of a frame's records. Each depends on the ones before it.
+#[derive(Debug, Clone, Copy)]
+struct Chain {
+    h: u32,
+    index: u32,
+    before: u32,
+}
+
+impl Chain {
+    fn new(h: u32) -> Chain {
+        Chain {
+            h,
+            index: 0,
+            before: 0,
+        }
+    }
+    /// The check of the next record. `record` is all of it but the check.
+    fn next(&mut self, record: &[u8]) -> u32 {
+        self.before = low32(record)
+            .wrapping_add(self.h)
+            .wrapping_add(self.index)
+            .wrapping_add(self.before);
+        self.index = self.index.wrapping_add(1);
+        self.before
+    }
+}
+
+/// What a reader keeps between the records of one frame.
+struct Records {
+    block_size: usize,
+    content_size: Option<u64>,
+    /// The content of the records so far.
+    content: u64,
+    /// None if the records have no checks.
+    chain: Option<Chain>,
+}
+
+impl Records {
+    fn new(header: &Header, h: u32) -> Records {
+        Records {
+            block_size: header.block_size(),
+            content_size: header.content_size,
+            content: 0,
+            chain: header.checks.then(|| Chain::new(h)),
+        }
+    }
+    /// Reads `head`, of [`head_len`] bytes, and checks its lengths. `room` is how much content the
+    /// caller's limit still allows.
+    fn next(&mut self, head: &[u8], room: usize) -> Result<Record, Error> {
+        let (word, raw_len) = head.split_at(WORD);
+        let word = int(word) as u32;
+        let (total, last) = ((word & TOTAL) as usize, word & LAST != 0);
+        let raw_len = match (last, total) {
+            (false, _) => self.block_size,
+            (true, 0) => 0,
+            (true, _) => int(raw_len) as usize + 1,
+        };
+        if raw_len > self.block_size || total > raw_len {
+            return Err(Error::Corrupt);
+        }
+        let content = self.content.saturating_add(raw_len as u64);
+        if let Some(n) = self.content_size {
+            if content > n || (last && content != n) {
+                return Err(Error::Corrupt);
+            }
+        }
+        if raw_len > room {
+            return Err(Error::LimitExceeded);
+        }
+        self.content = content;
+        Ok(Record {
+            head: head.len(),
+            total,
+            raw_len,
+            last,
+        })
+    }
+    /// The length of the check behind each record.
+    fn check_len(&self) -> usize {
+        if self.chain.is_some() {
+            CHECK
+        } else {
+            0
+        }
+    }
+    /// Compares `check`, of [`Records::check_len`] bytes, with the bytes of the record before it.
+    fn verify(&mut self, record: &[u8], check: &[u8]) -> Result<(), Error> {
+        if let Some(chain) = &mut self.chain {
+            if chain.next(record).to_le_bytes() != *check {
+                return Err(Error::ChecksumMismatch);
+            }
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ trailer
+
+/// The number of opaque bytes behind `head`, the first [`TRAILER_HEAD`] bytes of a trailer.
+fn trailer_len(head: &[u8], h: u32) -> Result<u32, Error> {
+    let (n, n_check) = head.split_at(4);
+    if low32(n).wrapping_add(h).to_le_bytes() != *n_check {
+        return Err(Error::ChecksumMismatch);
+    }
+    Ok(int(n) as u32)
+}
+
+// ------------------------------------------------------------------ compression
 
 /// Compresses `src` into one frame, with `dict` if one is given. `src` may be empty.
 ///
@@ -95,179 +382,301 @@ pub fn compress(
     opts: &FrameOptions,
 ) -> Result<Vec<u8>, Error> {
     let bs = 1usize << opts.block_log2;
-    let flags = if dict.is_some() { F_DICT } else { 0 } | if opts.checksum { F_CHECK } else { 0 };
-    let mut f = Vec::with_capacity(32 + src.len() + (src.len() / bs + 1) * 4 + 8);
-    f.extend_from_slice(&MAGIC);
-    f.extend_from_slice(&[VERSION, flags, opts.block_log2, 0]);
-    f.extend_from_slice(&(src.len() as u64).to_le_bytes());
-    if let Some(d) = dict {
-        f.extend_from_slice(&dict_id(d.as_bytes()));
-    }
-    f.push(xxh3_64(&f) as u8);
+    let header = Header {
+        block_log2: opts.block_log2,
+        checks: opts.checksum,
+        trailer: false,
+        content_size: (src.len() > bs).then_some(src.len() as u64),
+        dict_id: dict.map(|d| low32(d.as_bytes())),
+    };
+    let blocks = src.len().div_ceil(bs).max(1);
+    let most = HEADER_MAX + blocks * (WORD + CHECK) + HEAD_MAX - WORD + src.len() + DIRECT_ROOM;
+    let mut out = Vec::with_capacity(most);
+    let mut head = [0; HEADER_MAX];
+    let (n, h) = header.write(&mut head);
+    out.extend_from_slice(&head[..n]);
+
+    let mut chain = opts.checksum.then(|| Chain::new(h));
     let mut c = Compressor::new();
-    for chunk in src.chunks(bs) {
-        let at = f.len();
-        f.extend_from_slice(&[0; LEN_BYTES]);
-        let len = c.compress_block_append(chunk, dict, &mut f)?;
-        // 1 <= len <= 65,536.
-        f[at..at + LEN_BYTES].copy_from_slice(&((len - MIN_BLOCK) as u16).to_le_bytes());
+    let mut rest = src;
+    loop {
+        let (content, behind) = rest.split_at(rest.len().min(bs));
+        let last = behind.is_empty();
+        let at = out.len();
+        let head = head_bytes(content.len(), last);
+        out.resize(at + head, 0);
+        let total = if content.is_empty() {
+            0
+        } else {
+            c.compress_block_append(content, dict, &mut out)?
+        };
+        write_head(&mut out[at..at + head], total, content.len(), last);
+        if let Some(chain) = &mut chain {
+            let check = chain.next(&out[at..]);
+            out.extend_from_slice(&check.to_le_bytes());
+        }
+        if last {
+            return Ok(out);
+        }
+        rest = behind;
     }
-    if opts.checksum {
-        f.extend_from_slice(&(xxh3_64(src) as u32).to_le_bytes());
-    }
-    Ok(f)
 }
 
-/// The block decoder of a frame: with or without its dictionary.
-enum Dec {
-    Plain(Decompressor),
-    Dict(DictDecompressor),
+// ------------------------------------------------------------------ decompression
+
+/// The block decoders of joined frames. The one for a dictionary holds a copy of it, so it is made
+/// when a frame first needs it, and kept for the next ones.
+struct Blocks<'a> {
+    dict: Option<&'a Dict>,
+    dict_id: Option<u32>,
+    plain: Decompressor,
+    with_dict: Option<DictDecompressor>,
 }
 
-/// Checks the content size `cs` that a frame claims, before anything is allocated from it (the
-/// frame's "Limits" rule): at most `max_size`, at most what `body` bytes of blocks of `bs` bytes
-/// can hold, and small enough for the output and its working room to be one allocation.
-fn content_size(cs: u64, max_size: usize, body: usize, bs: usize) -> Result<usize, Error> {
-    let most = (body / (LEN_BYTES + MIN_BLOCK)) as u128 * bs as u128;
-    let limit = max_size.min(isize::MAX as usize - APPEND_ROOM);
-    if cs > limit as u64 || cs as u128 > most {
-        return Err(Error::LimitExceeded);
+impl<'a> Blocks<'a> {
+    fn new(dict: Option<&'a Dict>) -> Blocks<'a> {
+        Blocks {
+            dict,
+            dict_id: None,
+            plain: Decompressor::new(),
+            with_dict: None,
+        }
     }
-    Ok(cs as usize)
+    /// The dictionary for a frame with this header, or None if it does not use one.
+    fn dict_for(&mut self, header: &Header) -> Result<Option<&'a Dict>, Error> {
+        let Some(id) = header.dict_id else {
+            return Ok(None);
+        };
+        let d = self.dict.ok_or(Error::DictRequired)?;
+        if *self.dict_id.get_or_insert_with(|| low32(d.as_bytes())) != id {
+            return Err(Error::DictMismatch);
+        }
+        Ok(Some(d))
+    }
+    /// Decodes `block` to the end of `out`.
+    fn append(
+        &mut self,
+        dict: Option<&Dict>,
+        block: &[u8],
+        raw_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let Some(d) = dict else {
+            return self.plain.decompress_block_append(block, raw_len, out);
+        };
+        if block.len() == raw_len {
+            out.extend_from_slice(block);
+            return Ok(());
+        }
+        let dec = self
+            .with_dict
+            .get_or_insert_with(|| DictDecompressor::new(d));
+        out.extend_from_slice(dec.decompress_block_ref(block, raw_len)?);
+        Ok(())
+    }
 }
 
-/// Decompresses one frame and returns its content.
+/// Makes room for `more` bytes in `out` and the working room of the decoder. If `out`
+/// has to grow, its capacity at least doubles, so that many small steps cost little, but not past
+/// what `limit` bytes of content need. `out.len() + more` must be at most `limit`.
+fn make_room(out: &mut Vec<u8>, more: usize, limit: usize) -> Result<(), Error> {
+    let need = out.len() + more + APPEND_ROOM;
+    if need > out.capacity() {
+        let twice = out.capacity().saturating_mul(2);
+        let to = twice.min(limit + APPEND_ROOM).max(need);
+        out.try_reserve_exact(to - out.len())
+            .map_err(|_| Error::LimitExceeded)?;
+    }
+    Ok(())
+}
+
+/// Decompresses the frame that `src` starts with to the end of `out`, which will hold at most
+/// `limit` bytes. Returns what is behind the frame.
+fn decompress_one<'s>(
+    src: &'s [u8],
+    blocks: &mut Blocks<'_>,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<&'s [u8], Error> {
+    let (header, mut rest) = split(src, header_len(src)?)?;
+    let (header, h) = Header::parse(header)?;
+    let dict = blocks.dict_for(&header)?;
+    if let Some(n) = header.content_size {
+        let room = limit - out.len();
+        if n > room as u64 {
+            return Err(Error::LimitExceeded);
+        }
+        // The size is only a claim: reserve no more than the input can hold.
+        let first = (n as usize).min(rest.len().saturating_mul(MAX_EXPANSION));
+        if first > 0 {
+            make_room(out, first, limit)?;
+        }
+    }
+    let mut records = Records::new(&header, h);
+    loop {
+        let (head, _) = split(rest, head_len(rest)?)?;
+        let r = records.next(head, limit - out.len())?;
+        let (record, behind) = split(rest, r.head + r.total)?;
+        let (check, behind) = split(behind, records.check_len())?;
+        records.verify(record, check)?;
+        rest = behind;
+        if r.total > 0 {
+            make_room(out, r.raw_len, limit)?;
+            blocks.append(dict, &record[r.head..], r.raw_len, out)?;
+        }
+        if r.last {
+            break;
+        }
+    }
+    if header.trailer {
+        let (head, behind) = split(rest, TRAILER_HEAD)?;
+        rest = split(behind, trailer_len(head, h)? as usize)?.1;
+    }
+    Ok(rest)
+}
+
+/// Decompresses one frame, or several that are joined, and returns the content.
 ///
-/// `src` must be exactly one frame. If the frame was compressed with a dictionary, `dict` must be
-/// the same one; otherwise `dict` is ignored.
+/// `src` must be one or more whole frames and nothing else. The contents of joined frames are
+/// returned one after another. If a frame was compressed with a dictionary, `dict` must be the same
+/// one; for other frames `dict` is ignored.
 ///
-/// `max_size` is the largest content to accept, in bytes. A short frame can claim a large content,
-/// so set a limit that suits your data if the frame comes from an untrusted source. The limit is
-/// checked before memory is allocated for the content.
+/// `max_size` is the largest content to accept, in bytes, **for all frames in `src` together**. A
+/// short frame can decompress to a large content, so set a limit that suits your data if the frame
+/// comes from an untrusted source. The content size that a frame claims is compared with the limit
+/// before memory is allocated. A claim within the limit is not trusted either: at first, at most
+/// 32 times the length of the input is reserved.
+///
+/// Without checks ([`FrameOptions::checksum`]), damage in `src` may go unnoticed. With them, it is
+/// found, but they are no protection against an attacker, who can make them fit.
+///
+/// ```
+/// use simdlz::frame::{self, FrameOptions};
+///
+/// let mut packed = frame::compress(b"one, ", None, &FrameOptions::new())?;
+/// packed.extend(frame::compress(b"two", None, &FrameOptions::new())?);
+///
+/// assert_eq!(frame::decompress(&packed, None, 8)?, b"one, two");
+/// assert_eq!(frame::decompress(&packed, None, 7), Err(simdlz::Error::LimitExceeded));
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 ///
 /// # Errors
 ///
-/// - [`Error::BadMagic`] if `src` is not a frame.
-/// - [`Error::UnsupportedVersion`] if this release cannot read the version.
+/// The first problem in the order of the input decides:
+///
+/// - [`Error::Truncated`] if `src` ends before a frame does, or is empty.
+/// - [`Error::BadMagic`] if `src`, or what follows a frame in it, is not a frame.
+/// - [`Error::UnsupportedVersion`] or [`Error::Unsupported`] if this release cannot read the frame.
 /// - [`Error::DictRequired`] or [`Error::DictMismatch`] if the dictionary is missing or is not the
 ///   right one.
-/// - [`Error::LimitExceeded`] if the content is larger than `max_size`.
-/// - [`Error::ChecksumMismatch`] if the content does not match the checksum.
+/// - [`Error::LimitExceeded`] if the content is larger than `max_size`, or cannot be allocated.
+/// - [`Error::ChecksumMismatch`] if a block or a trailer does not match its check.
 /// - Another [`Error`] if the frame is damaged.
 pub fn decompress(src: &[u8], dict: Option<&Dict>, max_size: usize) -> Result<Vec<u8>, Error> {
-    if src.len() < 4 || src[..4] != MAGIC {
-        return Err(Error::BadMagic);
-    }
-    let Some(&version) = src.get(4) else {
-        return Err(Error::BadHeader);
-    };
-    if version != VERSION {
-        return Err(Error::UnsupportedVersion(version));
-    }
-    if src.len() < 17 {
-        return Err(Error::BadHeader);
-    }
-    let flags = src[5];
-    let hl = 16 + if flags & F_DICT != 0 { 4 } else { 0 };
-    if src.len() < hl + 1 || src[hl] != xxh3_64(&src[..hl]) as u8 {
-        return Err(Error::BadHeader);
-    }
-    let log2 = src[6];
-    if flags & !(F_DICT | F_CHECK) != 0 || !(8..=16).contains(&log2) || src[7] != 0 {
-        return Err(Error::BadHeader);
-    }
-    let bs = 1usize << log2;
-    let mut cs8 = [0u8; 8];
-    cs8.copy_from_slice(&src[8..16]);
-    let cs = u64::from_le_bytes(cs8);
-    let mut dec = if flags & F_DICT != 0 {
-        let Some(d) = dict else {
-            return Err(Error::DictRequired);
-        };
-        if src[16..20] != dict_id(d.as_bytes()) {
-            return Err(Error::DictMismatch);
+    // The content and the working room of the decoder have to fit in one allocation.
+    let limit = max_size.min(isize::MAX as usize - APPEND_ROOM);
+    let mut blocks = Blocks::new(dict);
+    let mut out = Vec::new();
+    let mut rest = src;
+    loop {
+        rest = decompress_one(rest, &mut blocks, limit, &mut out)?;
+        if rest.is_empty() {
+            return Ok(out);
         }
-        Dec::Dict(DictDecompressor::new(d))
-    } else {
-        Dec::Plain(Decompressor::new())
-    };
-    let tail = if flags & F_CHECK != 0 { 4 } else { 0 };
-    let body = src.len().saturating_sub(hl + 1 + tail);
-    let cs = content_size(cs, max_size, body, bs)?;
-    // One allocation: the content plus the working room a block decode reserves past it.
-    let mut out = Vec::with_capacity(cs + APPEND_ROOM);
-    let mut p = hl + 1;
-    let end = src.len() - tail;
-    while out.len() < cs {
-        let n = bs.min(cs - out.len());
-        let rest = &src[p..end];
-        let Some((h, rest)) = rest.split_first_chunk::<LEN_BYTES>() else {
-            return Err(Error::BadHeader);
-        };
-        let blen = MIN_BLOCK + u16::from_le_bytes(*h) as usize;
-        let Some(b) = rest.get(..blen) else {
-            return Err(Error::BadHeader);
-        };
-        match &mut dec {
-            Dec::Plain(d) => d.decompress_block_append(b, n, &mut out)?,
-            Dec::Dict(d) => {
-                let at = out.len();
-                out.resize(at + n, 0);
-                d.decompress_block_into(b, n, &mut out[at..])?;
-            }
-        }
-        p += LEN_BYTES + blen;
     }
-    if p != end {
-        return Err(Error::Corrupt);
-    }
-    if tail == 4 && src[end..] != (xxh3_64(&out) as u32).to_le_bytes() {
-        return Err(Error::ChecksumMismatch);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The three limits of the content size, on both sides of each.
-    #[test]
-    fn content_size_limits() {
-        let room = isize::MAX as usize - APPEND_ROOM;
-        // The caller's.
-        assert_eq!(content_size(1000, 1000, usize::MAX, 65_536), Ok(1000));
-        let r = content_size(1001, 1000, usize::MAX, 65_536);
-        assert_eq!(r, Err(Error::LimitExceeded));
-        // What three blocks can hold: each takes at least 3 bytes, with its length.
-        assert_eq!(content_size(768, usize::MAX, 11, 256), Ok(768));
-        let r = content_size(769, usize::MAX, 11, 256);
-        assert_eq!(r, Err(Error::LimitExceeded));
-        // One allocation, working room included.
-        let r = content_size(room as u64, usize::MAX, usize::MAX, 65_536);
-        assert_eq!(r, Ok(room));
-        for cs in [
-            room as u64 + 1,
-            isize::MAX as u64,
-            usize::MAX as u64,
-            u64::MAX,
-        ] {
-            let r = content_size(cs, usize::MAX, usize::MAX, 65_536);
-            assert_eq!(r, Err(Error::LimitExceeded), "{cs}");
+    fn header(content_size: Option<u64>, dict_id: Option<u32>) -> Header {
+        Header {
+            block_log2: 8,
+            checks: true,
+            trailer: content_size.is_none(),
+            content_size,
+            dict_id,
         }
     }
 
-    /// A frame can claim a content size that no allocation can hold, where addresses have 32 bits.
-    #[cfg(target_pointer_width = "32")]
+    /// What is written is read back, and a reader that has the first bytes only is told a length
+    /// that is right or too short, but never too long.
     #[test]
-    fn content_size_past_the_largest_allocation() {
-        let mut f = Vec::new();
-        f.extend_from_slice(&MAGIC);
-        f.extend_from_slice(&[VERSION, 0, 16, 0]);
-        f.extend_from_slice(&(isize::MAX as u64).to_le_bytes());
-        f.push(xxh3_64(&f) as u8);
-        f.resize(200_000, 0);
-        let r = decompress(&f, None, usize::MAX);
-        assert_eq!(r, Err(Error::LimitExceeded));
+    fn headers_say_how_long_they_are() {
+        for size in [None, Some(0), Some(u64::MAX - 1)] {
+            for id in [None, Some(0x89AB_CDEF)] {
+                let want = header(size, id);
+                let mut b = [0; HEADER_MAX];
+                let (n, h) = want.write(&mut b);
+                for k in 0..=HEADER_MAX {
+                    let need = header_len(&b[..k]).unwrap();
+                    assert_eq!(need, if k < HEADER_FIXED { HEADER_FIXED } else { n });
+                }
+                assert_eq!(Header::parse(&b[..n]), Ok((want, h)));
+            }
+        }
+    }
+
+    #[test]
+    fn record_heads_say_how_long_they_are() {
+        for (total, raw_len, last, len) in [
+            (1, 256, false, 3),
+            (256, 256, false, 3),
+            (1, 1, true, 5),
+            (200, 256, true, 5),
+            (0, 0, true, 3),
+        ] {
+            let mut b = [0; HEAD_MAX];
+            assert_eq!(head_bytes(total, last), len);
+            write_head(&mut b[..len], total, raw_len, last);
+            for k in 0..=HEAD_MAX {
+                assert_eq!(head_len(&b[..k]), Ok(if k < WORD { WORD } else { len }));
+            }
+            let mut records = Records::new(&header(None, None), 0);
+            let want = Record {
+                head: len,
+                total,
+                raw_len,
+                last,
+            };
+            assert_eq!(records.next(&b[..len], raw_len), Ok(want));
+            assert_eq!(records.content, raw_len as u64);
+            if raw_len > 0 {
+                let r = records.next(&b[..len], raw_len - 1);
+                assert_eq!(r, Err(Error::LimitExceeded));
+            }
+        }
+    }
+
+    /// A buffer grows to twice its size, but never past the limit and the working room.
+    #[test]
+    fn room_grows_up_to_the_limit() {
+        let mut out = Vec::new();
+        make_room(&mut out, 1000, 5000).unwrap();
+        assert_eq!(out.capacity(), 1000 + APPEND_ROOM);
+        out.resize(1000, 0);
+        make_room(&mut out, 1, 5000).unwrap();
+        assert_eq!(out.capacity(), 2 * (1000 + APPEND_ROOM));
+        out.resize(out.capacity(), 0);
+        make_room(&mut out, 1, 3000).unwrap();
+        assert_eq!(out.capacity(), 3000 + APPEND_ROOM);
+    }
+
+    /// A content that no allocation can hold is refused, whatever limit the caller gives.
+    #[test]
+    fn content_sizes_past_the_largest_allocation() {
+        let most = (isize::MAX as usize - APPEND_ROOM) as u64;
+        for (size, want) in [
+            (most, Error::Truncated),
+            (most + 1, Error::LimitExceeded),
+            (usize::MAX as u64, Error::LimitExceeded),
+            (u64::MAX, Error::LimitExceeded),
+        ] {
+            let mut b = [0; HEADER_MAX];
+            let (n, _) = header(Some(size), None).write(&mut b);
+            assert_eq!(decompress(&b[..n], None, usize::MAX), Err(want), "{size}");
+        }
     }
 }

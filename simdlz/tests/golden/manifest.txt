@@ -496,12 +496,12 @@ D2 narrow-offset-into-dictionary 24 small gen:3cec9fef1f221535 err:BadOffset
 D2 narrow-4096 4097 none gen:862f9ae9d7cff3aa err:Corrupt
 D2 op-count-0-of-4096 4096 none gen:1439869ea19e3ecf err:Unsupported
 D2 op-count-0-of-4097 4097 none gen:1439869ea19e3ecf err:Unsupported
-F1 frame-empty 0 none frame:10e0d6f97a5fe9cf ok:2d06800538d394c2 @0+17 kind=text seed=7 checksum=false block_size=4096
-F1 frame-empty-checksum 0 none frame:d2350cb8efa2b953 ok:2d06800538d394c2 @17+21 kind=text seed=7 checksum=true block_size=4096
-F1 frame-one-block-100 100 none frame:3f4440bf98f31532 ok:23a3187dfcf4991f @38+123 kind=text seed=7 checksum=true block_size=4096
-F1 frame-3-blocks-short-last 10000 none frame:3c7014c65986c1a6 ok:5b976e26d87204c1 @161+3765 kind=json seed=7 checksum=true block_size=4096
-F1 frame-bs256-1000 1000 none frame:01c2ad87f96fe89e ok:a7fa9b55cf70ad5c @3926+508 kind=mixed seed=7 checksum=false block_size=256
-F1 frame-bs65536-70000 70000 none frame:386c128133f15a5e ok:18bec1d99ec3a97f @4434+31677 kind=text seed=7 checksum=true block_size=65536
-F1 frame-exact-2-blocks 8192 none frame:4fbbfd6b07331acd ok:fb4adfd8080bdf9b @36111+4361 kind=runs seed=7 checksum=true block_size=4096
-F1 frame-dict-10000 10000 freq3-train64k frame:787a753f25679788 ok:5b976e26d87204c1 @40472+3311 kind=json seed=7 checksum=true block_size=4096
-F1 frame-dict-no-checksum-5000 5000 freq3-train64k frame:9629cceff892aea9 ok:3328651dfe05177d @43783+2177 kind=text seed=7 checksum=false block_size=4096
+F1 frame-empty 0 none frame:8a34fa1c5f8b41b6 ok:2d06800538d394c2 @0+11 kind=text seed=7 checksum=false block_size=4096
+F1 frame-empty-checksum 0 none frame:850ae95376b071dc ok:2d06800538d394c2 @11+15 kind=text seed=7 checksum=true block_size=4096
+F1 frame-one-block-100 100 none frame:4eab7506d72a13ca ok:23a3187dfcf4991f @26+117 kind=text seed=7 checksum=true block_size=4096
+F1 frame-3-blocks-short-last 10000 none frame:54f3487b7e44ef72 ok:5b976e26d87204c1 @143+3777 kind=json seed=7 checksum=true block_size=4096
+F1 frame-bs256-1000 1000 none frame:aeb8c46e85609779 ok:a7fa9b55cf70ad5c @3920+513 kind=mixed seed=7 checksum=false block_size=256
+F1 frame-bs65536-70000 70000 none frame:ed0ff56da9e6b17f ok:18bec1d99ec3a97f @4433+31684 kind=text seed=7 checksum=true block_size=65536
+F1 frame-exact-2-blocks 8192 none frame:406b9d040ec9cf4e ok:fb4adfd8080bdf9b @36117+4368 kind=runs seed=7 checksum=true block_size=4096
+F1 frame-dict-10000 10000 freq3-train64k frame:ee8b7b99118a250b ok:5b976e26d87204c1 @40485+3323 kind=json seed=7 checksum=true block_size=4096
+F1 frame-dict-no-checksum-5000 5000 freq3-train64k frame:97b55a8ba170c5ae ok:3328651dfe05177d @43808+2180 kind=text seed=7 checksum=false block_size=4096

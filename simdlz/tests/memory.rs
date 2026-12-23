@@ -572,3 +572,41 @@ fn frames_do_not_allocate_what_they_only_claim() {
     assert_eq!(r, Err("Truncated".to_string()), "trailer of 4 GiB");
     assert_eq!(n, 0, "trailer of 4 GiB: allocations of 1 MiB or more");
 }
+
+/// The first reservation for a content size is at most 32 times the input that is left, and at most
+/// the caller's limit, each with the working room of the decoder.
+#[cfg(feature = "frame")]
+#[test]
+fn a_claimed_size_reserves_at_most_what_the_input_can_hold() {
+    use common::frame::{Header, Record};
+    use simdlz::{frame, Error};
+    let room = simdlz::decompressed_buffer_len(0);
+    let block = Record::full(vec![7; 256]);
+    for claim in [1 << 20, 1 << 30, 1 << 40] {
+        let head = Header::new(256, true).size(claim).bytes();
+        // The start of a record whose block is missing.
+        for left in [0usize, 3, 4, 100] {
+            let mut f = head.clone();
+            f.extend(&block.word.to_le_bytes()[..3]);
+            f.resize(head.len() + 3 + 100, 7);
+            f.truncate(head.len() + left);
+            let (r, n) = count_big(32 * left + room + 1, || {
+                frame::decompress(&f, None, usize::MAX)
+            });
+            let ctx = format!("{claim} B claimed, {left} B left");
+            assert_eq!(r, Err(Error::Truncated), "{ctx}");
+            assert_eq!(n, 0, "{ctx}: allocations over 32 times the input");
+        }
+        // Input enough, but a lower limit: 1 MiB is the claim that it just allows.
+        if claim == 1 << 20 {
+            let mut f = head;
+            f.extend(&block.word.to_le_bytes()[..3]);
+            f.resize(200_000, 7);
+            let (r, n) = count_big((1 << 20) + room + 1, || {
+                frame::decompress(&f, None, 1 << 20)
+            });
+            assert_eq!(r, Err(Error::ChecksumMismatch));
+            assert_eq!(n, 0, "allocations over the limit");
+        }
+    }
+}
