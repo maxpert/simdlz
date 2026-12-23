@@ -76,10 +76,13 @@ pub(crate) const fn offsets_len(n: usize, narrow: bool) -> usize {
 
 // ------------------------------------------------------------------ tokens
 
+/// A row of [`ROWS`].
+type Row = (bool, u8, &'static [(u8, u8)]);
+
 /// The tokens with a match, 0 to 237: whether the match repeats the last offset, the literals, and
 /// ranges (both ends included) of match lengths.
 #[rustfmt::skip]
-const ROWS: [(bool, u8, &[(u8, u8)]); 20] = [
+const ROWS: [Row; 20] = [
     (false, 0, &[(5, 32)]),
     (false, 1, &[(5, 19), (30, 32)]),
     (false, 2, &[(5, 18), (30, 30), (32, 32)]),
@@ -288,6 +291,7 @@ mod tests {
 
     /// The tokens that the encoder takes stand for the literals and the match that it asks for.
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn encoder_tokens_add_up() {
         for repeat in [false, true] {
             for lits in 0..16 {
