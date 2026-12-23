@@ -284,6 +284,7 @@ that §1.9 asks of a container.
 A frame can be written and read as a stream:
 
 - A writer does not need to know the content size. It can write each record as soon as it has the content of one block.
+- A writer can send what it has at any time (*flush*), in a short record, and go on with the same frame.
 - A reader takes the bytes in order. It needs memory for one record and one decoded block, however long the frame is.
 - Each record has a check of its stored bytes, so a reader finds damage before it decodes the block.
 
@@ -330,25 +331,31 @@ Version 1 had another layout. This crate no longer reads it.
 ```
 0   3   word             u24: bits 0..17   total, the length of the block in bytes
                               bit 17       last: this is the last record
-                              bits 18..24  reserved; MUST be 0
-3   2   raw_len − 1      u16, only if last is 1 and total is not 0
+                              bit 18       short: this is not the last record, and raw_len is stored
+                              bits 19..24  reserved; MUST be 0
+3   2   raw_len − 1      u16, only if short is 1, or last is 1 and total is not 0
 --  n   block            total bytes: a block of §1
 --  4   check            u32, only if flags bit 1 is set
 ```
 
-There are three kinds:
+There are four kinds:
 
-| Record | `last` | `total` | `raw_len` | Bytes before the block |
-|---|---|---|---|---|
-| Full block | 0 | 1..=BS | BS. It is not stored | 3 |
-| Last block | 1 | 1..=`raw_len` | 1..=BS. It is stored, less 1 | 5 |
-| Empty end | 1 | 0 | 0. There is no block | 3 |
+| Record | `last` | `short` | `total` | `raw_len` | Bytes before the block |
+|---|---|---|---|---|---|
+| Full block | 0 | 0 | 1..=BS | BS. It is not stored | 3 |
+| Short block | 0 | 1 | 1..=`raw_len` | 1..=BS. It is stored, less 1 | 5 |
+| Last block | 1 | 0 | 1..=`raw_len` | 1..=BS. It is stored, less 1 | 5 |
+| Empty end | 1 | 0 | 0 | 0. There is no block | 3 |
 
 - Exactly one record has `last` = 1. It ends the list.
 - The content is the decoded blocks, one after another. If `content_size` is present, it MUST be their length.
 - As in §1.2, `total = raw_len` means that the block is raw.
+- `last` and `short` are never both 1, and a short block is never empty: `total` = 0 needs `last`.
+- Short blocks can be anywhere before the last record, in any number. **So a block does not always start at a multiple of
+  BS in the content.** An index of the blocks has to store where each starts in the content, as well as where its record
+  starts in the frame.
 
-A frame can end its content in two ways: with a last block, which can be a full one, or with an empty end behind a full
+A frame can end its content in two ways: with a last block, which can be a full one, or with an empty end behind another
 block. A writer that has just filled a block and does not know whether more follows writes a full block. If nothing
 follows, it writes an empty end. Both ways are valid with and without `content_size`.
 
@@ -364,22 +371,36 @@ check(−1) = 0
 The hash covers the word, the stored `raw_len` and the block. The checks form a chain: each depends on all records before
 it, and on the header. So a record that is damaged, missing, repeated, moved or from another frame does not fit.
 
-A reader that starts at record 0 uses the check that it has computed for the record before. A reader that jumps to record
-`i` > 0 takes the 4 bytes before that record, which are `check(i − 1)`.
+This holds for a reader that starts at record 0 and uses the check that it has computed for the record before. A reader
+that jumps to record `i` > 0 takes the 4 bytes before that record, which are `check(i − 1)`, as they are. It notices
+damage in these bytes and in the record, and a wrong `i`. It does not notice that both come from another frame with the
+same header, or that something is wrong further ahead.
 
 ### 2.4 Trailer
 
 If flags bit 3 is set, this follows the last record:
 
 ```
-0   4   n                u32
-4   4   n_check          low32(the 4 bytes of n) + H, modulo 2^32
-8   n   opaque bytes
+0   4   tag              u32: what the opaque bytes are
+4   4   n                u32: how many there are
+8   4   n_check          low32(the 8 bytes of tag and n) + H, modulo 2^32
+12  n   opaque bytes
 ```
 
-A reader MUST verify `n_check`, also if the records have no checks, and MUST skip the `n` bytes. It does not have to
-store them. They are for later uses, such as an index of the blocks. Damage in them is not noticed, so what is stored
-there needs a checksum of its own. This crate does not write a trailer.
+| `tag` | Meaning |
+|---|---|
+| 0 | Private data of the application |
+| 1..=0xFFFF | Reserved for this specification, for example for an index of the blocks. None is defined yet, and others MUST NOT write them |
+| 0x10000 and up | Free for others, who choose a tag of their own. There is no register of them, so two may choose the same |
+
+A reader MUST verify `n_check`, also if the records have no checks. It MUST skip the `n` bytes of every tag that it does
+not know: an unknown tag is not an error. It does not have to store the bytes. Damage in them is not noticed, so what is
+stored there needs a checksum of its own.
+
+The length is in front, so a reader that starts at the end of a file does not find it there. Data that is to be found
+from the end can close with a footer of its own, inside the `n` bytes: for example its length and a magic number.
+
+This crate does not write a trailer, and skips every tag.
 
 ### 2.5 Joined frames
 
@@ -397,11 +418,13 @@ does not wait for a block that it will reject. The first rule that is broken giv
 | Anywhere | The input ends before the field, the block or the trailer is complete. Also an input without any bytes | `Truncated` |
 | Header | A byte of the magic is wrong, also if fewer than 4 bytes are there | `BadMagic` |
 | | Another version | `UnsupportedVersion(version)` |
-| | A wrong `header_check`, or `block_log2` out of range | `BadHeader` |
-| | A reserved flag is set | `Unsupported` |
+| | A wrong `header_check` | `BadHeader` |
+| | A reserved flag is set, whatever `block_log2` is | `Unsupported` |
+| | `block_log2` is out of range | `BadHeader` |
 | | A dictionary is needed: none is given; one with another id is given | `DictRequired`; `DictMismatch` |
 | | `content_size` is over the caller's limit | `LimitExceeded` |
 | Record | A reserved bit of the word is set | `Corrupt` |
+| | `last` and `short` are both set | `Corrupt` |
 | | `total` is 0 without `last` | `Corrupt` |
 | | `raw_len` is over BS, or `total` is over `raw_len` | `Corrupt` |
 | | With this record, the content is longer than `content_size`. Or it is the last one, and the content is shorter | `Corrupt` |
@@ -416,9 +439,10 @@ does not wait for a block that it will reject. The first rule that is broken giv
   memory from `content_size` alone. The coded blocks of §1 decode to less than 32 times their length, so the content is
   less than 32 times as long as the frame. This is not a rule for frames: later kinds of blocks may be shorter.
 
-**What is noticed.** With checks, damaged, missing, repeated or moved records are missed once in 2^32 times. **Without
+**What is noticed.** With checks, a reader that starts at record 0 misses damaged, missing, repeated or moved records
+once in 2^32 times. **Without
 checks, damage may go unnoticed:** in a raw block all of it, and in a coded one much of it. A truncated frame is always
-noticed, because it has no last record. A damaged header passes `header_check` once in 256 times. Then the first check
+noticed, because it has no last record. Joined frames that are cut exactly between two frames are not. A damaged header passes `header_check` once in 256 times. Then the first check
 of a record fails, if there are checks.
 
 **What is not noticed.** The checks cover the stored bytes. They do not find an error of the encoder or decoder. **They
@@ -461,15 +485,42 @@ The second frame has checks, BS = 256 and no `content_size`. Its content has 259
 
 It has 8 + 31 + 12 = 51 bytes.
 
+The third frame has checks, BS = 256 and a trailer. Its writer flushed after `abc`, and then the content was over.
+
+```
+53 44 4C 5A 02 0A 08     magic, version 2, flags: checks and trailer, block_log2 = 8
+CC                       header_check: H = 0xE7637BCC
+
+03 00 04                 word 0x040003: short, total = 3
+02 00                    raw_len − 1 = 2, so raw_len = 3 = total: the block is raw
+61 62 63                 the block: abc
+2A 27 C5 E2              check(0) = low32(the 8 bytes) + H + 0 + 0
+                                  = 0xFB61AB5E + 0xE7637BCC = 0xE2C5272A modulo 2^32
+
+00 00 02                 word 0x020000: last, total = 0
+27 02 CF 5F              check(1) = low32(00 00 02) + H + 1 + check(0)
+                                  = 0x95A65F30 + 0xE7637BCC + 1 + 0xE2C5272A
+                                  = 0x5FCF0227 modulo 2^32
+
+00 00 00 00              tag 0: private data
+02 00 00 00              n = 2
+8C EB 1D 7A              n_check = low32(the 8 bytes) + H
+                                 = 0x92BA6FC0 + 0xE7637BCC = 0x7A1DEB8C modulo 2^32
+68 69                    the opaque bytes: hi
+```
+
+It has 8 + 12 + 7 + 14 = 41 bytes.
+
 ### 2.8 Rules for writers
 
 - A writer writes a dictionary's id if it was given a dictionary, and then uses it for every block. A block that does not
   need it can still be raw.
-- All blocks but the last have exactly BS bytes of content.
-- One content has several valid frames. They differ in the block size, the checks, `content_size`, the end and the blocks
-  (§1.8). Compare contents and not frames.
+- A block that is neither short nor the last one has exactly BS bytes of content. A full block can also be written as a
+  short one, but that takes 2 bytes more.
+- One content has several valid frames. They differ in the block size, the checks, `content_size`, the short blocks, the end, the
+  trailer and the blocks (§1.8). Compare contents and not frames.
 
-`frame::compress` has the whole content. It writes `content_size` only if the content is longer than one block, and ends
+`frame::compress` has the whole content, so it never writes a short block. It writes `content_size` only if the content is longer than one block, and ends
 with the last block, never with an empty end behind a full block. Empty content is a header and an empty end. So content
 in one block takes 17 bytes more than the block, with checks and without a dictionary. Longer content takes 18 bytes more
 than its blocks, and 7 for each of them.
