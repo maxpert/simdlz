@@ -1,9 +1,12 @@
 //! No access outside the caller's buffers. The blocks and inputs end or start at unmapped memory
 //! ([`common::guarded`]), so a check that is missing in the encoder or the decoder ends the test with a
 //! signal (SIGSEGV or SIGBUS). The buffers in exactly sized heap allocations are for AddressSanitizer
-//! and Miri, which also watch the crate's own buffers. For Miri there are fewer cases:
+//! and Miri, which also watch the crate's own buffers. For Miri there are fewer cases, and the scalar
+//! code on ARM:
 //!
 //! cargo +nightly miri test -p simdlz --test bounds
+//! RUSTFLAGS="-C target-feature=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt" cargo +nightly miri test \
+//!     -p simdlz --test bounds --target x86_64-unknown-linux-gnu
 //!
 //! Seeds: `SIMDLZ_SEEDS` (default 300), `SIMDLZ_SEED` replays one.
 
@@ -20,6 +23,15 @@ use simdlz::{
     Dict, DictDecompressor, EncoderDict, Error, Isa,
 };
 
+/// What this CPU can run; under Miri the scalar code on ARM, and the others elsewhere.
+fn levels() -> Vec<Isa> {
+    let mut v = isas();
+    if cfg!(miri) {
+        v.retain(|&i| (i == Isa::Scalar) == cfg!(target_arch = "aarch64"));
+    }
+    v
+}
+
 /// Every context that decodes with one dictionary, on every instruction set.
 struct All(Vec<(Isa, Decompressor, DictDecompressor)>, Vec<u8>);
 
@@ -30,7 +42,7 @@ impl All {
             let plain = Decompressor::with_isa(isa).unwrap();
             (isa, plain, DictDecompressor::with_isa(&d, isa).unwrap())
         };
-        All(isas().into_iter().map(on).collect(), dict.to_vec())
+        All(levels().into_iter().map(on).collect(), dict.to_vec())
     }
 
     /// Decodes `block` at every edge, without a dictionary also into destinations that end at one.
@@ -70,7 +82,7 @@ fn more_wide_offsets_than_the_block_has() {
     for len in [20_000, 65_535] {
         let mut all = All::new(&random(1, len));
         for &n_ops in &ops {
-            for n_lit in 0..(2 * n_ops).min(if cfg!(miri) { 5 } else { 40 }) {
+            for n_lit in 0..(2 * n_ops).min(if cfg!(miri) { 2 } else { 40 }) {
                 let p = Parts {
                     narrow: false,
                     n_ops: n_ops as u16,
@@ -93,10 +105,16 @@ fn more_wide_offsets_than_the_block_has() {
 #[test]
 fn fewer_narrow_offsets_than_ops() {
     let mut all = All::new(&[]);
-    let (lit_step, max_repeats) = if cfg!(miri) { (3, 24) } else { (1, 70) };
-    for n_lit in (1..=16).step_by(lit_step) {
-        for n_off in 1..=3 {
-            for repeats in (0..=max_repeats).step_by(lit_step) {
+    let (n_offs, step, max_repeats) = if cfg!(miri) { (1, 10, 20) } else { (3, 1, 70) };
+    // With 7 literals, 15 bytes are left where 16 are read at once.
+    let n_lits: Vec<usize> = if cfg!(miri) {
+        vec![5, 7, 9]
+    } else {
+        (1..=16).collect()
+    };
+    for n_lit in n_lits {
+        for n_off in 1..=n_offs {
+            for repeats in (0..=max_repeats).step_by(step) {
                 let mut ops = vec![lits(&random(1, 16)), lits(&random(2, n_lit))];
                 ops.extend(vec![op(b"", 16, 16); n_off]);
                 ops.extend(vec![rep(16, 7); repeats]);
@@ -113,11 +131,11 @@ fn fewer_narrow_offsets_than_ops() {
 fn random_blocks() {
     let dictionary = random(1, 700);
     let mut contexts = [All::new(&[]), All::new(&dictionary)];
-    for seed in seeds(if cfg!(miri) { 10 } else { 300 }) {
+    for seed in seeds(if cfg!(miri) { 4 } else { 300 }) {
         let mut r = Rng::new(seed ^ 0xB0D5);
         let with = r.below(2) as usize;
         let dict = &[&[][..], &dictionary][with];
-        let (block, n) = if r.below(3) == 0 {
+        let (block, n) = if !cfg!(miri) && r.below(3) == 0 {
             overrun(&mut r)
         } else {
             let n = r.range(40, if cfg!(miri) { 400 } else { 9000 });
@@ -165,7 +183,7 @@ fn compress_a_match_at_the_end_of_the_input() {
                     let mut first = None;
                     for &edge in EDGES {
                         let src = Guarded::new(&data, edge);
-                        for isa in isas() {
+                        for isa in levels() {
                             let ctx = format!(
                                 "{len} B, {n_lit} literals, match of {m}, {isa:?}, {edge:?}, \
                                  dictionary {}",
