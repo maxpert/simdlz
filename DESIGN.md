@@ -410,5 +410,5 @@ The room after the output depends on the call:
 | Exact | Shorter destinations | Blocks of up to 4 KiB are decoded in the context's buffer and copied out. For longer ones, the same loop while there is room, then exact copies up to the end |
 
 On an Apple M3 Pro, for 4 KiB blocks, the exact form takes up to 1.3x the time of a padded slice, and
-`decompress_block_append` up to 1.2x, because of the zeros. A `DictDecompressor` bound to an empty dictionary uses the
+`decompress_block_append` up to 1.4x, because of the zeros. A `DictDecompressor` bound to an empty dictionary uses the
 padded or exact form, like a `Decompressor`.
