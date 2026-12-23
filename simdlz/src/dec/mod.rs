@@ -9,6 +9,11 @@
 //! Both are generic over the level's [`Simd`] primitives and compiled once per level, for 12-bit and
 //! for 16-bit offsets. A dictionary makes no difference to them: it is output that came before.
 //!
+//! The output may be memory that nothing has written, such as the spare capacity of a `Vec`. A copy of
+//! 32 bytes from a match closer than that also copies bytes which the block has not written yet. That
+//! is what [`Simd::copy32`] allows, and nothing else ever looks at bytes of the output: no branch,
+//! comparison or arithmetic depends on them. They are not in the result either. See [`ops`].
+//!
 //! Corrupt input is an error, never a panic or an access out of bounds. The loops only find out that
 //! a block is wrong; [`error_of`] then tells what is wrong with it.
 
@@ -62,8 +67,9 @@ struct Cursor {
 /// Returns whether the block is valid. If it is not, what `dst` holds is unspecified.
 ///
 /// # Safety
-/// `src` as [`kind`] accepts it, with `n_ops`; `cap >= n` writable and initialised bytes at `dst`,
-/// and before it, in the same allocation, the `dn` bytes of the dictionary.
+/// `src` as [`kind`] accepts it, with `n_ops`; `cap >= n` writable bytes at `dst`, which may be
+/// uninitialised, and before it, in the same allocation, the `dn` bytes of the dictionary. If this
+/// returns true, the first `n` bytes at `dst` are initialised.
 #[inline(always)]
 pub(crate) unsafe fn ops_wide<S: Simd>(
     src: &[u8],
@@ -135,10 +141,17 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
     // - Output: each op writes at most OP_ROOM bytes from d, which the loops check first.
     // - Matches: the offset is compared with the bytes before the match before the copy, so this
     //   reads from the floor on, and ends at most 32 bytes behind the start of the match, inside what
-    //   the op may write. All of that is initialised. An offset of 0, or one below the length of the
-    //   match, only gives wrong bytes. `bad` collects it.
+    //   the op may write. An offset of 0, or one below the length of the match, only gives wrong
+    //   bytes. `bad` collects it.
     // - That comparison is right because the subtraction does not wrap: if the output starts in the
     //   first 64 KiB of the address space, the loops are not used.
+    //
+    // Why dst[..n] is initialised in a valid block, whatever was there before: after each op, all bytes
+    // before d are. Its literals are bytes of the block. The bytes of its match come from before the
+    // match, since the offset is not less than the length, and so from the ops before it, its own
+    // literals or the dictionary. The copies are at least as long as the lengths by which d advances,
+    // and what they write past the new d, initialised or not, is overwritten: the next op writes from
+    // d on, and the last literals go up to n.
     //
     // SAFETY: caller contract, and the reasons above.
     unsafe {
@@ -378,8 +391,9 @@ fn error_of(src: &[u8], n_ops: usize, narrow: bool, dn: usize, n: usize) -> Erro
 /// of `dst` after an error, is unspecified. With `cap >= n + ZPAD` it is fastest.
 ///
 /// # Safety
-/// The level of `k` is available; `n` is in 1..=MAX_BLOCK_SIZE; `cap >= n` writable and initialised
-/// bytes at `dst`, and before it, in the same allocation, the `dn` bytes of the dictionary.
+/// The level of `k` is available; `n` is in 1..=MAX_BLOCK_SIZE; `cap >= n` writable bytes at `dst`,
+/// which may be uninitialised, and before it, in the same allocation, the `dn` bytes of the
+/// dictionary. On `Ok`, `dst[..n]` is initialised.
 #[inline(always)]
 pub(crate) unsafe fn decode(
     k: &'static Kernels,
@@ -412,6 +426,130 @@ pub(crate) unsafe fn decode(
                 Ok(())
             } else {
                 Err(error_of(src, n_ops, narrow, dn, n))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{Op, LITERALS, OPS};
+    use crate::Isa;
+
+    /// A block of literals, matches at `offset` and `tail` literals, and what it decodes to.
+    struct Case {
+        block: Vec<u8>,
+        out: Vec<u8>,
+    }
+
+    /// 16 literals, three matches of 16 bytes, so that the block gets smaller, then two ops of 3
+    /// literals and a match of `m` bytes at `offset`, then `tail` literals.
+    fn case(dict: &[u8], offset: usize, m: usize, tail: usize, narrow: bool) -> Case {
+        let token = |lits, m| {
+            let has = |op: &Op| op.offset_bytes() > 0 && (op.lits(), op.matched()) == (lits, m);
+            OPS.iter().position(has).unwrap() as u8
+        };
+        let mut next = 0u8;
+        let mut fresh = |k: usize| -> Vec<u8> {
+            let from = next;
+            next += k as u8;
+            (from..next).collect()
+        };
+        let (mut all, mut lits) = (dict.to_vec(), fresh(16));
+        all.extend_from_slice(&lits);
+        let (mut tokens, mut offsets) = (vec![LITERALS + 16], vec![]);
+        for (k, offset, m) in [
+            (0, 16, 16),
+            (0, 16, 16),
+            (0, 16, 16),
+            (3, offset, m),
+            (3, offset, m),
+        ] {
+            let l = fresh(k);
+            all.extend_from_slice(&l);
+            lits.extend(l);
+            let from = all.len() - offset;
+            all.extend_from_within(from..from + m);
+            tokens.push(token(k, m));
+            offsets.push(offset);
+        }
+        let l = fresh(tail);
+        all.extend_from_slice(&l);
+        lits.extend(l);
+
+        let mut stored = Vec::new();
+        for pair in offsets.chunks(2).rev() {
+            match *pair {
+                [a, b] if narrow => stored.extend(&((a << 12 | b) as u32).to_le_bytes()[..3]),
+                [a] if narrow => stored.extend(((a << 4) as u16).to_le_bytes()),
+                _ => pair
+                    .iter()
+                    .rev()
+                    .for_each(|&o| stored.extend((o as u16).to_le_bytes())),
+            }
+        }
+        let header = tokens.len() as u16 | (narrow as u16) << 15;
+        Case {
+            block: [&header.to_le_bytes()[..], &lits, &stored, &tokens].concat(),
+            out: all.split_off(dict.len()),
+        }
+    }
+
+    /// Matches closer than the 32 bytes of a copy, which end at every distance from the end of the
+    /// output, into memory that holds nothing yet and into memory with something else in it, with
+    /// and without room behind the output. Under Miri this finds bytes of the output that were not
+    /// written or are copies of such bytes; without it, the two fillings do.
+    #[test]
+    fn decodes_into_uninitialised_memory() {
+        let dictionary: Vec<u8> = (100..140).collect();
+        for isa in [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2] {
+            let Ok(k) = Kernels::for_isa(isa) else {
+                continue;
+            };
+            for (dict, narrow) in [(&[][..], true), (&[][..], false), (&dictionary[..], false)] {
+                if cfg!(miri) && isa == Isa::Neon && narrow {
+                    continue; // Miri does not have the instructions that unpack 12-bit offsets.
+                }
+                for (offset, m) in [(5, 5), (6, 5), (15, 14), (17, 17), (31, 5), (31, 20)] {
+                    for tail in 0..=OP_ROOM + 2 {
+                        let c = case(dict, offset, m, tail, narrow);
+                        let (dn, n) = (dict.len(), c.out.len());
+                        assert!(c.block.len() < n);
+                        for (room, fill) in [
+                            (0, None),
+                            (OP_ROOM, None),
+                            (ZPAD, None),
+                            (0, Some(0)),
+                            (0, Some(0xFF)),
+                            (ZPAD, Some(0)),
+                            (ZPAD, Some(0xFF)),
+                        ] {
+                            if cfg!(miri) && fill.is_some() {
+                                continue;
+                            }
+                            let mut buf = Box::<[u8]>::new_uninit_slice(dn + n + room);
+                            for (b, &d) in buf.iter_mut().zip(dict) {
+                                b.write(d);
+                            }
+                            if let Some(x) = fill {
+                                buf[dn..].fill(MaybeUninit::new(x));
+                            }
+                            let p = buf.as_mut_ptr().cast::<u8>();
+                            // SAFETY: the level is available; behind the dictionary there are n + room
+                            // bytes. After Ok, the first n of them are initialised.
+                            let got = unsafe {
+                                let r = decode(k, &c.block, p.add(dn), dn, n, n + room);
+                                r.map(|()| core::slice::from_raw_parts(p.add(dn), n))
+                            };
+                            assert_eq!(
+                                got,
+                                Ok(&c.out[..]),
+                                "{isa:?} narrow {narrow} {offset} {m} {tail} {room} {fill:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

@@ -17,21 +17,7 @@ mod e {
 pub(crate) static KERNELS: Kernels = kernels_of!(Isa::Neon, e);
 
 impl Simd for Neon {
-    #[inline(always)]
-    unsafe fn copy16(d: *mut u8, s: *const u8) {
-        // SAFETY: caller guarantees 16 readable bytes at s, 16 writable at d.
-        unsafe { vst1q_u8(d, vld1q_u8(s)) }
-    }
-    #[inline(always)]
-    unsafe fn copy32(d: *mut u8, s: *const u8) {
-        // SAFETY: caller guarantees 32 readable bytes at s, 32 writable at d; both loads first.
-        unsafe {
-            let a = vld1q_u8(s);
-            let b = vld1q_u8(s.add(16));
-            vst1q_u8(d, a);
-            vst1q_u8(d.add(16), b);
-        }
-    }
+    type Block = uint8x16_t;
     #[inline(always)]
     unsafe fn offsets12(end: *const u8, first: *const u8, n: usize, out: *mut u16) {
         let (mut end, mut out, mut left) = (end, out, n);

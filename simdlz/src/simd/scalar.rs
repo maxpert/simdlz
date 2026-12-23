@@ -14,23 +14,7 @@ mod e {
 pub(crate) static KERNELS: Kernels = kernels_of!(Isa::Scalar, e);
 
 impl Simd for Scalar {
-    #[inline(always)]
-    unsafe fn copy16(d: *mut u8, s: *const u8) {
-        // SAFETY: caller guarantees 16 readable bytes at s and 16 writable at d; the load
-        // completes before the store, so overlap behaves like a vector load/store.
-        unsafe {
-            let t = core::ptr::read_unaligned(s as *const [u8; 16]);
-            core::ptr::write_unaligned(d as *mut [u8; 16], t);
-        }
-    }
-    #[inline(always)]
-    unsafe fn copy32(d: *mut u8, s: *const u8) {
-        // SAFETY: as copy16, 32 bytes.
-        unsafe {
-            let t = core::ptr::read_unaligned(s as *const [u8; 32]);
-            core::ptr::write_unaligned(d as *mut [u8; 32], t);
-        }
-    }
+    type Block = u128;
     #[inline(always)]
     unsafe fn offsets12(end: *const u8, first: *const u8, n: usize, out: *mut u16) {
         // SAFETY: forwarded caller contract.
@@ -55,16 +39,7 @@ pub(crate) static KERNELS_W32: Kernels = kernels_of!(Isa::Scalar, w32);
 
 #[cfg(simdlz_internal)]
 impl Simd for ScalarW32 {
-    #[inline(always)]
-    unsafe fn copy16(d: *mut u8, s: *const u8) {
-        // SAFETY: forwarded.
-        unsafe { Scalar::copy16(d, s) }
-    }
-    #[inline(always)]
-    unsafe fn copy32(d: *mut u8, s: *const u8) {
-        // SAFETY: forwarded.
-        unsafe { Scalar::copy32(d, s) }
-    }
+    type Block = u128;
     #[inline(always)]
     unsafe fn offsets12(end: *const u8, first: *const u8, n: usize, out: *mut u16) {
         let (mut end, mut out, mut left) = (end, out, n);

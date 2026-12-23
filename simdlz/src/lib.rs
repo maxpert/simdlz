@@ -741,14 +741,21 @@ impl Decompressor {
     ) -> Result<(), Error> {
         check_raw_len(raw_len)?;
         let len = out.len();
-        // The decoder also reads bytes that the block has not written yet, so they have to be
-        // initialised. It replaces them all.
-        out.resize(len + raw_len + ZPAD, 0);
-        let dst = &mut out[len..];
-        // SAFETY: the table's level is available; dst has raw_len + ZPAD bytes; no dictionary.
-        let r = unsafe { dec::decode(self.k, src, dst.as_mut_ptr(), 0, raw_len, dst.len()) };
-        out.truncate(if r.is_ok() { len + raw_len } else { len });
-        r
+        if src.len() == raw_len {
+            // A raw block needs no working room.
+            out.extend_from_slice(src);
+            return Ok(());
+        }
+        out.reserve(raw_len + ZPAD);
+        // SAFETY: the table's level is available; the spare capacity has raw_len + ZPAD bytes, which
+        // may be uninitialised; no dictionary. After an error the length stays. On Ok, the decoder
+        // has written the first raw_len bytes, with initialised ones.
+        unsafe {
+            let dst = out.as_mut_ptr().add(len);
+            dec::decode(self.k, src, dst, 0, raw_len, raw_len + ZPAD)?;
+            out.set_len(len + raw_len);
+        }
+        Ok(())
     }
     /// Turns this decompressor into one for blocks compressed with `dict`. It keeps the instruction
     /// set, and copies the dictionary.

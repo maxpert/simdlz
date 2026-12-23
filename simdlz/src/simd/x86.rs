@@ -1,11 +1,11 @@
 //! x86-64 primitives: SSE4.2 (x86-64-v2) and AVX2 (x86-64-v3).
 //!
-//! The SSE4.2 level uses SSE2 moves, SSSE3 `pshufb` and SSE4.1 `pblendw`. AVX2 copies 32 bytes in one
-//! piece; the rest is the SSE4.2 code (VEX-encoded inside the AVX2 entry points).
+//! The SSE4.2 level uses SSSE3 `pshufb` and SSE4.1 `pblendw`. The AVX2 level is the same code, VEX-encoded
+//! inside its entry points, where the copies of 32 bytes are done in one piece.
 
 use core::arch::x86_64::*;
 
-use super::{kernels_of, offsets12_by_two, Kernels, Simd};
+use super::{kernels_of, load, offsets12_by_two, store, Kernels, Simd};
 use crate::Isa;
 
 pub(crate) fn has_sse42() -> bool {
@@ -38,21 +38,7 @@ pub(crate) static SSE42: Kernels = kernels_of!(Isa::Sse42, sse42);
 pub(crate) static AVX2: Kernels = kernels_of!(Isa::Avx2, avx2);
 
 impl Simd for Sse42 {
-    #[inline(always)]
-    unsafe fn copy16(d: *mut u8, s: *const u8) {
-        // SAFETY: caller guarantees 16 readable bytes at s, 16 writable at d.
-        unsafe { _mm_storeu_si128(d.cast(), _mm_loadu_si128(s.cast())) }
-    }
-    #[inline(always)]
-    unsafe fn copy32(d: *mut u8, s: *const u8) {
-        // SAFETY: caller guarantees 32 readable at s, 32 writable at d; both loads first.
-        unsafe {
-            let a = _mm_loadu_si128(s.cast());
-            let b = _mm_loadu_si128(s.add(16).cast());
-            _mm_storeu_si128(d.cast(), a);
-            _mm_storeu_si128(d.add(16).cast(), b);
-        }
-    }
+    type Block = __m128i;
     #[inline(always)]
     unsafe fn offsets12(end: *const u8, first: *const u8, n: usize, out: *mut u16) {
         let (mut end, mut out, mut left) = (end, out, n);
@@ -76,15 +62,11 @@ impl Simd for Sse42 {
 }
 
 impl Simd for Avx2 {
-    #[inline(always)]
-    unsafe fn copy16(d: *mut u8, s: *const u8) {
-        // SAFETY: as Sse42.
-        unsafe { <Sse42 as Simd>::copy16(d, s) }
-    }
+    type Block = __m128i;
     #[inline(always)]
     unsafe fn copy32(d: *mut u8, s: *const u8) {
-        // SAFETY: caller guarantees 32 readable at s, 32 writable at d; one load then one store.
-        unsafe { _mm256_storeu_si256(d.cast(), _mm256_loadu_si256(s.cast())) }
+        // SAFETY: caller guarantees 32 readable bytes at s, 32 writable at d; one load then one store.
+        unsafe { store(d, load::<__m256i>(s)) }
     }
     #[inline(always)]
     unsafe fn offsets12(end: *const u8, first: *const u8, n: usize, out: *mut u16) {

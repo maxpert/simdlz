@@ -11,6 +11,8 @@
 //! (including the error on corrupt input) equal the scalar level's. The scalar implementation
 //! of each primitive defines its semantics.
 
+use core::mem::MaybeUninit;
+
 use crate::enc::{EncScratch, IndexRef};
 use crate::{Error, Isa};
 
@@ -105,10 +107,27 @@ pub(crate) fn is_available(isa: Isa) -> bool {
 /// # Safety
 /// Callers guarantee the pointer ranges each method documents are valid.
 pub(crate) trait Simd: Copy + 'static {
-    /// Loads 16 bytes from `s`, then stores them at `d` (ranges may overlap).
-    unsafe fn copy16(d: *mut u8, s: *const u8);
-    /// Loads 32 bytes from `s`, then stores them at `d` (all loads before any store).
-    unsafe fn copy32(d: *mut u8, s: *const u8);
+    /// 16 bytes as the level holds them in a register. With an array, a copy may be compiled to one by
+    /// way of the stack.
+    type Block: Copy;
+    /// Loads 16 bytes from `s`, then stores them at `d` (ranges may overlap). The bytes may be
+    /// uninitialised; the copies then are too.
+    #[inline(always)]
+    unsafe fn copy16(d: *mut u8, s: *const u8) {
+        // SAFETY: caller guarantees 16 readable bytes at s, 16 writable at d.
+        unsafe { store(d, load::<Self::Block>(s)) }
+    }
+    /// Loads 32 bytes from `s`, then stores them at `d` (all loads before any store). The bytes may
+    /// be uninitialised; the copies then are too.
+    #[inline(always)]
+    unsafe fn copy32(d: *mut u8, s: *const u8) {
+        // SAFETY: caller guarantees 32 readable bytes at s, 32 writable at d; both loads first.
+        unsafe {
+            let (a, b) = (load::<Self::Block>(s), load::<Self::Block>(s.add(16)));
+            store(d, a);
+            store(d.add(16), b);
+        }
+    }
     /// Reads `n` offsets of 12 bits, stored downwards from `end`, and writes them as u16, downwards
     /// from `out` as well: offset `i` at `out - 1 - i`.
     ///
@@ -116,6 +135,27 @@ pub(crate) trait Simd: Copy + 'static {
     /// `first`, or in the 3 bytes from there on, may come out as 0. Writes up to
     /// [`OFFSETS_OVERRUN`] more values below the last one.
     unsafe fn offsets12(end: *const u8, first: *const u8, n: usize, out: *mut u16);
+}
+
+/// Loads a `T` whose bytes may be uninitialised. The type is what allows that: a `MaybeUninit` may
+/// hold such bytes, an integer or a vector register type (`uint8x16_t`, `__m128i`) may not.
+///
+/// # Safety
+/// `size_of::<T>()` readable bytes at `s`.
+#[inline(always)]
+pub(crate) unsafe fn load<T>(s: *const u8) -> MaybeUninit<T> {
+    // SAFETY: caller contract; any bytes are a valid MaybeUninit.
+    unsafe { s.cast::<MaybeUninit<T>>().read_unaligned() }
+}
+
+/// Stores what [`load`] has loaded.
+///
+/// # Safety
+/// `size_of::<T>()` writable bytes at `d`.
+#[inline(always)]
+pub(crate) unsafe fn store<T>(d: *mut u8, v: MaybeUninit<T>) {
+    // SAFETY: caller contract.
+    unsafe { d.cast::<MaybeUninit<T>>().write_unaligned(v) }
 }
 
 /// How many values [`Simd::offsets12`] may write below the last one.
