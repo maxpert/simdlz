@@ -20,38 +20,29 @@ The format is its own: `simdlz` can't read or write LZ4 or zstd data. If size ma
 
 ## Benchmarks
 
-4 KiB blocks on one thread, on an Apple M3 Pro (NEON) and an Intel i7-3667U, a 2012 laptop CPU (SSE4.2). Speeds are in
-MB/s. Each figure is the geometric mean over six data sets: five files from the
-[Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) and JSON from
-[GH Archive](https://www.gharchive.org/).
+Geometric mean over 13 files: the 12 of the [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) and
+JSON from [GH Archive](https://www.gharchive.org/), in 4 KiB blocks on one core of an Apple M3 Pro:
 
-Without a dictionary:
+| Compressor | Ratio | Compression | Decompression |
+|---|---:|---:|---:|
+| **simdlz** | **1.67** | **1,313 MB/s** | **13,953 MB/s** |
+| LZ4 1.10 -1 | 1.62 | 904 MB/s | 5,015 MB/s |
+| ZXC 1.1 -3 | 1.49 | 818 MB/s | 12,431 MB/s |
+| zstd 1.6 -1 | 2.18 | 398 MB/s | 954 MB/s |
 
-| Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
-|---|---:|---:|---:|---:|---:|
-| **simdlz** | **51.5%** | **1,162** | **12,723** | **493** | **2,900** |
-| LZ4 1.10 -1 | 53.2% | 904 | 4,952 | 451 | 2,694 |
-| ZXC 1.1 -3 | 58.9% | 778 | 11,262 | 323 | 3,654 |
-| zstd 1.6 -1 | 38.6% | 436 | 1,048 | 172 | 462 |
+With a 64 KiB dictionary, which is not counted in the ratio:
 
-With a 64 KiB dictionary, not counted in the size:
+| Compressor | Ratio | Compression | Decompression |
+|---|---:|---:|---:|
+| **simdlz** | **2.01** | **1,082 MB/s** | **13,658 MB/s** |
+| LZ4 1.10 -1 | 1.94 | 893 MB/s | 5,604 MB/s |
+| ZXC 1.1 -3 | 2.01 | 177 MB/s | 8,088 MB/s |
+| zstd 1.6 -1 | 2.52 | 399 MB/s | 1,310 MB/s |
 
-| Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
-|---|---:|---:|---:|---:|---:|
-| **simdlz** | **37.2%** | **1,034** | **13,138** | **431** | **3,148** |
-| LZ4 1.10 -1 | 39.5% | 876 | 5,320 | 392 | 2,970 |
-| ZXC 1.1 -3 | 39.0% | 212 | 8,238 | 86 | 2,610 |
-| zstd 1.6 -1 | 29.1% | 482 | 1,615 | 188 | 720 |
-
-- At every block size tested (1 to 64 KiB), `simdlz` is on average faster than LZ4 and its output is smaller. Some leads
-  are 3% or less: in size, and in speed on the Intel CPU.
-- LZ4 wins on [some files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#single-files): by up to
-  12% in compression speed, 21% in decompression speed and 5% in size.
-- In these tables, zstd makes the smallest blocks, and without a dictionary ZXC decompresses faster on the Intel CPU.
-- Blocks are read in file order.
-  [Random access](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#random-order-and-buffers-of-the-exact-size)
-  is slower, and the lead over LZ4 is smaller. AVX2 speed has not been measured.
-- Method, other block sizes and each data set: [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md)
+Results depend on the data and the CPU. The blocks are read in file order; in random order, decompression is slower. On
+the Intel CPU we tested, the lead over LZ4 is smaller, and ZXC decompresses faster without a dictionary. See
+[BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md) for Intel, random order, other block
+sizes and each file.
 
 ## Installation
 

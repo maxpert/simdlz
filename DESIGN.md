@@ -121,7 +121,7 @@ tests of damaged blocks and of single ops also run with AddressSanitizer, and a 
 **What SIMD contributes.** The decoder copies 16 and 32 bytes at a time, and the vector levels also unpack eight 12-bit
 offsets with one shuffle. The scalar code makes the same copies in pieces of 8 bytes. Compression has no vector code
 other than copies. The table gives the speed of the NEON level relative to the scalar code on an Apple M3 Pro, for
-4 KiB blocks of the first six data sets (§4). There is no such measurement for SSE4.2 or AVX2.
+4 KiB blocks of the first six files of the benchmark (§4). There is no such measurement for SSE4.2 or AVX2.
 
 | | Compression | Decompression |
 |---|---|---|
@@ -175,7 +175,7 @@ format stores one, derived from a hash of the bytes.
 
 **Training.** The trainer splits the samples into segments and selects those with the most frequently repeated byte
 sequences. By default, segments are 1,024 bytes long, sequences are 7 bytes long, and every second position is
-counted; `TrainParams` changes these values. On the first six data sets of the benchmark, with 4 KiB blocks and indexes
+counted; `TrainParams` changes these values. On the first six files of the benchmark, with 4 KiB blocks and indexes
 from `EncoderDict::new`, the compressed size is within 0.3% of that with a dictionary from zstd's builder. Training takes
 about an eighth of the time: 14 ms instead of 114 ms for 4 MiB of samples, on an Apple M3 Pro.
 
@@ -352,6 +352,6 @@ bytes come from output that is complete, and each op writes all of its bytes, ov
 length of the `Vec` changes only when the whole block has been decoded and checked. A block that is stored uncompressed is
 copied directly.
 
-On an Apple M3 Pro, for 4 KiB blocks of the first six data sets, `decompress_block_append` is as fast as a padded slice.
-The exact form is slower: see [BENCHMARKS.md](BENCHMARKS.md#random-order-and-buffers-of-the-exact-size). A
+On an Apple M3 Pro, for 4 KiB blocks of the first six files of the benchmark, `decompress_block_append` is as fast as a
+padded slice. The exact form is slower: see [BENCHMARKS.md](BENCHMARKS.md#random-order-and-buffers-of-the-exact-size). A
 `DictDecompressor` bound to an empty dictionary uses the padded or exact form, like a `Decompressor`.
