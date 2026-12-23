@@ -157,7 +157,7 @@ fn damaged_blobs_are_errors() {
             extra.len()
         );
     }
-    // Every single-byte change (magic, version, level, dictionary, index, checksum).
+    // Every single-byte change (magic, version, dictionary, indexes, checksum).
     let mut r = Rng::new(0xB10B);
     for i in 0..blob.len() {
         let mut b = blob.clone();

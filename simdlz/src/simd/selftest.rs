@@ -1,7 +1,7 @@
 //! Primitive-level differential test: every [`Simd`] method of a level against [`Scalar`] on
-//! random and edge inputs (all mismatch positions, every overlap offset and length, groups with
-//! every pattern of extras, every RLE prefilter length up to 300). Runs inside the level's entry
-//! point so it executes that level's instructions.
+//! random and edge inputs (every overlap offset and length, groups with every pattern of extras,
+//! every RLE prefilter length up to 300). Runs inside the level's entry point so it executes that
+//! level's instructions.
 
 use super::scalar::Scalar;
 use super::{GroupLengths, Simd};
@@ -20,28 +20,6 @@ impl Rng {
 pub(crate) unsafe fn run<S: Simd>() -> Result<u64, String> {
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     let mut cases = 0u64;
-    let w = S::CMP_W;
-    // mismatch_w: equal blocks with one difference at each position, plus all-equal
-    for _ in 0..64 {
-        let a: Vec<u8> = (0..64).map(|_| rng.next() as u8).collect();
-        for pos in 0..=w {
-            let mut b = a.clone();
-            if pos < w {
-                b[pos] ^= 1 << (rng.next() % 8);
-            }
-            // a second, later difference must not matter
-            if pos + 1 < w {
-                b[w - 1] ^= 0x80;
-            }
-            // SAFETY: 64-byte buffers >= CMP_W.
-            let x = unsafe { S::mismatch_w(a.as_ptr(), b.as_ptr()) };
-            let y = (0..w).find(|&i| a[i] != b[i]).unwrap_or(w);
-            if x != y {
-                return Err(format!("mismatch_w pos {pos}: {x} != {y}"));
-            }
-            cases += 1;
-        }
-    }
     // copy16 / copy32 / fill16, overlapping too
     for _ in 0..256 {
         let src: Vec<u8> = (0..128).map(|_| rng.next() as u8).collect();

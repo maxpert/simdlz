@@ -1,13 +1,13 @@
 //! Instruction-set levels and the private kernel tables.
 //!
-//! The codec's leaf operations (a 16-byte compare, a 32-byte copy) run once per sequence, so a
+//! The codec's leaf operations (a 16-byte store, a 32-byte copy) run once per sequence, so a
 //! call per leaf would cost more than the leaf. The tables therefore hold whole-block entry
-//! points (`encode`, the decode entries, the replay index build, the self-test): each is one
+//! points (the encode and decode entries, the self-test): each is one
 //! function per level, compiled with that level's `#[target_feature]`s, in which the generic,
 //! plain-Rust codec body (`enc`, `dec`) is monomorphised over the level's [`Simd`] primitives
 //! and inlined. The primitives are the only SIMD code.
 //!
-//! Every level produces identical bytes: encoder output, index tables and decoder results
+//! Every level produces identical bytes: encoder output and decoder results
 //! (including the error on corrupt input) equal the scalar level's. The scalar implementation
 //! of each primitive defines its semantics.
 
@@ -35,7 +35,7 @@ pub(crate) struct Kernels {
     pub(crate) isa: Isa,
     /// Encodes a block without a dictionary into `dst` (`cap` bytes); see `enc::encode_plain`.
     pub(crate) encode_plain: EncodePlainFn,
-    /// Encodes a block with a dictionary; see `enc::encode_dict` and `enc::encode_dict_large`.
+    /// Encodes a block with a dictionary; see `enc::encode_dict`.
     pub(crate) encode_dict: EncodeDictFn,
     /// Decodes a block without a dictionary; see `dec::plain_impl`.
     pub(crate) dec_plain: PlainFn,
@@ -43,8 +43,6 @@ pub(crate) struct Kernels {
     pub(crate) dec_own_into: OwnIntoFn,
     /// Decodes into a `[dictionary | block | tail]` buffer and leaves the block there.
     pub(crate) dec_own_ref: OwnRefFn,
-    /// The replay-built dictionary index (`dict.rs`).
-    pub(crate) build_replay: unsafe fn(&[u8], &[u8]) -> Vec<u32>,
     /// The primitive self-test (`--cfg simdlz_internal`).
     #[cfg(simdlz_internal)]
     pub(crate) selftest: unsafe fn() -> Result<u64, String>,
@@ -94,7 +92,7 @@ impl Kernels {
     }
 
     /// Test-only table: scalar primitives driven through the AVX2 level's control flow
-    /// (32-byte compare width, 32-then-16 RLE prefilter chunks). Reports `Isa::Scalar`.
+    /// (32-then-16 RLE prefilter chunks, `DEC_OFF_LOADS`). Reports `Isa::Scalar`.
     #[cfg(simdlz_internal)]
     pub(crate) fn scalar_w32() -> &'static Kernels {
         &scalar::KERNELS_W32
@@ -121,15 +119,10 @@ pub(crate) fn is_available(isa: Isa) -> bool {
 /// # Safety
 /// Callers guarantee the pointer ranges each method documents are valid.
 pub(crate) trait Simd: Copy + 'static {
-    /// Width of [`Simd::mismatch_w`]: 16, or 32 for AVX2.
-    const CMP_W: usize;
     /// The dictionary decode loop (x86 tuning; the aarch64 levels and x86 scalar keep the default):
     /// each sequence of a group loads its own offset instead of extracting it from a word that
     /// holds all four, which then does not take up a register. Same bytes read, same checks.
     const DEC_OFF_LOADS: bool = false;
-    /// Index of the first `i < CMP_W` with `a[i] != b[i]`, or `CMP_W` if all equal.
-    /// Reads `CMP_W` bytes from each.
-    unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize;
     /// Loads 16 bytes from `s`, then stores them at `d` (ranges may overlap).
     unsafe fn copy16(d: *mut u8, s: *const u8);
     /// Loads 32 bytes from `s`, then stores them at `d` (all loads before any store).
@@ -303,22 +296,12 @@ macro_rules! level_entries {
             // SAFETY: forwarded caller contract.
             unsafe { $crate::enc::encode_dict::<$S, BITS>(e, src, ix, dst, cap) }
         }
-        #[inline(never)]
-        $(#[target_feature(enable = $feat)])?
-        unsafe fn dict_large_loop(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
-            // SAFETY: forwarded caller contract.
-            unsafe { $crate::enc::encode_dict_large::<$S>(e, src, ix, dst, cap) }
-        }
         pub(crate) unsafe fn encode_dict(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
-            // SAFETY: as encode_plain; the caller allocated the index copy for a large block.
+            // SAFETY: forwarded caller contract; the table size is that of the block.
             unsafe {
-                if src.len() > $crate::enc::DICT_TWO_TABLES_MAX {
-                    return dict_large_loop(e, src, ix, dst, cap);
-                }
-                match $crate::enc::table_bits(src.len()) {
-                    $crate::enc::BITS_1K => dict_loop::<{ $crate::enc::BITS_1K }>(e, src, ix, dst, cap),
-                    $crate::enc::BITS_4K => dict_loop::<{ $crate::enc::BITS_4K }>(e, src, ix, dst, cap),
-                    _ => dict_loop::<{ $crate::enc::BITS_64K }>(e, src, ix, dst, cap),
+                match $crate::enc::dict_table_bits(src.len()) {
+                    $crate::enc::IX_SMALL_BITS => dict_loop::<{ $crate::enc::IX_SMALL_BITS }>(e, src, ix, dst, cap),
+                    _ => dict_loop::<{ $crate::enc::IX_LARGE_BITS }>(e, src, ix, dst, cap),
                 }
             }
         }
@@ -349,11 +332,6 @@ macro_rules! level_entries {
             // SAFETY: forwarded caller contract.
             unsafe { $crate::dec::seqs_dict::<$S, W>(s, dst, dn, n) }
         }
-        $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn build_replay(dict: &[u8], prefix: &[u8]) -> Vec<u32> {
-            // SAFETY: forwarded caller contract.
-            unsafe { $crate::dict::replay_impl::<$S>(dict, prefix) }
-        }
         #[cfg(simdlz_internal)]
         $(#[target_feature(enable = $feat)])?
         pub(crate) unsafe fn selftest() -> Result<u64, String> {
@@ -374,7 +352,6 @@ macro_rules! kernels_of {
             dec_plain: $m::dec_plain,
             dec_own_into: $m::dec_own_into,
             dec_own_ref: $m::dec_own_ref,
-            build_replay: $m::build_replay,
             #[cfg(simdlz_internal)]
             selftest: $m::selftest,
         }

@@ -1,26 +1,25 @@
-//! The encoder: greedy LZ77 parse over an in-block hash table and, with a dictionary, a shared
-//! read-only index of it, emitting block v1.
+//! The encoder: greedy LZ77 parse with one hash table, emitting block v1.
 //!
-//! Plain Rust, generic over the level's [`Simd`] primitives, which are used in exactly three
-//! places: `common` (match length: `mismatch_w`), `put_seq` (literals: `copy16`) and the RLE
-//! prefilter (`run4_count`). Everything else (hashing, probing, parsing, varints, the block
-//! assembly, RLE encoding) is shared scalar code, so every level writes the same bytes.
+//! Plain Rust, generic over the level's [`Simd`] primitives, which are used in exactly two places:
+//! `put_seq` (literals: `copy16`) and the RLE prefilter (`run4_count`). Everything else (hashing,
+//! probing, match lengths, varints, the block assembly, RLE encoding) is shared scalar code, so every
+//! level writes the same bytes.
 //!
-//! There are three loops, all with minimum match 5 and candidates at any distance from 1:
+//! There are two loops, both with one lookup at each position, minimum match 5 and candidates at any
+//! distance from 1:
 //!
-//! - [`encode_plain`], without a dictionary: a table holds the last position in the block per hash
+//! - [`encode_plain`], without a dictionary: the table holds the last position in the block per hash
 //!   of 5 bytes. It is cleared for each block; its size depends on the block's ([`table_bits`]).
-//! - [`encode_dict`], for blocks of up to [`DICT_TWO_TABLES_MAX`] bytes with a dictionary: the same
-//!   table, and the dictionary's index of 2^14 slots (u16 tag + u16 position each) by a hash of 6
-//!   bytes. The two hashes share one multiply. The longer candidate wins.
-//! - [`encode_dict_large`], for longer ones: one table, which starts as a copy of the index and
-//!   takes the positions in the block as well.
+//! - [`encode_dict`], with a dictionary: the block is copied directly behind the dictionary, and both
+//!   are searched as one input (the window). The table starts as a copy of the dictionary's index, by
+//!   a hash of 6 bytes, and takes the positions in the block as well.
 //!
 //! After every four misses in a row the step grows by a fraction of the distance since the last
 //! match.
 
 use core::hint::cold_path;
 use core::ptr;
+use std::sync::Arc;
 
 use crate::format::{
     check_byte, offset_bits, offsets_len, RAW_HEADER, RLE_HEADER, SEQ_HEADER, TAG, TAG_RLE, W12,
@@ -31,31 +30,25 @@ use crate::{Error, MAX_BLOCK_SIZE};
 
 /// Minimum match length.
 const MM: usize = 5;
-/// Zero bytes after the dictionary bytes in an index's copy (match extension reads).
-pub(crate) const DPAD: usize = 64;
-const MAX_OFF: usize = 65535;
 const P64: u64 = 0x9E37_79B1_85EB_CA87;
 /// Log2 of the in-block table's entries, for blocks of up to 1 KiB, up to 4 KiB, and longer.
 pub(crate) const BITS_1K: u32 = 10;
 pub(crate) const BITS_4K: u32 = 12;
 pub(crate) const BITS_64K: u32 = 13;
-/// After four misses the step grows by the distance since the last match, shifted right by this,
-/// in the loops with one lookup at each position ([`encode_plain`], [`encode_dict_large`]).
-const SKIP_ONE_TABLE: u32 = 5;
-/// The same for the loop with two lookups ([`encode_dict`]), which skips later: its blocks are
-/// short, and a match in the dictionary is likely further on.
-const SKIP_TWO_TABLES: u32 = 6;
+/// After four misses the step grows by the distance since the last match, shifted right by this.
+const SKIP: u32 = 5;
 /// Blocks shorter than this are not searched for matches.
 const MIN_SEARCH: usize = 16;
-/// Dictionary index: 6-byte hash, 2^14 slots of 4 B (u16 tag << 16 | u16 position).
+/// The hash of a dictionary's index: of 6 bytes ([`hmul`]).
 pub(crate) const IX_HSH: u32 = 64 - 8 * 6;
-pub(crate) const IX_BITS: u32 = 14;
-pub(crate) const IX_SLOTS: usize = 1 << IX_BITS;
-/// Blocks of up to this many bytes are searched with the dictionary's index next to the in-block
-/// table; longer ones with a working copy of the index alone. The copy costs 64 KiB of writes per
-/// block, and one lookup per position instead of two pays for that only in a large block. The part
-/// of the dictionary in reach also shrinks along the block, so the second lookup finds less there.
-pub(crate) const DICT_TWO_TABLES_MAX: usize = 16 * 1024;
+/// Log2 of the slots of a dictionary's two indexes, for blocks shorter than [`IX_LARGE_MIN`] bytes
+/// and for the others. The index is copied for every block, so short blocks use a small one.
+pub(crate) const IX_SMALL_BITS: u32 = 13;
+pub(crate) const IX_LARGE_BITS: u32 = 14;
+const IX_LARGE_MIN: usize = 16 * 1024;
+/// A block is stored raw unless it saves more than its length shifted right by this: a smaller
+/// saving is not worth decoding.
+const MIN_SAVING_SHIFT: u32 = 6;
 /// Encoder working room past `raw_len` in the parse buffer (literal over-copies and the header).
 pub(crate) const ENC_ROOM: usize = 128;
 /// A destination of at least `raw_len + DIRECT_ROOM` bytes is the parse buffer itself (the
@@ -70,6 +63,16 @@ pub(crate) const fn table_bits(len: usize) -> u32 {
         0..=1024 => BITS_1K,
         1025..=4096 => BITS_4K,
         _ => BITS_64K,
+    }
+}
+
+/// Log2 of the table's entries for a block of `len` bytes with a dictionary.
+#[inline(always)]
+pub(crate) const fn dict_table_bits(len: usize) -> u32 {
+    if len < IX_LARGE_MIN {
+        IX_SMALL_BITS
+    } else {
+        IX_LARGE_BITS
     }
 }
 
@@ -90,45 +93,28 @@ unsafe fn rd64(p: *const u8) -> u64 {
     u64::from_le(unsafe { ptr::read_unaligned(p as *const u64) })
 }
 
-/// Common prefix of a and b, at most `lim` bytes, reading at most `room` bytes from each
-/// (room >= lim, or the byte loop's reads up to lim are valid). Scalar 8-byte head, then
-/// `S::CMP_W`-byte SIMD compares, then 8-byte and byte tails. Result = min(lim, first mismatch)
-/// on every level.
+/// Common prefix of a and b, at most `lim` bytes, all of which are readable. Eight bytes at a time:
+/// most matches are short, and a vector compare takes longer to tell where they end.
 #[inline(always)]
-pub(crate) unsafe fn common<S: Simd>(a: *const u8, b: *const u8, lim: usize, room: usize) -> usize {
-    // SAFETY: (whole body) every read is below `room` from a and b, or below `lim` in the byte
-    // loop (caller contract).
+pub(crate) unsafe fn common(a: *const u8, b: *const u8, lim: usize) -> usize {
+    // SAFETY: every read is below `lim` from a and b (caller contract).
     unsafe {
         let mut k = 0usize;
-        if room >= 8 {
+        // The first eight apart from the loop: many matches end there, and a branch of its own took
+        // fewer cycles.
+        if lim >= 8 {
             let x = rd64(a) ^ rd64(b);
             if x != 0 {
-                return ((x.trailing_zeros() >> 3) as usize).min(lim);
+                return (x.trailing_zeros() >> 3) as usize;
             }
             k = 8;
-            if k >= lim {
-                return lim;
-            }
         }
-        while k + S::CMP_W <= room {
-            let m = S::mismatch_w(a.add(k), b.add(k));
-            if m < S::CMP_W {
-                return (k + m).min(lim);
-            }
-            k += S::CMP_W;
-            if k >= lim {
-                return lim;
-            }
-        }
-        while k + 8 <= room {
+        while k + 8 <= lim {
             let x = rd64(a.add(k)) ^ rd64(b.add(k));
             if x != 0 {
-                return (k + (x.trailing_zeros() as usize >> 3)).min(lim);
+                return k + (x.trailing_zeros() >> 3) as usize;
             }
             k += 8;
-            if k >= lim {
-                return lim;
-            }
         }
         while k < lim && *a.add(k) == *b.add(k) {
             k += 1;
@@ -137,35 +123,36 @@ pub(crate) unsafe fn common<S: Simd>(a: *const u8, b: *const u8, lim: usize, roo
     }
 }
 
-// ------------------------------------------------------------------ dictionary index view
+// ------------------------------------------------------------------ dictionary view
 
-/// A dictionary index as the parse reads it: the dictionary bytes followed by `DPAD` zero
-/// bytes, and `IX_SLOTS` slots (`(tag << 16) | pos`, empty = `u32::MAX`).
+/// An [`EncoderDict`](crate::EncoderDict) as the parse reads it.
+///
+/// Invariant, on which the bounds of [`encode_dict`] rest: every slot is 0 or a position in `dict`.
 pub(crate) struct IndexRef<'a> {
-    /// `n + DPAD` bytes.
-    pub(crate) d: &'a [u8],
-    pub(crate) n: usize,
-    pub(crate) tab: &'a [u32; IX_SLOTS],
-}
-
-impl IndexRef<'_> {
-    /// Whether a slot's position is in the dictionary and in reach at `ip`.
-    #[inline(always)]
-    fn in_reach(&self, pos: usize, ip: usize) -> bool {
-        let n = self.n;
-        (pos < n) & (n + ip - pos.min(n) <= MAX_OFF)
-    }
+    /// 1 to `MAX_DICT_SIZE` bytes.
+    pub(crate) dict: &'a [u8],
+    /// 2^[`IX_SMALL_BITS`] and 2^[`IX_LARGE_BITS`] slots: a position by its hash. An empty slot is 0,
+    /// which needs no mark: position 0 is a candidate like any other.
+    pub(crate) small: &'a [u16],
+    pub(crate) large: &'a [u16],
+    /// The identity of the dictionary: no other one has the same allocation.
+    pub(crate) id: &'a Arc<()>,
 }
 
 // ------------------------------------------------------------------ encoder scratch
 
 /// Per-context encoder state, grown to the largest block seen or reserved.
 pub(crate) struct EncScratch {
-    /// The in-block table: the last position per hash. An empty entry is position 0.
+    /// The hash table: a position per hash. Every block overwrites the part it uses first. An empty
+    /// entry is position 0.
     table: Vec<u16>,
-    /// The working copy of a dictionary's index, `IX_SLOTS` slots; empty until needed
-    /// ([`EncScratch::reserve_index_copy`]). Every block overwrites it first.
-    index_copy: Vec<u32>,
+    /// The dictionary in use, then room for a block. Empty until a dictionary is used.
+    window: Vec<u8>,
+    /// Which dictionary the window holds. Holding on to the identity keeps its address from being
+    /// given to a later dictionary; it does not keep the dictionary itself.
+    window_dict: Option<Arc<()>>,
+    /// The largest block for which the window and the table have room behind that dictionary.
+    window_max: usize,
     toks: Vec<u8>,
     /// `offset - 1` of each token.
     offs: Vec<u16>,
@@ -180,7 +167,9 @@ impl EncScratch {
     pub(crate) fn new() -> EncScratch {
         EncScratch {
             table: Vec::new(),
-            index_copy: Vec::new(),
+            window: Vec::new(),
+            window_dict: None,
+            window_max: 0,
             toks: Vec::new(),
             offs: Vec::new(),
             ext: Vec::new(),
@@ -199,7 +188,7 @@ impl EncScratch {
             return;
         }
         let ns = max / MM + 16;
-        self.table = vec![0; 1 << table_bits(max)];
+        self.reserve_table(table_bits(max));
         self.toks = vec![0; ns];
         self.offs = vec![0; ns];
         self.ext = vec![0; max / 15 + 16];
@@ -207,18 +196,43 @@ impl EncScratch {
         self.max = max;
     }
 
-    /// Allocates the working copy of the index, which a block of `len` bytes with a dictionary
-    /// needs above [`DICT_TWO_TABLES_MAX`].
-    #[inline(always)]
-    pub(crate) fn reserve_index_copy(&mut self, len: usize) {
-        if len > DICT_TWO_TABLES_MAX && self.index_copy.is_empty() {
-            self.index_copy = vec![0; IX_SLOTS];
+    /// Makes the table hold at least 2^`bits` entries.
+    fn reserve_table(&mut self, bits: u32) {
+        if self.table.len() < 1 << bits {
+            self.table = vec![0; 1 << bits];
         }
+    }
+
+    /// Puts the dictionary into the window, unless it is there, and makes room behind it for the
+    /// largest block reserved.
+    #[inline(always)]
+    pub(crate) fn load_dict(&mut self, ix: &IndexRef<'_>) {
+        let same = matches!(&self.window_dict, Some(d) if Arc::ptr_eq(d, ix.id));
+        if !same || self.max > self.window_max {
+            self.fill_window(ix);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_window(&mut self, ix: &IndexRef<'_>) {
+        let n = ix.dict.len();
+        // Rounded up, so that slowly growing blocks do not allocate a window each.
+        let need = n + self.max.next_power_of_two();
+        if self.window.len() < need {
+            // The old one first: never both at once.
+            self.window = Vec::new();
+            self.window = vec![0; need];
+        }
+        self.window[..n].copy_from_slice(ix.dict);
+        self.reserve_table(dict_table_bits(self.max));
+        self.window_dict = Some(Arc::clone(ix.id));
+        self.window_max = self.max;
     }
 
     pub(crate) fn bytes(&self) -> usize {
         self.table.capacity() * 2
-            + self.index_copy.capacity() * 4
+            + self.window.capacity()
             + self.toks.capacity()
             + self.offs.capacity() * 2
             + self.ext.capacity()
@@ -306,75 +320,47 @@ impl Out {
     }
 }
 
-/// Dictionary candidate length at p.
+/// The length of the match of `sp[r..]` and `sp[ip..]`, at least 4: `x` is the xor of
+/// their first 8 bytes. `lim` >= 8 bytes are left at `ip`.
 #[inline(always)]
-unsafe fn ext_dict<S: Simd>(
-    dp: *const u8,
-    sp: *const u8,
-    n: usize,
-    r: usize,
-    p: usize,
-    lim: usize,
-    room: usize,
-) -> usize {
-    // SAFETY: dictionary reads stay below r + dl + DPAD (padded copy); block reads below room.
-    unsafe {
-        let dl = n - r;
-        if dl >= lim {
-            common::<S>(dp.add(r), sp.add(p), lim, room.min(dl + DPAD))
-        } else {
-            let l1 = common::<S>(dp.add(r), sp.add(p), dl, room.min(dl + DPAD));
-            if l1 == dl {
-                dl + common::<S>(sp, sp.add(p + dl), lim - dl, room - dl)
-            } else {
-                l1
-            }
-        }
-    }
-}
-
-/// The length of an in-block match of `src[r..]` and `src[ip..]`, at least 4: `x` is the xor of
-/// their first 8 bytes. `lim` = `len - ip` >= 8.
-#[inline(always)]
-unsafe fn ext_block<S: Simd>(sp: *const u8, r: usize, ip: usize, x: u64, lim: usize) -> usize {
+unsafe fn match_len(sp: *const u8, r: usize, ip: usize, x: u64, lim: usize) -> usize {
     if x != 0 {
         return (x.trailing_zeros() >> 3) as usize;
     }
     // SAFETY: r < ip, and lim bytes are readable at ip.
-    unsafe { 8 + common::<S>(sp.add(r + 8), sp.add(ip + 8), lim - 8, lim - 8) }
+    unsafe { 8 + common(sp.add(r + 8), sp.add(ip + 8), lim - 8) }
 }
 
-/// Extends the match of `sp[ip..]` with `cand` backwards, to `anchor` at most; `behind` bytes
-/// are readable before `cand`. Returns where it starts.
+/// Extends the match of `sp[ip..]` with `sp[r..]` backwards, to `anchor` at most. Returns where it
+/// starts. `r < ip`, `anchor <= ip`, and 8 bytes are readable at `r` and `ip`.
 #[inline(always)]
-unsafe fn extend_back(
-    sp: *const u8,
-    ip: usize,
-    cand: *const u8,
-    behind: usize,
-    anchor: usize,
-) -> usize {
-    let mut p = ip;
-    // SAFETY: anchor <= p <= ip; every read is less than ip bytes before sp + ip and at most
-    // `behind` before cand.
+unsafe fn extend_back(sp: *const u8, ip: usize, r: usize, anchor: usize) -> usize {
+    // SAFETY: every read is at least 0 and below r or ip: the first test excludes r = 0 and ip =
+    // anchor, the word is read only with 8 bytes before r (so before ip as well), and the loop reads
+    // at p - 1 >= anchor and at r - (ip - p) - 1 >= 0.
     unsafe {
-        if behind >= 8 && ip >= 8 {
+        // Most matches do not extend: one byte tells.
+        if r == 0 || ip == anchor || *sp.add(ip - 1) != *sp.add(r - 1) {
+            return ip;
+        }
+        let mut p = ip;
+        if r >= 8 {
             // Eight bytes at once: how many of those next to the match agree.
-            let z = rd64(sp.add(ip - 8)) ^ rd64(cand.sub(8));
+            let z = rd64(sp.add(ip - 8)) ^ rd64(sp.add(r - 8));
             let same = (z.leading_zeros() >> 3) as usize;
             p = (ip - same).max(anchor);
             if same < 8 {
                 return p;
             }
         }
-        while p > anchor && ip - p < behind && *sp.add(p - 1) == *cand.sub(ip - p + 1) {
+        while p > anchor && ip - p < r && *sp.add(p - 1) == *sp.add(r - (ip - p) - 1) {
             p -= 1;
         }
+        p
     }
-    p
 }
 
-// ------------------------------------------------------------------ the three loops
+// ------------------------------------------------------------------ the two loops
 
 /// Where the search for matches ends: 8 bytes can be read at every position before it.
 #[inline(always)]
@@ -421,35 +407,31 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
     let sp = src.as_ptr();
     let mut anchor = 0usize;
     debug_assert!(sc.table.len() >= 1 << BITS);
-    // SAFETY: a probe is at ip < limit = len - 8, so 8 bytes are readable there. Table entries are
-    // 0 or an earlier probe or match, so below ip >= 1; hashes are below 1 << BITS. The literals go
-    // to a buffer of len + ENC_ROOM bytes (dst or the scratch).
+    // SAFETY: a probe is at ip < limit = len - 8, so 8 bytes are readable there; four at once load
+    // the 8 bytes at the first of them. Table entries are 0 or an earlier probe or match, so below
+    // ip >= 1; hashes are below 1 << BITS. A match ends at most at len. The literals go to a buffer
+    // of len + ENC_ROOM bytes (dst or the scratch).
     unsafe {
         let (lits, mut out) = start!(sc, dst, cap, len);
         let table = sc.table.as_mut_ptr();
         ptr::write_bytes(table, 0, 1 << BITS);
         let hash = |x: u64| (hmul(x, 24) >> (64 - BITS)) as usize;
-        // Looks up q and enters it: the candidate, and the 8 bytes at q.
-        macro_rules! probe {
-            ($q:expr) => {{
-                let q: usize = $q;
-                let x = rd64(sp.add(q));
-                let e = table.add(hash(x));
-                let r = *e as usize;
-                *e = q as u16;
-                (r, x)
-            }};
-        }
         // Position 0 has nothing before it; an empty entry names it, which is a valid candidate.
         let mut ip = 1usize;
         'outer: loop {
             let (r, x) = 'search: {
                 while ip + 3 < limit {
+                    // One load for four positions: the 5 bytes at ip + 3 that the hash and the
+                    // first test use are its last ones.
+                    let w = rd64(sp.add(ip));
                     macro_rules! at {
                         ($k:literal) => {
-                            let (r, x) = probe!(ip + $k);
-                            if rd32(sp.add(r)) == x as u32 {
-                                let x = x ^ rd64(sp.add(r));
+                            let y = w >> (8 * $k);
+                            let e = table.add(hash(y));
+                            let r = *e as usize;
+                            *e = (ip + $k) as u16;
+                            if rd32(sp.add(r)) == y as u32 {
+                                let x = rd64(sp.add(ip + $k)) ^ rd64(sp.add(r));
                                 // At least MM equal bytes.
                                 if x << 24 == 0 {
                                     ip += $k;
@@ -464,10 +446,13 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
                     at!(2);
                     at!(3);
                     ip += 4;
-                    ip += (ip - anchor) >> SKIP_ONE_TABLE;
+                    ip += (ip - anchor) >> SKIP;
                 }
                 while ip < limit {
-                    let (r, x) = probe!(ip);
+                    let x = rd64(sp.add(ip));
+                    let e = table.add(hash(x));
+                    let r = *e as usize;
+                    *e = ip as u16;
                     let x = x ^ rd64(sp.add(r));
                     if x << 24 == 0 {
                         break 'search (r, x);
@@ -476,8 +461,8 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
                 }
                 break 'outer;
             };
-            let end = ip + ext_block::<S>(sp, r, ip, x, len - ip);
-            let p = extend_back(sp, ip, sp.add(r), r, anchor);
+            let end = ip + match_len(sp, r, ip, x, len - ip);
+            let p = extend_back(sp, ip, r, anchor);
             out.put_seq::<S>(sp, len, anchor, p, end - p, ip - r);
             anchor = end;
             if end >= limit {
@@ -490,9 +475,17 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32>(
     }
 }
 
-/// As [`encode_plain`], with a dictionary, for blocks of up to [`DICT_TWO_TABLES_MAX`] bytes: at
-/// each position the in-block candidate and the index slot; the longer match wins, the in-block
-/// one if they are equal.
+/// As [`encode_plain`], with a dictionary: `src` is copied behind it in the scratch's window, and the
+/// table starts as a copy of the dictionary's index. So there is one input, one table and one lookup
+/// at each position. `BITS` is `dict_table_bits(src.len())`.
+///
+/// Positions count from the start of the window, and an entry keeps the low 16 bits of one. Taking
+/// them from the current position mod 2^16 gives a distance of at most 65,535, the largest offset.
+/// It is the distance of the position that was entered if that is in reach, and otherwise that of
+/// the position 65,536 further on, which is only a candidate like any other: what counts is whether
+/// the bytes match. A distance of 0 (exactly 65,536 back) is not a candidate.
+///
+/// The dictionary must be in the window ([`EncScratch::load_dict`]).
 #[inline(always)]
 pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
     sc: &mut EncScratch,
@@ -501,226 +494,86 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
     dst: *mut u8,
     cap: usize,
 ) -> Result<usize, Error> {
-    /// No in-block candidate.
-    const NONE: usize = usize::MAX;
     let len = src.len();
-    let limit = search_limit(len);
-    let sp = src.as_ptr();
-    let mut anchor = 0usize;
-    debug_assert!(sc.table.len() >= 1 << BITS);
-    // SAFETY: as encode_plain, but a table entry can be ip itself (position 0, or a probe repeated
-    // after a match that ended there), which the distance test excludes. The hashes are below the
-    // table sizes; a dictionary candidate is used only if in_reach, and its reads stay inside the
-    // padded dictionary.
+    let n = ix.dict.len();
+    let (end_all, limit) = (n + len, n + search_limit(len));
+    // Both copies are checked: from here on the window has at least end_all bytes, and the table
+    // 1 << BITS entries that this block has set.
+    sc.window[n..end_all].copy_from_slice(src);
+    let index = if BITS == IX_LARGE_BITS {
+        ix.large
+    } else {
+        ix.small
+    };
+    sc.table[..1 << BITS].copy_from_slice(index);
+    debug_assert!(sc.window[..n] == *ix.dict);
+    // An entry holds the low 16 bits of a position e <= q when q is looked up: a slot of the index,
+    // which is 0 or below n (IndexRef) and so before the block, or an earlier probe or match in this
+    // block. The distance (q - e) mod 2^16 is at most q - e, so the candidate r = q - distance is in
+    // e..=q: inside the window, with at least as many bytes behind it as q has. This holds for any n
+    // up to 65,535 and any len up to 65,536, whatever wrapped.
+    //
+    // SAFETY: hashes are below 1 << BITS. A probe is at q < limit = end_all - 8, so 8 bytes are
+    // readable there and at r <= q; two probes at once load the 8 bytes at the first. end - 2 is
+    // hashed only if n + MM <= end < limit. A match has r < q and ends at most at end_all, and
+    // extend_back stays in the window. The literals go to a buffer of len + ENC_ROOM bytes.
     unsafe {
         let (lits, mut out) = start!(sc, dst, cap, len);
+        let wp = sc.window.as_ptr();
         let table = sc.table.as_mut_ptr();
-        ptr::write_bytes(table, 0, 1 << BITS);
-        let (dp, n, slots) = (ix.d.as_ptr(), ix.n, ix.tab.as_ptr());
-        // The table's hash from the index's: (x << 24) * P == ((x << 16) * P) << 8, so its top bits
-        // are a bit field of the product. A shift of the product instead would be compiled to a
-        // second multiply.
-        let hash = |h: u64| (h >> (64 - 8 - BITS)) as usize & ((1 << BITS) - 1);
-        let mut ip = 0usize;
+        let hash = |x: u64| (hmul(x, IX_HSH) >> (64 - BITS)) as usize;
+        let mut anchor = n;
+        let mut ip = n;
         'outer: loop {
-            // The in-block candidate and the xor of its first 8 bytes, the slot, and whether the
-            // slot's tag matches.
-            let (r, x, slot, tagged) = 'search: {
+            let (r, x) = 'search: {
+                // Looks up ip + $k and enters it; $w holds the 8 bytes at that position or at the
+                // one before it. The hash and the first test use 6 bytes.
                 macro_rules! at {
-                    ($k:literal) => {
+                    ($w:ident, $k:literal) => {
                         let q = ip + $k;
-                        let x = rd64(sp.add(q));
-                        let h = hmul(x, IX_HSH);
-                        let e = table.add(hash(h));
-                        let r = *e as usize;
+                        let y = $w >> (8 * ($k & 1));
+                        let e = table.add(hash(y));
+                        let r = q - (q as u16).wrapping_sub(*e) as usize;
                         *e = q as u16;
-                        let slot = *slots.add((h >> (64 - IX_BITS)) as usize);
-                        let tag = (h >> (64 - IX_BITS - 16)) as u32 & 0xFFFF;
-                        // The tags are compared in each arm: one flag for both would be computed
-                        // at every position.
-                        if (rd32(sp.add(r)) == x as u32) & (r < q) {
-                            let x = x ^ rd64(sp.add(r));
-                            let tagged = slot >> 16 == tag;
-                            if (x << 24 == 0) | tagged {
+                        if rd32(wp.add(r)) == y as u32 {
+                            let x = rd64(wp.add(q)) ^ rd64(wp.add(r));
+                            // At least MM equal bytes, and not q itself.
+                            if (x << 24 == 0) & (r != q) {
                                 ip = q;
-                                break 'search (r, x, slot, tagged);
+                                break 'search (r, x);
                             }
                             cold_path();
-                        } else if slot >> 16 == tag {
-                            ip = q;
-                            break 'search (NONE, 0, slot, true);
                         }
                     };
                 }
                 while ip + 3 < limit {
-                    at!(0);
-                    at!(1);
-                    at!(2);
-                    at!(3);
+                    let w0 = rd64(wp.add(ip));
+                    at!(w0, 0);
+                    at!(w0, 1);
+                    let w2 = rd64(wp.add(ip + 2));
+                    at!(w2, 2);
+                    at!(w2, 3);
                     ip += 4;
-                    ip += (ip - anchor) >> SKIP_TWO_TABLES;
+                    ip += (ip - anchor) >> SKIP;
                 }
-                cold_path();
                 while ip < limit {
-                    at!(0);
+                    let w0 = rd64(wp.add(ip));
+                    at!(w0, 0);
                     ip += 1;
                 }
                 break 'outer;
             };
-            let lim = len - ip;
-            let (mut ml, mut off, mut cand, mut behind) = (0, 0, sp, 0);
-            if r != NONE {
-                ml = ext_block::<S>(sp, r, ip, x, lim);
-                (off, cand, behind) = (ip - r, sp.add(r), r);
-            }
-            let pos = (slot & 0xFFFF) as usize;
-            if tagged && ix.in_reach(pos, ip) {
-                let l = ext_dict::<S>(dp, sp, n, pos, ip, lim, lim);
-                if l > ml {
-                    ml = l;
-                    (off, cand, behind) = (n + ip - pos, dp.add(pos), pos);
-                }
-            }
-            if ml < MM {
-                cold_path();
-                ip += 1;
-                if ip >= limit {
-                    break;
-                }
-                continue;
-            }
-            let end = ip + ml;
-            let p = extend_back(sp, ip, cand, behind, anchor);
-            out.put_seq::<S>(sp, len, anchor, p, end - p, off);
+            let end = ip + match_len(wp, r, ip, x, end_all - ip);
+            let p = extend_back(wp, ip, r, anchor);
+            out.put_seq::<S>(wp, end_all, anchor, p, end - p, ip - r);
             anchor = end;
             if end >= limit {
                 break;
             }
-            *table.add(hash(hmul(rd64(sp.add(end - 2)), IX_HSH))) = (end - 2) as u16;
+            *table.add(hash(rd64(wp.add(end - 2)))) = (end - 2) as u16;
             ip = end;
         }
-        assemble::<S>(sc, src, dst, cap, lits, out, anchor)
-    }
-}
-
-/// As [`encode_dict`], for blocks above [`DICT_TWO_TABLES_MAX`] bytes, with one lookup at each
-/// position instead of two. The table starts as a copy of the index, and positions in the block
-/// replace its slots as the parse goes on.
-///
-/// Positions count from the start of the dictionary (`n` bytes): `q` in the block is `n + q`. A
-/// slot keeps the low 16 bits, so subtracting them from the current position mod 2^16 gives a
-/// distance of at most `MAX_OFF`. It is the distance of the position that was entered if that is
-/// in reach, and otherwise an arbitrary one. Either way it is only a candidate: what counts is
-/// whether the bytes at that distance match.
-///
-/// `sc.index_copy` must be allocated ([`EncScratch::reserve_index_copy`]).
-#[inline(always)]
-pub(crate) unsafe fn encode_dict_large<S: Simd>(
-    sc: &mut EncScratch,
-    src: &[u8],
-    ix: &IndexRef<'_>,
-    dst: *mut u8,
-    cap: usize,
-) -> Result<usize, Error> {
-    let len = src.len();
-    let limit = search_limit(len);
-    let sp = src.as_ptr();
-    let mut anchor = 0usize;
-    debug_assert!(len > DICT_TWO_TABLES_MAX);
-    debug_assert!(sc.index_copy.len() == IX_SLOTS);
-    // Nothing is assumed about the contents of a slot. An empty one (u32::MAX), one whose position is
-    // out of reach and one that aliases another position after the 16 bits wrapped all give some
-    // dist <= MAX_OFF, and the bounds of the reads follow from its range alone:
-    //  - 0: not a candidate.
-    //  - 1..=ip: the candidate is at r = ip - dist < ip in the block, and lim = len - ip bytes are
-    //    readable from there.
-    //  - ip + 1..=n + ip: it is at pos = n + ip - dist in the dictionary, and pos < n (it is 0 for
-    //    the largest, n + ip). ext_dict reads the dictionary to at most n + DPAD, the length of the
-    //    padded copy, and goes on at the start of the block if the match reaches the end of the
-    //    dictionary: at most lim - (n - pos) bytes from there, which end before len.
-    //  - above n + ip, with a dictionary shorter than 64 KiB: before its first byte, not a
-    //    candidate.
-    //
-    // SAFETY: slot numbers are the top IX_BITS bits of a hash, so below IX_SLOTS, the length of
-    // both tables. Positions are hashed at q < limit = len - 8 and at end - 2, where MM <= end <
-    // limit, so 8 bytes are readable there; the last 8 bytes of the block are only read as part of
-    // a match, up to len. Candidates are read within the bounds above, and extend_back reads at
-    // most r or pos bytes before them.
-    unsafe {
-        let (lits, mut out) = start!(sc, dst, cap, len);
-        let (dp, n) = (ix.d.as_ptr(), ix.n);
-        let table = sc.index_copy.as_mut_ptr();
-        ptr::copy_nonoverlapping(ix.tab.as_ptr(), table, IX_SLOTS);
-        // The slot of the 8 bytes at q, and what to enter there for q.
-        macro_rules! slot_of {
-            ($q:expr) => {{
-                let q: usize = $q;
-                let h = hmul(rd64(sp.add(q)), IX_HSH);
-                let tag = (h >> (64 - IX_BITS - 16)) as u32 & 0xFFFF;
-                let entry = tag << 16 | ((n + q) & 0xFFFF) as u32;
-                (table.add((h >> (64 - IX_BITS)) as usize), tag, entry)
-            }};
-        }
-        let mut ip = 0usize;
-        'outer: loop {
-            let dist = 'search: {
-                macro_rules! at {
-                    ($k:literal) => {
-                        let q = ip + $k;
-                        let (slot, tag, entry) = slot_of!(q);
-                        let s = *slot;
-                        *slot = entry;
-                        if s >> 16 == tag {
-                            ip = q;
-                            break 'search (n + q).wrapping_sub((s & 0xFFFF) as usize) & 0xFFFF;
-                        }
-                    };
-                }
-                while ip + 3 < limit {
-                    at!(0);
-                    at!(1);
-                    at!(2);
-                    at!(3);
-                    ip += 4;
-                    ip += (ip - anchor) >> SKIP_ONE_TABLE;
-                }
-                while ip < limit {
-                    at!(0);
-                    ip += 1;
-                }
-                break 'outer;
-            };
-            let lim = len - ip;
-            let (mut ml, mut cand, mut behind) = (0, sp, 0);
-            if dist != 0 && dist <= ip {
-                let r = ip - dist;
-                ml = common::<S>(sp.add(r), sp.add(ip), lim, lim);
-                (cand, behind) = (sp.add(r), r);
-            } else if dist != 0 && dist <= n + ip {
-                let pos = n + ip - dist;
-                ml = ext_dict::<S>(dp, sp, n, pos, ip, lim, lim);
-                (cand, behind) = (dp.add(pos), pos);
-            }
-            if ml < MM {
-                cold_path();
-                ip += 1;
-                if ip >= limit {
-                    break;
-                }
-                continue;
-            }
-            let end = ip + ml;
-            let p = extend_back(sp, ip, cand, behind, anchor);
-            out.put_seq::<S>(sp, len, anchor, p, end - p, dist);
-            anchor = end;
-            if end >= limit {
-                break;
-            }
-            let (slot, _, entry) = slot_of!(end - 2);
-            *slot = entry;
-            ip = end;
-        }
-        assemble::<S>(sc, src, dst, cap, lits, out, anchor)
+        assemble::<S>(sc, src, dst, cap, lits, out, anchor - n)
     }
 }
 
@@ -861,7 +714,8 @@ unsafe fn put_groups<const W: u8>(mut d: *mut u8, toks: &[u8], offs: &[u16]) {
 }
 
 /// From the parse to the block: the literals behind the last match, RLE literals, the offset
-/// width, the sections and the header; or a raw block, if that is not longer.
+/// width, the sections and the header; or a raw block, if that saves too little
+/// ([`MIN_SAVING_SHIFT`]).
 ///
 /// # Safety
 /// As [`encode_plain`]; `out` is where the parse of `src` with this scratch ended, `lits` where its
@@ -920,7 +774,7 @@ unsafe fn assemble<S: Simd>(
         };
         let groups_at = ext_at + n_ext;
         let total = groups_at + n_seq + offsets_len(width, n_seq);
-        if total < len {
+        if total + (len >> MIN_SAVING_SHIFT) < len {
             if total > cap {
                 return Err(Error::OutputTooSmall);
             }

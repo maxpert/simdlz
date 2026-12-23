@@ -15,28 +15,6 @@ mod e {
 pub(crate) static KERNELS: Kernels = kernels_of!(Isa::Scalar, e);
 
 impl Simd for Scalar {
-    const CMP_W: usize = 16;
-    #[inline(always)]
-    unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
-        // SAFETY: the caller guarantees 16 readable bytes at a and b.
-        let (x0, x1) = unsafe {
-            (
-                core::ptr::read_unaligned(a as *const u64)
-                    ^ core::ptr::read_unaligned(b as *const u64),
-                core::ptr::read_unaligned(a.add(8) as *const u64)
-                    ^ core::ptr::read_unaligned(b.add(8) as *const u64),
-            )
-        };
-        let x0 = u64::from_le(x0);
-        let x1 = u64::from_le(x1);
-        if x0 != 0 {
-            (x0.trailing_zeros() >> 3) as usize
-        } else if x1 != 0 {
-            8 + (x1.trailing_zeros() >> 3) as usize
-        } else {
-            16
-        }
-    }
     #[inline(always)]
     unsafe fn copy16(d: *mut u8, s: *const u8) {
         // SAFETY: caller guarantees 16 readable bytes at s and 16 writable at d; the load
@@ -203,8 +181,8 @@ impl Simd for Scalar {
     }
 }
 
-/// Test-only: the AVX2 level's control flow in scalar code (32-byte match compares, a 32-wide
-/// RLE prefilter chunk handed on to a 16-wide one), so the generic code paths AVX2 selects are
+/// Test-only: the AVX2 level's control flow in scalar code (a 32-wide RLE prefilter chunk
+/// handed on to a 16-wide one), so the generic code paths AVX2 selects are
 /// differential-tested on machines without AVX2. Same semantics as [`Scalar`].
 #[cfg(simdlz_internal)]
 #[derive(Clone, Copy)]
@@ -221,21 +199,8 @@ pub(crate) static KERNELS_W32: Kernels = kernels_of!(Isa::Scalar, w32);
 
 #[cfg(simdlz_internal)]
 impl Simd for ScalarW32 {
-    const CMP_W: usize = 32;
     // As Avx2.
     const DEC_OFF_LOADS: bool = true;
-    #[inline(always)]
-    unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
-        // SAFETY: the caller guarantees 32 readable bytes at a and b.
-        unsafe {
-            let m = Scalar::mismatch_w(a, b);
-            if m < 16 {
-                m
-            } else {
-                16 + Scalar::mismatch_w(a.add(16), b.add(16))
-            }
-        }
-    }
     #[inline(always)]
     unsafe fn copy16(d: *mut u8, s: *const u8) {
         // SAFETY: forwarded.

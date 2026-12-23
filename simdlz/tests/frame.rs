@@ -26,10 +26,11 @@ struct F1 {
     stored: Vec<u8>,
 }
 
-fn f1() -> Vec<F1> {
-    let bin = golden::read("frames.bin");
-    golden::set("F1")
+fn f1(dir: &str) -> Vec<F1> {
+    let bin = golden::read(&format!("{dir}frames.bin"));
+    golden::manifest_at(&format!("{dir}manifest.txt"))
         .into_iter()
+        .filter(|l| l.set == "F1")
         .map(|l| {
             let (at, len) = l.place.expect("F1 frames are stored");
             let content = gen(
@@ -98,9 +99,8 @@ fn model_decode_frame(v: &F1) -> Vec<u8> {
 
 #[test]
 fn f1_golden_frames_encode_and_decode() {
-    for v in f1() {
+    for v in f1("") {
         let ed = v.dict.as_ref().map(|d| EncoderDict::new(d).unwrap());
-        let dd = v.dict.as_ref().map(|d| Dict::new(d).unwrap());
         let f = frame::compress(&v.content, ed.as_ref(), &opts(v.checksum, v.block_size))
             .unwrap_or_else(|e| panic!("{}: {e:?}", v.name));
         assert_eq!(
@@ -109,21 +109,34 @@ fn f1_golden_frames_encode_and_decode() {
             "{}: frame bytes differ from the recorded ones",
             v.name
         );
-        assert!(
-            model_decode_frame(&v) == v.content,
-            "{}: the model's content",
-            v.name
-        );
-        let back = frame::decompress(&v.stored, dd.as_ref(), usize::MAX)
-            .unwrap_or_else(|e| panic!("{}: {e:?}", v.name));
-        assert!(back == v.content, "{}: decoded content", v.name);
-        assert_eq!(
-            frame::decompress(&v.stored, dd.as_ref(), v.content.len()).map(|b| b.len()),
-            Ok(v.content.len()),
-            "{}: max_size = content size",
-            v.name
-        );
+        check_stored_frame(&v);
     }
+}
+
+/// The frames of an earlier encoder, with blocks that this one no longer writes.
+#[test]
+fn frames_of_an_earlier_encoder_decode() {
+    let frames = f1("earlier/");
+    assert_eq!(frames.len(), 9);
+    frames.iter().for_each(check_stored_frame);
+}
+
+fn check_stored_frame(v: &F1) {
+    let dd = v.dict.as_ref().map(|d| Dict::new(d).unwrap());
+    assert!(
+        model_decode_frame(v) == v.content,
+        "{}: the model's content",
+        v.name
+    );
+    let back = frame::decompress(&v.stored, dd.as_ref(), usize::MAX)
+        .unwrap_or_else(|e| panic!("{}: {e:?}", v.name));
+    assert!(back == v.content, "{}: decoded content", v.name);
+    assert_eq!(
+        frame::decompress(&v.stored, dd.as_ref(), v.content.len()).map(|b| b.len()),
+        Ok(v.content.len()),
+        "{}: max_size = content size",
+        v.name
+    );
 }
 
 #[test]

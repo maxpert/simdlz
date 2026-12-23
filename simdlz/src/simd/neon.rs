@@ -31,21 +31,6 @@ static ONES: [u8; 256] = {
 };
 
 impl Simd for Neon {
-    const CMP_W: usize = 16;
-    #[inline(always)]
-    unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
-        // SAFETY: the caller guarantees 16 readable bytes at a and b.
-        let eq = unsafe { vceqq_u8(vld1q_u8(a), vld1q_u8(b)) };
-        // 4 bits per byte lane: all ones where equal
-        let m = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
-            eq,
-        ))));
-        if m == u64::MAX {
-            16
-        } else {
-            ((!m).trailing_zeros() >> 2) as usize
-        }
-    }
     #[inline(always)]
     unsafe fn copy16(d: *mut u8, s: *const u8) {
         // SAFETY: caller guarantees 16 readable bytes at s, 16 writable at d.

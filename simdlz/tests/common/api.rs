@@ -553,6 +553,12 @@ pub fn encode_all(
         dict.map_or(&[], |d| d.as_bytes()),
         &format!("{ctx} {isa:?}"),
     );
+    // Stricter than the format: stored raw unless that costs more than 1/64.
+    assert!(
+        block[0] == super::format::RAW || src.len() - n > src.len() / 64,
+        "{ctx} {isa:?}: a sequence block of {n} bytes for {} input bytes",
+        src.len()
+    );
     // A dst of compressed_buffer_len (the direct path): same length, same bytes, canaries intact.
     let direct = simdlz::compressed_buffer_len(src.len());
     let padded = into_checked(

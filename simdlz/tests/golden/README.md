@@ -4,7 +4,7 @@ These files record compressed data and the expected results. The tests in [`gold
 [`frame.rs`](../frame.rs) compare the crate with them. A failure means that the compressed output, a trained dictionary
 or the result of decompression has changed.
 
-The files are generated. Do not edit them by hand.
+The files are generated. Do not edit them by hand. The generator leaves `earlier/` alone.
 
 | File | Contents |
 |---|---|
@@ -12,6 +12,7 @@ The files are generated. Do not edit them by hand.
 | `blocks.bin` | Compressed blocks, for inputs of up to 4,096 bytes |
 | `frames.bin` | Compressed frames |
 | `dicts/train64k.bin` | A trained dictionary of 65,535 bytes |
+| `earlier/` | Blocks and frames that an earlier version of the compressor wrote. They must still decompress |
 
 In the manifest, `@offset+length` is the position of a case in `blocks.bin` or `frames.bin`. All inputs are synthetic
 and come from [`inputs.rs`](../common/inputs.rs).

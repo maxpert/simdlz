@@ -1,6 +1,6 @@
 //! G6 (DESIGN.md §3, §6): memory is reported and bounded. Each object reports
 //! `memory_bytes()`, which covers the heap it holds; after `reserve(n)`, calls with
-//! `raw_len <= n` do not allocate (`append` excepted). The bounds come from DESIGN.md §6's table
+//! `raw_len <= n` do not allocate (`append` excepted, and the first block with a dictionary). The bounds come from DESIGN.md §6's table
 //! (measured reference sizes) with slack.
 //!
 //! This binary counts allocations with a `GlobalAlloc` that forwards to `System`; counters are
@@ -134,8 +134,10 @@ fn compressor_after_reserve_does_not_allocate() {
         for isa in isas() {
             let mut c = Compressor::with_isa(isa).unwrap();
             c.reserve(n).unwrap();
-            let mem = c.memory_bytes();
             let mut dst = vec![0u8; simdlz::max_compressed_len(n)];
+            // The first block with a dictionary, of any size, allocates for all of them.
+            c.compress_block_into(b"x", Some(&ed), &mut dst).unwrap();
+            let mem = c.memory_bytes();
             let mut direct = vec![0u8; simdlz::compressed_buffer_len(n)];
             let mut small = vec![0u8; simdlz::max_compressed_len(n)];
             for kind in KINDS {
@@ -165,44 +167,69 @@ fn compressor_after_reserve_does_not_allocate() {
     }
 }
 
-/// The 64 KiB working copy of a dictionary's index is allocated for the first block above 16 KiB
-/// that has a dictionary, or by a `reserve` for such blocks, and once per context.
+/// Memory for a dictionary: none until a block uses one, then the table and the window (the
+/// dictionary and room for the largest block) at once, and again only for a longer dictionary or
+/// larger blocks.
 #[test]
-fn index_copy_is_allocated_when_first_needed() {
-    const COPY: usize = 65_536;
-    let ed = EncoderDict::new(&train64k()).unwrap();
+fn window_is_allocated_when_first_needed() {
+    let t = train64k();
+    let ed = EncoderDict::new(&t).unwrap();
+    let short = EncoderDict::new(&t[..1000]).unwrap();
     let empty = EncoderDict::new(&[]).unwrap();
     let src = gen("json", 91, MAX_BLOCK_SIZE);
     let mut dst = vec![0u8; simdlz::compressed_buffer_len(MAX_BLOCK_SIZE)];
     let mut c = Compressor::new();
-    // Neither a large block without a dictionary nor a small one with it.
-    c.compress_block_into(&src, None, &mut dst).unwrap();
+    c.reserve(4096).unwrap();
     let mem = c.memory_bytes();
-    assert!(mem <= 125_802 + 4096, "without a dictionary: {mem}");
-    for (n, dict) in [(MAX_BLOCK_SIZE, &empty), (16_384, &ed)] {
-        let (r, k) = count(|| c.compress_block_into(&src[..n], Some(dict), &mut dst));
+    let mut run = |c: &mut Compressor, n: usize, d: Option<&EncoderDict>| {
+        let (r, k) = count(|| c.compress_block_into(&src[..n], d, &mut dst));
         r.unwrap();
-        assert_eq!((k, c.memory_bytes()), (0, mem), "{n} B");
+        (k, c.memory_bytes())
+    };
+    assert_eq!(run(&mut c, 4096, None), (0, mem));
+    assert_eq!(run(&mut c, 4096, Some(&empty)), (0, mem));
+    // The table grows from 8 to 16 KiB.
+    let small = mem + 1000 + 4096 + 8192;
+    assert_eq!(run(&mut c, 100, Some(&short)), (2, small));
+    assert_eq!(run(&mut c, 4096, Some(&short)), (0, small));
+    let large = small - 1000 + t.len();
+    assert_eq!(run(&mut c, 4096, Some(&ed)), (1, large));
+    // No allocation to change between dictionaries or to go on without one.
+    for d in [Some(&short), Some(&ed), None, Some(&empty), Some(&short)] {
+        assert_eq!(run(&mut c, 4096, d), (0, large));
     }
-    for want in [1, 0] {
-        let (r, k) = count(|| c.compress_block_into(&src[..16_385], Some(&ed), &mut dst));
-        r.unwrap();
-        assert_eq!((k, c.memory_bytes()), (want, mem + COPY));
+    // Larger blocks: first the buffers for any block, then the window and the table.
+    let (_, plain) = run(&mut c, MAX_BLOCK_SIZE, None);
+    let (k, full) = run(&mut c, MAX_BLOCK_SIZE, Some(&ed));
+    assert_eq!((k, full), (2, plain + 65_536 - 4096 + 16_384));
+    for n in [1, 4096, 16_383, 16_384, MAX_BLOCK_SIZE] {
+        for d in [None, Some(&ed), Some(&short)] {
+            assert_eq!(run(&mut c, n, d), (0, full), "{n} B");
+        }
     }
-    // `reserve` does not know whether a dictionary will be used, so it covers both.
-    let mut small = Compressor::new();
-    small.reserve(16_384).unwrap();
-    let mut large = Compressor::new();
-    large.reserve(16_385).unwrap();
-    let grown = large.memory_bytes() - small.memory_bytes();
-    assert!((COPY..COPY + 64).contains(&grown), "{grown}");
-    // Also after a block of that size without a dictionary.
+}
+
+/// Slowly growing blocks with a dictionary do not allocate a window each.
+#[test]
+fn window_grows_in_steps() {
+    let ed = EncoderDict::new(&train64k()).unwrap();
+    let src = gen("json", 92, 5000);
+    let mut dst = vec![0u8; simdlz::compressed_buffer_len(src.len())];
     let mut c = Compressor::new();
-    c.compress_block_into(&src, None, &mut dst).unwrap();
-    c.reserve(MAX_BLOCK_SIZE).unwrap();
-    let (r, k) = count(|| c.compress_block_into(&src, Some(&ed), &mut dst));
-    r.unwrap();
-    assert_eq!(k, 0, "allocated {k} times after reserve (G6)");
+    let big = |f: &mut dyn FnMut()| {
+        BIG_AT.with(|b| b.set(MAX_DICT_SIZE));
+        let before = BIG.with(|b| b.get());
+        f();
+        BIG_AT.with(|b| b.set(usize::MAX));
+        BIG.with(|b| b.get()) - before
+    };
+    let k = big(&mut || {
+        for n in 4000..=5000 {
+            c.compress_block_into(&src[..n], Some(&ed), &mut dst)
+                .unwrap();
+        }
+    });
+    assert_eq!(k, 2);
 }
 
 #[test]
@@ -362,21 +389,16 @@ fn memory_bytes_covers_the_heap_held() {
 #[test]
 fn memory_is_bounded_as_designed() {
     let t = train64k();
-    // DESIGN.md §6: EncoderDict 131,135 B for a 65,535 B dictionary (bytes + slack + 2^14 x 4 B).
+    // DESIGN.md §6: the bytes, 2^13 + 2^14 slots of 2 B and the identity (two words).
+    const INDEXES: usize = (8192 + 16_384) * 2 + 2 * size_of::<usize>();
     let ed = EncoderDict::new(&t).unwrap();
-    assert!(
-        ed.memory_bytes() >= MAX_DICT_SIZE && ed.memory_bytes() <= 131_135 + 4096,
-        "EncoderDict: {}",
-        ed.memory_bytes()
-    );
+    assert_eq!(ed.memory_bytes(), MAX_DICT_SIZE + INDEXES);
+    let reloaded = EncoderDict::from_bytes(&ed.to_bytes()).unwrap();
+    assert_eq!(reloaded.memory_bytes(), ed.memory_bytes());
     let s = common::inputs::training_samples(common::inputs::TRAIN_SEED);
     let refs: Vec<&[u8]> = s.iter().map(|v| &v[..]).collect();
     let er = simdlz::train_encoder_dictionary(&refs, MAX_DICT_SIZE).unwrap();
-    assert!(
-        er.memory_bytes() <= 131_135 + 4096,
-        "replay EncoderDict: {}",
-        er.memory_bytes()
-    );
+    assert_eq!(er.memory_bytes(), er.as_bytes().len() + INDEXES);
     // Dict: the bytes.
     let d = Dict::new(&t).unwrap();
     assert!(
@@ -384,21 +406,22 @@ fn memory_is_bounded_as_designed() {
         "Dict: {}",
         d.memory_bytes()
     );
-    // Compressor: 15,210 B at 4 KiB blocks (8 KiB of it the hash table), 191,338 B at 64 KiB
-    // (16 KiB, and 64 KiB for the working copy of a dictionary's index).
-    let mut c = Compressor::new();
-    c.reserve(4096).unwrap();
-    assert!(
-        c.memory_bytes() <= 15_210 + 512,
-        "Compressor at 4 KiB: {}",
-        c.memory_bytes()
-    );
-    c.reserve(MAX_BLOCK_SIZE).unwrap();
-    assert!(
-        c.memory_bytes() <= 191_338 + 4096,
-        "Compressor at 64 KiB: {}",
-        c.memory_bytes()
-    );
+    // Compressor: the figures of DESIGN.md §6, for 4 and 64 KiB blocks, without and with a dictionary
+    // of 65,535 B.
+    for (n, plain, with_dict) in [
+        (4096usize, 15_210usize, 93_033usize),
+        (MAX_BLOCK_SIZE, 125_802, 273_257),
+    ] {
+        let src = gen("json", 93, n);
+        let mut dst = vec![0u8; simdlz::compressed_buffer_len(n)];
+        let mut c = Compressor::new();
+        c.reserve(n).unwrap();
+        assert_eq!(c.memory_bytes(), plain, "{n} B blocks");
+        c.compress_block_into(&src, None, &mut dst).unwrap();
+        assert_eq!(c.memory_bytes(), plain, "{n} B blocks");
+        c.compress_block_into(&src, Some(&ed), &mut dst).unwrap();
+        assert_eq!(c.memory_bytes(), with_dict, "{n} B blocks, dictionary");
+    }
     // Decompressor: 0 until the first RLE block or `reserve`; then raw_len + 160 B.
     assert!(
         Decompressor::new().memory_bytes() <= 1024,

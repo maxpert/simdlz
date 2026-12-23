@@ -4,14 +4,15 @@
 //! indexes that load are made of valid slots, which are harmless: the encoder still writes
 //! blocks that decode to the input.
 //!
-//! Layout used here (FORMAT.md §4): magic (4) | version | level | index bits | reserved |
-//! dict_len u32 | dictionary | 2^14 slots u32 LE | XXH3-64 (seed 0) of everything before it.
+//! Layout used here (FORMAT.md §4): magic (4) | version | index config | index bits | reserved |
+//! dict_len u32 | dictionary | 2^14 slots u16 LE | 2^13 slots u16 LE | XXH3-64 (seed 0) of everything
+//! before it. A slot is a position in the dictionary, or 0.
 //!
 //! Versions:
 //! - an unknown blob version is `UnsupportedVersion`, not corruption (the version is read
-//!   before the checksum, FORMAT.md §4); an unknown level or `index_bits` under a valid checksum
+//!   before the checksum, FORMAT.md §4); an unknown index config or `index_bits` under a valid checksum
 //!   is `UnsupportedVersion` too.
-//! - the prefix (magic, version, level, index bits, reserved, `dict_len`, dictionary) is the
+//! - the prefix (magic, version, index config, index bits, reserved, `dict_len`, dictionary) is the
 //!   same in every version, and `Dict::from_encoder_blob` returns the dictionary of any version,
 //!   so a blob from a newer release never locks a user out of decoding.
 //!
@@ -24,7 +25,9 @@ use common::golden::{train64k, xxh3};
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
 use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, Error};
 
-const SLOTS: usize = 1 << 14;
+/// The slots of the large index, then of the small one.
+const LARGE: usize = 1 << 14;
+const SLOTS: usize = LARGE + (1 << 13);
 const FIXED: usize = 12;
 
 fn dict_len(b: &[u8]) -> usize {
@@ -33,13 +36,13 @@ fn dict_len(b: &[u8]) -> usize {
 fn slot_at(b: &[u8]) -> usize {
     FIXED + dict_len(b)
 }
-fn get_slot(b: &[u8], i: usize) -> u32 {
-    let at = slot_at(b) + 4 * i;
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+fn get_slot(b: &[u8], i: usize) -> u16 {
+    let at = slot_at(b) + 2 * i;
+    u16::from_le_bytes([b[at], b[at + 1]])
 }
-fn set_slot(b: &mut [u8], i: usize, v: u32) {
-    let at = slot_at(b) + 4 * i;
-    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+fn set_slot(b: &mut [u8], i: usize, v: u16) {
+    let at = slot_at(b) + 2 * i;
+    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 /// Recomputes the trailing checksum.
 fn reseal(b: &mut [u8]) {
@@ -54,7 +57,7 @@ fn harmless(ed: &EncoderDict, ctx: &str) {
     let mut dd = DictDecompressor::new(&d);
     let mut c = Compressor::new();
     for kind in KINDS {
-        for n in [1usize, 100, 4096, 65_536] {
+        for n in [1usize, 100, 4096, 16_384, 65_536] {
             let src = gen(kind, 7, n);
             let mut b = Vec::new();
             c.compress_block_append(&src, Some(ed), &mut b)
@@ -88,7 +91,7 @@ fn blob_round_trip_and_layout() {
     for (name, ed) in dicts() {
         let b = ed.to_bytes();
         let n = ed.as_bytes().len();
-        assert_eq!(b.len(), FIXED + n + 4 * SLOTS + 8, "{name}: blob length");
+        assert_eq!(b.len(), FIXED + n + 2 * SLOTS + 8, "{name}: blob length");
         assert_eq!(dict_len(&b), n, "{name}");
         assert_eq!(&b[FIXED..FIXED + n], ed.as_bytes(), "{name}");
         assert_eq!(
@@ -138,8 +141,9 @@ fn fixed_part_with_a_valid_checksum_is_checked() {
     for (at, v, what) in [
         (0usize, b'X', "magic"),
         (4, 0, "version 0"),
-        (4, 2, "version 2"),
-        (5, 1, "level"),
+        (4, 1, "version 1"),
+        (4, 3, "version 3"),
+        (5, 1, "index config"),
         (6, 13, "index bits"),
         (7, 1, "reserved byte"),
     ] {
@@ -170,55 +174,41 @@ fn hostile_index_with_a_valid_checksum_is_an_error() {
     for n in [100usize, 65_535] {
         let ed = EncoderDict::new(&train64k()[..n]).unwrap();
         let b = ed.to_bytes();
-        let full: Vec<usize> = (0..SLOTS)
-            .filter(|&i| get_slot(&b, i) != u32::MAX)
-            .collect();
-        let empty: Vec<usize> = (0..SLOTS)
-            .filter(|&i| get_slot(&b, i) == u32::MAX)
-            .collect();
-        assert!(!full.is_empty() && !empty.is_empty());
-        let mut cases: Vec<(String, usize, u32)> = Vec::new();
-        let i = full[full.len() / 2];
-        let s = get_slot(&b, i);
-        let (tag, pos) = (s & 0xFFFF_0000, s & 0xFFFF);
-        // Position past the last hashed position (n - 6), at the end, at 0xFFFE.
-        for p in [(n - 5) as u32, (n - 1) as u32, n as u32, 0xFFFE] {
-            if p <= 0xFFFE {
-                cases.push((format!("pos {p} past n - 6"), i, tag | p));
+        for index in [0..LARGE, LARGE..SLOTS] {
+            let full: Vec<usize> = index.clone().filter(|&i| get_slot(&b, i) != 0).collect();
+            let empty = index.clone().find(|&i| get_slot(&b, i) == 0).unwrap();
+            let i = full[full.len() / 2];
+            let mut cases: Vec<(String, usize, u16)> = Vec::new();
+            // Positions past the last hashed one (n - 6), at the end and past it.
+            for p in [n - 5, n - 1, n, 0xFFFE, 0xFFFF] {
+                if p <= 0xFFFF {
+                    cases.push((format!("position {p} past n - 6"), i, p as u16));
+                }
             }
-        }
-        // Wrong tag (same position).
-        cases.push(("tag + 1".into(), i, tag.wrapping_add(1 << 16) | pos));
-        // A valid slot of another bucket.
-        let j = full[0];
-        if j != i {
-            cases.push(("slot of another bucket".into(), i, get_slot(&b, j)));
-        }
-        // An empty bucket given another bucket's slot.
-        cases.push((
-            "empty bucket filled".into(),
-            empty[0],
-            get_slot(&b, full[0]),
-        ));
-        // Tag 0xFFFF with a position below 0xFFFF (not the empty marker).
-        cases.push(("tag ffff".into(), i, 0xFFFF_0000 | pos));
-        for (what, at, v) in cases {
-            let mut x = b.clone();
-            set_slot(&mut x, at, v);
-            reseal(&mut x);
-            assert!(
-                EncoderDict::from_bytes(&x).is_err(),
-                "dict {n}: {what} (slot {at} = {v:#010x}) loaded"
-            );
+            // Positions of another slot, in a full slot and in an empty one.
+            cases.push(("another slot's".into(), i, get_slot(&b, full[0])));
+            cases.push(("empty slot filled".into(), empty, get_slot(&b, full[0])));
+            for (what, at, v) in cases {
+                let mut x = b.clone();
+                set_slot(&mut x, at, v);
+                reseal(&mut x);
+                assert_eq!(
+                    EncoderDict::from_bytes(&x).err(),
+                    Some(Error::Corrupt),
+                    "dict {n}: {what} (slot {at} = {v})"
+                );
+            }
         }
     }
     // Dictionaries shorter than 6 bytes have no hashed position: any non-empty slot is an error.
     for n in [0usize, 1, 5] {
         let ed = EncoderDict::new(&train64k()[..n]).unwrap();
-        let mut x = ed.to_bytes();
-        set_slot(&mut x, 0, 0);
-        reseal(&mut x);
-        assert!(EncoderDict::from_bytes(&x).is_err(), "dict {n}: slot 0 = 0");
+        for at in [0, SLOTS - 1] {
+            let mut x = ed.to_bytes();
+            set_slot(&mut x, at, 1);
+            reseal(&mut x);
+            assert!(EncoderDict::from_bytes(&x).is_err(), "dict {n}: slot {at}");
+        }
     }
 }
 
@@ -240,8 +230,8 @@ fn random_hostile_indexes_are_errors_or_harmless() {
         for _ in 0..k {
             let i = rng.below(SLOTS as u64) as usize;
             let v = match rng.below(4) {
-                0 => rng.next_u64() as u32,
-                1 => u32::MAX,
+                0 => rng.next_u64() as u16,
+                1 => 0,
                 // The other build's slot for the same bucket: valid.
                 2 => get_slot(&r, i),
                 _ => get_slot(&a, rng.below(SLOTS as u64) as usize),
@@ -260,7 +250,7 @@ fn random_hostile_indexes_are_errors_or_harmless() {
     let mut x = a.clone();
     for i in 0..SLOTS {
         if i % 3 == 0 {
-            set_slot(&mut x, i, u32::MAX);
+            set_slot(&mut x, i, 0);
         } else if i % 3 == 1 {
             set_slot(&mut x, i, get_slot(&r, i));
         }
@@ -273,18 +263,18 @@ fn random_hostile_indexes_are_errors_or_harmless() {
 // ------------------------------------------------------------------ versions
 
 /// An unknown version is `UnsupportedVersion(v)` whatever follows the version byte: with
-/// the v1 checksum recomputed, with a stale one, and with another layout altogether.
+/// the checksum recomputed, with a stale one, and with another layout altogether.
 #[test]
 fn unknown_blob_versions_are_unsupported_not_corrupt() {
     let ed = EncoderDict::new(&train64k()[..100]).unwrap();
     let b = ed.to_bytes();
-    for v in [0u8, 2, 3, 255] {
+    for v in [0u8, 1, 3, 255] {
         let mut x = b.clone();
         x[4] = v;
         assert_eq!(
             EncoderDict::from_bytes(&x).err(),
             Some(Error::UnsupportedVersion(v)),
-            "version {v}, v1 checksum not recomputed"
+            "version {v}, checksum not recomputed"
         );
         reseal(&mut x);
         assert_eq!(
@@ -292,7 +282,7 @@ fn unknown_blob_versions_are_unsupported_not_corrupt() {
             Some(Error::UnsupportedVersion(v)),
             "version {v}, checksum recomputed"
         );
-        // Another layout: the prefix, then bytes a v1 reader cannot interpret.
+        // Another layout: the prefix, then bytes this reader cannot interpret.
         let mut y = b[..FIXED + 100].to_vec();
         y[4] = v;
         y.extend_from_slice(&[0xA5; 37]);
@@ -304,15 +294,15 @@ fn unknown_blob_versions_are_unsupported_not_corrupt() {
     }
 }
 
-/// An unknown level or index size under a valid checksum is `UnsupportedVersion` (a blob
-/// from a release with another level or index); under a stale checksum it is damage (`Corrupt`).
+/// An unknown index config or size under a valid checksum is `UnsupportedVersion` (a blob
+/// from a release with another index); under a stale checksum it is damage (`Corrupt`).
 #[test]
-fn unknown_level_or_index_bits_are_unsupported() {
+fn unknown_index_config_or_bits_are_unsupported() {
     let ed = EncoderDict::new(&train64k()[..100]).unwrap();
     let b = ed.to_bytes();
     for (at, v, what) in [
-        (5usize, 1u8, "level 1"),
-        (5, 255, "level 255"),
+        (5usize, 1u8, "index config 1"),
+        (5, 255, "index config 255"),
         (6, 13, "index_bits 13"),
         (6, 15, "index_bits 15"),
         (6, 0, "index_bits 0"),
@@ -347,9 +337,9 @@ fn unknown_level_or_index_bits_are_unsupported() {
 
 // ------------------------------------------------------------------ Dict::from_encoder_blob
 
-/// A blob of a hypothetical newer version `v`: the frozen prefix (magic, `v`, any level, index
+/// A blob of another version `v`: the frozen prefix (magic, `v`, any index config, index
 /// bits and reserved byte, `dict_len`, the dictionary), then `rest`.
-fn newer_blob(dict: &[u8], v: u8, b5_7: [u8; 3], rest: &[u8]) -> Vec<u8> {
+fn other_blob(dict: &[u8], v: u8, b5_7: [u8; 3], rest: &[u8]) -> Vec<u8> {
     let mut x = b"SDLD".to_vec();
     x.push(v);
     x.extend_from_slice(&b5_7);
@@ -359,7 +349,7 @@ fn newer_blob(dict: &[u8], v: u8, b5_7: [u8; 3], rest: &[u8]) -> Vec<u8> {
     x
 }
 
-/// `Dict::from_encoder_blob` gives the dictionary of every v1 blob, and of every blob of an
+/// `Dict::from_encoder_blob` gives the dictionary of every blob, and of every blob of an
 /// unknown newer version with a valid prefix, whatever follows the dictionary; `EncoderDict::
 /// from_bytes` of the same newer blobs is `UnsupportedVersion`.
 #[test]
@@ -367,22 +357,19 @@ fn dict_from_encoder_blob_reads_any_version() {
     let mut r = Rng::new(0xD1C7_B10B);
     for (name, ed) in dicts() {
         let b = ed.to_bytes();
-        let d = Dict::from_encoder_blob(&b).unwrap_or_else(|e| panic!("{name}: v1 blob: {e:?}"));
-        assert!(
-            d.as_bytes() == ed.as_bytes(),
-            "{name}: v1 blob: dictionary bytes"
-        );
-        // v1 with a level or index size from a newer release (valid checksum): the dictionary.
+        let d = Dict::from_encoder_blob(&b).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(d.as_bytes() == ed.as_bytes(), "{name}: dictionary bytes");
+        // An index config or size from a newer release (valid checksum): the dictionary.
         for (at, v) in [(5usize, 1u8), (6, 15)] {
             let mut x = b.clone();
             x[at] = v;
             reseal(&mut x);
             let d = Dict::from_encoder_blob(&x)
-                .unwrap_or_else(|e| panic!("{name}: v1, byte {at} = {v}: {e:?}"));
-            assert!(d.as_bytes() == ed.as_bytes(), "{name}: v1, byte {at} = {v}");
+                .unwrap_or_else(|e| panic!("{name}: byte {at} = {v}: {e:?}"));
+            assert!(d.as_bytes() == ed.as_bytes(), "{name}: byte {at} = {v}");
         }
         let dict = ed.as_bytes();
-        for v in [2u8, 3, 255] {
+        for v in [3u8, 4, 255] {
             let mut junk = vec![0u8; r.range(0, 300)];
             r.fill(&mut junk);
             let mut b57 = [0u8; 3];
@@ -390,13 +377,13 @@ fn dict_from_encoder_blob_reads_any_version() {
             for (what, x) in [
                 (
                     "nothing after the dictionary",
-                    newer_blob(dict, v, [0, 14, 0], &[]),
+                    other_blob(dict, v, [0, 14, 0], &[]),
                 ),
                 (
                     "other bytes after the dictionary",
-                    newer_blob(dict, v, b57, &junk),
+                    other_blob(dict, v, b57, &junk),
                 ),
-                ("the v1 rest", {
+                ("the same rest", {
                     let mut x = b.clone();
                     x[4] = v;
                     x
@@ -430,6 +417,24 @@ fn dict_from_encoder_blob_reads_any_version() {
     }
 }
 
+/// Version 1 had one index of 2^14 slots of 4 bytes. It is not loaded, but its dictionary is still
+/// read, and its checksum checked.
+#[test]
+fn a_version_1_blob_gives_its_dictionary() {
+    let dict = &train64k()[..1000];
+    let mut x = other_blob(dict, 1, [0, 14, 0], &[0xFF; 4 << 14]);
+    x.extend([0; 8]);
+    reseal(&mut x);
+    assert_eq!(
+        EncoderDict::from_bytes(&x).err(),
+        Some(Error::UnsupportedVersion(1))
+    );
+    assert_eq!(Dict::from_encoder_blob(&x).unwrap().as_bytes(), dict);
+    let last = x.len() - 9;
+    x[last] ^= 1;
+    assert_eq!(Dict::from_encoder_blob(&x).err(), Some(Error::Corrupt));
+}
+
 /// A blob whose prefix is not valid is an error (FORMAT.md §4 classes where named).
 #[test]
 fn dict_from_encoder_blob_rejects_a_bad_prefix() {
@@ -449,9 +454,9 @@ fn dict_from_encoder_blob_rejects_a_bad_prefix() {
             "{k} bytes: shorter than the fixed prefix"
         );
     }
-    // dict_len above MAX_DICT_SIZE, in a v1 and in a newer blob.
-    for v in [1u8, 2] {
-        let mut x = newer_blob(&[7u8; 100], v, [0, 14, 0], &[0; 64]);
+    // dict_len above MAX_DICT_SIZE, in this and in a newer version.
+    for v in [2u8, 3] {
+        let mut x = other_blob(&[7u8; 100], v, [0, 14, 0], &[0; 64]);
         x[8..12].copy_from_slice(&65_536u32.to_le_bytes());
         assert_eq!(
             Dict::from_encoder_blob(&x).err(),
@@ -460,8 +465,8 @@ fn dict_from_encoder_blob_rejects_a_bad_prefix() {
         );
     }
     // The dictionary runs past the end of the blob (the prefix is truncated).
-    for v in [1u8, 2] {
-        let x = newer_blob(&[7u8; 100], v, [0, 14, 0], &[]);
+    for v in [2u8, 3] {
+        let x = other_blob(&[7u8; 100], v, [0, 14, 0], &[]);
         for k in [12usize, 13, 60, 111] {
             assert!(
                 Dict::from_encoder_blob(&x[..k]).is_err(),

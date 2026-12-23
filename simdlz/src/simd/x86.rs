@@ -42,26 +42,9 @@ pub(crate) static SSE42: Kernels = kernels_of!(Isa::Sse42, sse42);
 pub(crate) static AVX2: Kernels = kernels_of!(Isa::Avx2, avx2);
 
 impl Simd for Sse42 {
-    const CMP_W: usize = 16;
     // The word of four offsets costs a register across the group, and extracting offsets 1..3
     // from it takes 2-3 instructions each against one load.
     const DEC_OFF_LOADS: bool = true;
-    #[inline(always)]
-    unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
-        // SAFETY: the caller guarantees 16 readable bytes at a and b; loadu has no alignment
-        // requirement; SSE2 is baseline on x86-64.
-        let eq = unsafe {
-            _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128(a.cast()),
-                _mm_loadu_si128(b.cast()),
-            ))
-        } as u32;
-        if eq == 0xFFFF {
-            16
-        } else {
-            (!eq).trailing_zeros() as usize
-        }
-    }
     #[inline(always)]
     unsafe fn copy16(d: *mut u8, s: *const u8) {
         // SAFETY: caller guarantees 16 readable bytes at s, 16 writable at d.
@@ -233,25 +216,8 @@ impl Simd for Sse42 {
 }
 
 impl Simd for Avx2 {
-    const CMP_W: usize = 32;
     // AVX2 uses the SSE4.2 choice and its speed has not been measured.
     const DEC_OFF_LOADS: bool = true;
-    #[inline(always)]
-    unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
-        // SAFETY: the caller guarantees 32 readable bytes at a and b; only compiled into the
-        // AVX2 entry points.
-        let eq = unsafe {
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(
-                _mm256_loadu_si256(a.cast()),
-                _mm256_loadu_si256(b.cast()),
-            ))
-        } as u32;
-        if eq == u32::MAX {
-            32
-        } else {
-            (!eq).trailing_zeros() as usize
-        }
-    }
     #[inline(always)]
     unsafe fn copy16(d: *mut u8, s: *const u8) {
         // SAFETY: as Sse42.

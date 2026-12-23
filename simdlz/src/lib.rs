@@ -112,7 +112,7 @@ pub const MAX_DICT_SIZE: usize = 65_535;
 /// The length of the longest block that `raw_len` bytes of input can compress to.
 ///
 /// A destination of this size is always large enough for [`Compressor::compress_block_into`]. The
-/// result is slightly more than `raw_len`, because input that does not get smaller is stored
+/// result is slightly more than `raw_len`, because input that hardly gets smaller is stored
 /// uncompressed behind a short header.
 ///
 /// Saturates at `usize::MAX`.
@@ -369,7 +369,7 @@ pub fn train_dictionary_with(samples: &[&[u8]], params: &TrainParams) -> Result<
 /// [`Error::InvalidParams`] if `max_size` is 0, and [`Error::DictTooLarge`] if it is more than
 /// [`MAX_DICT_SIZE`].
 pub fn train_encoder_dictionary(samples: &[&[u8]], max_size: usize) -> Result<EncoderDict, Error> {
-    train_encoder_dictionary_on(Kernels::detect(), samples, &TrainParams::new(max_size)?)
+    train_encoder_dictionary_with(samples, &TrainParams::new(max_size)?)
 }
 
 /// Like [`train_encoder_dictionary`], with the given parameters.
@@ -381,17 +381,9 @@ pub fn train_encoder_dictionary_with(
     samples: &[&[u8]],
     params: &TrainParams,
 ) -> Result<EncoderDict, Error> {
-    train_encoder_dictionary_on(Kernels::detect(), samples, params)
-}
-
-fn train_encoder_dictionary_on(
-    k: &'static Kernels,
-    samples: &[&[u8]],
-    params: &TrainParams,
-) -> Result<EncoderDict, Error> {
     let prefix = train::concat(samples);
     let bytes = train::train(&prefix, params);
-    EncoderDict::with_replay(&bytes, &prefix, k.build_replay)
+    EncoderDict::with_replay(&bytes, &prefix)
 }
 
 // ------------------------------------------------------------------ contexts
@@ -399,7 +391,11 @@ fn train_encoder_dictionary_on(
 /// Compresses blocks, with or without a dictionary.
 ///
 /// It keeps its working memory between calls, so reuse one for many blocks. The memory grows to fit
-/// the largest block so far. A block does not depend on the blocks before it.
+/// the largest block so far, and the largest dictionary, of which it holds a copy. A block does not
+/// depend on the blocks before it.
+///
+/// Changing the dictionary copies the new one, so with several dictionaries and small blocks, use a
+/// compressor for each or group the blocks by dictionary.
 ///
 /// ```
 /// use simdlz::Compressor;
@@ -448,9 +444,10 @@ impl Compressor {
             level: Level::Default,
         }
     }
-    /// Allocates the working memory for blocks of up to `max_raw_len` bytes of input, with or without
-    /// a dictionary. Later calls for such blocks allocate nothing, except to grow the output of
-    /// [`Compressor::compress_block_append`].
+    /// Allocates the working memory for blocks of up to `max_raw_len` bytes of input. Later calls for
+    /// such blocks allocate nothing, except to grow the output of
+    /// [`Compressor::compress_block_append`], and for a dictionary: the first block that uses one
+    /// allocates room for its bytes and a block, and so does the first with a longer one.
     ///
     /// # Errors
     ///
@@ -460,8 +457,6 @@ impl Compressor {
             return Err(Error::InputTooLarge);
         }
         self.s.reserve(max_raw_len);
-        // Whether these blocks will have a dictionary is not known here.
-        self.s.reserve_index_copy(max_raw_len);
         Ok(())
     }
     /// Compresses `src` into one block at the start of `dst`, and returns the length of the block.
@@ -516,8 +511,9 @@ impl Compressor {
             match dict {
                 // An empty dictionary has no matches: the loop without one is the faster way.
                 Some(d) if !d.as_bytes().is_empty() => {
-                    self.s.reserve_index_copy(src.len());
-                    (self.k.encode_dict)(&mut self.s, src, &d.index(), dst, cap)
+                    let ix = d.index();
+                    self.s.load_dict(&ix);
+                    (self.k.encode_dict)(&mut self.s, src, &ix, dst, cap)
                 }
                 _ => (self.k.encode_plain)(&mut self.s, src, dst, cap),
             }
@@ -1077,7 +1073,7 @@ pub mod __internal {
     pub enum KernelSet {
         /// The tables of one ISA.
         Isa(Isa),
-        /// Scalar primitives, AVX2 control flow (32-byte compare width).
+        /// Scalar primitives, AVX2 control flow.
         ScalarW32,
     }
 
@@ -1120,15 +1116,16 @@ pub mod __internal {
         let _ = level;
         EncoderDict::new(bytes)
     }
-    /// [`crate::train_encoder_dictionary`] with the replay index built on `k`.
+    /// [`crate::train_encoder_dictionary`] with the index built on `k` (plain Rust as well).
     pub fn train_encoder_dictionary(
         samples: &[&[u8]],
         max_size: usize,
         level: Level,
         k: KernelSet,
     ) -> Result<EncoderDict, Error> {
+        table(k)?;
         let _ = level;
-        crate::train_encoder_dictionary_on(table(k)?, samples, &crate::TrainParams::new(max_size)?)
+        crate::train_encoder_dictionary(samples, max_size)
     }
     /// The path a slice decode (`decompress_block_into`) took.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
