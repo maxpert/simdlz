@@ -27,8 +27,7 @@ struct Group {
     data_sets: &'static [(&'static str, &'static str)],
 }
 
-/// The first group was also used to choose the compressor's settings. The second was not, apart
-/// from confirming the block size at which the dictionary search changes.
+/// The compressor's first settings were chosen on the first group. The second was added later.
 const GROUPS: [Group; 2] = [
     Group {
         mean: "MEAN-6",
