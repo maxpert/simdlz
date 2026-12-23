@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use common::api::{class, mutate, seeds};
 use common::format::{lits, op, plan, rep};
-use common::frame::{self as model, Header, Record, TRAILER};
+use common::frame::{self as model, Header, Record, LAST, SHORT, TOTAL, TRAILER};
 use common::golden::{self, xxh3};
 use common::inputs::{gen, Rng};
 use common::vectors::random_block;
@@ -119,7 +119,7 @@ fn from_hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The two frames that FORMAT.md §2.7 spells out.
+/// The three frames that FORMAT.md §2.7 spells out.
 #[test]
 fn the_examples_of_the_specification() {
     let empty = from_hex("53 44 4C 5A 02 02 0C CA 00 00 02 FA D3 14 64");
@@ -145,6 +145,16 @@ fn the_examples_of_the_specification() {
     );
     assert_eq!(f, want);
     expect(&f, None, 259, Ok(&content), "two records");
+
+    let h = Header::new(256, true).flag(TRAILER);
+    let rs = [Record::short(b"abc".to_vec(), 3), Record::end()];
+    let f = [model::write(&h, &rs), model::trailer(&h, 0, b"hi")].concat();
+    let want = from_hex(
+        "53 44 4C 5A 02 0A 08 CC 03 00 04 02 00 61 62 63 2A 27 C5 E2 00 00 02 27 02 CF 5F \
+         00 00 00 00 02 00 00 00 8C EB 1D 7A 68 69",
+    );
+    assert_eq!(f, want);
+    expect(&f, None, 3, Ok(b"abc"), "a flush and a trailer");
 }
 
 /// `compress` writes exactly the frame that §2.8 says: the content size only above one block, and
@@ -217,6 +227,64 @@ fn frames_of_a_streaming_writer_are_read() {
     }
 }
 
+/// A writer that flushes: short records of any length from 1 byte to a full block, at the start,
+/// between full ones, in a row and before either end.
+#[test]
+fn short_records_are_read_everywhere() {
+    let d = dict();
+    for bs in [256usize, 65_536] {
+        for (lens, last) in [
+            (&[1usize][..], 0),
+            (&[1, 1, 1], 1),
+            (&[bs], 0),
+            (&[bs - 1, bs, 5], bs),
+            (&[300 % bs, 2, bs / 2 + 1], 17),
+        ] {
+            // Each length twice, with a full record behind each pair.
+            let lens: Vec<_> = lens
+                .iter()
+                .flat_map(|&n| [(n, true), (n, true), (bs, false)])
+                .collect();
+            let n = lens.iter().map(|l| l.0).sum::<usize>() + last;
+            let src = gen("text", 11, n);
+            for (checks, dict) in [(false, None), (true, None), (true, Some(&d))] {
+                let mut c = Compressor::new();
+                let mut rest = &src[..];
+                let mut block = |n: usize| {
+                    let (b, behind) = rest.split_at(n);
+                    rest = behind;
+                    let mut v = Vec::new();
+                    c.compress_block_append(b, dict.map(|d| &d.enc), &mut v)
+                        .unwrap();
+                    v
+                };
+                let mut rs: Vec<_> = lens
+                    .iter()
+                    .map(|&(n, short)| match short {
+                        true => Record::short(block(n), n),
+                        false => Record::full(block(n)),
+                    })
+                    .collect();
+                rs.push(match last {
+                    0 => Record::end(),
+                    _ => Record::last(block(last), last),
+                });
+                let h = header(bs, checks, dict);
+                let ctx = format!("{n} B, block size {bs}, checks {checks}");
+                for h in [h.clone(), h.clone().size(n as u64)] {
+                    let f = model::write(&h, &rs);
+                    expect(&f, dict, n, Ok(&src), &ctx);
+                    expect(&f, dict, n - 1, Err("LimitExceeded"), &ctx);
+                }
+                for wrong in [n - 1, n + 1] {
+                    let f = model::write(&h.clone().size(wrong as u64), &rs);
+                    expect(&f, dict, usize::MAX, Err("Corrupt"), &ctx);
+                }
+            }
+        }
+    }
+}
+
 /// A dictionary that the frame does not need is ignored.
 #[test]
 fn an_unneeded_dictionary_is_ignored() {
@@ -239,15 +307,18 @@ fn trailers_are_verified_and_skipped() {
         let body = model::write(&h, &records(&src, 256, None, true));
         let with = |t: &[u8]| [&body, t].concat();
         for n in [0usize, 1, 5000] {
-            let mut f = with(&model::trailer(&h, &gen("random", 3, n)));
-            let ctx = format!("trailer of {n} bytes, checks {checks}");
-            expect(&f, None, 600, Ok(&src), &ctx);
-            // The next frame starts behind it.
-            f.extend(stream(b"next", 256, checks, None));
-            expect(&f, None, 604, Ok(&[&src[..], b"next"].concat()), &ctx);
+            // Private, reserved and free tags: none is known, so all are skipped.
+            for tag in [0, 1, 0xFFFF, 0x1_0000, u32::MAX] {
+                let mut f = with(&model::trailer(&h, tag, &gen("random", 3, n)));
+                let ctx = format!("trailer {tag:#x} of {n} bytes, checks {checks}");
+                expect(&f, None, 600, Ok(&src), &ctx);
+                // The next frame starts behind it.
+                f.extend(stream(b"next", 256, checks, None));
+                expect(&f, None, 604, Ok(&[&src[..], b"next"].concat()), &ctx);
+            }
         }
-        for i in 0..8 {
-            let mut t = model::trailer(&h, b"opaque");
+        for i in 0..12 {
+            let mut t = model::trailer(&h, 7, b"opaque");
             t[i] ^= 0x10;
             expect(
                 &with(&t),
@@ -258,9 +329,9 @@ fn trailers_are_verified_and_skipped() {
             );
         }
         // A trailer that is longer than any input, and one whose check lacks H.
-        let t = model::trailer_head(&h, u32::MAX);
+        let t = model::trailer_head(&h, 0, u32::MAX);
         expect(&with(&t), None, 600, Err("Truncated"), "n = 2^32 - 1");
-        let t = [[0; 4], model::low32(&[0; 4]).to_le_bytes()].concat();
+        let t = [&[0; 8][..], &model::low32(&[0; 8]).to_le_bytes()].concat();
         expect(
             &with(&t),
             None,
@@ -387,6 +458,16 @@ fn one_reject_per_rule() {
             "Unsupported",
             &format!("flags bit {bit}"),
         );
+        // A later version may give block_log2 another meaning together with the flag.
+        let h = Header {
+            block_log2: 40,
+            ..h
+        };
+        no(
+            &model::write(&h, &rs),
+            "Unsupported",
+            &format!("flags bit {bit}, and block_log2 40"),
+        );
     }
 
     // Dictionary.
@@ -417,7 +498,7 @@ fn one_reject_per_rule() {
         ..rs[i].clone()
     };
     for i in 0..3 {
-        for bit in 18..24 {
+        for bit in 19..24 {
             let f = bad(&h, i, word(i, &|w| w | 1 << bit));
             no(
                 &f,
@@ -426,6 +507,36 @@ fn one_reject_per_rule() {
             );
         }
     }
+    for checks in [false, true] {
+        let h = Header::new(256, checks);
+        for i in 0..3 {
+            let both = Record {
+                word: rs[i].word | LAST | SHORT,
+                raw_len: Some(88),
+                ..rs[i].clone()
+            };
+            no(&bad(&h, i, both), "Corrupt", "short and last");
+        }
+        let empty = |word| Record {
+            word,
+            raw_len: None,
+            block: vec![],
+        };
+        for word in [SHORT, SHORT | LAST] {
+            no(&bad(&h, 1, empty(word)), "Corrupt", "total 0 and short");
+            // Nothing behind the word is needed to tell.
+            let f = [&h.bytes()[..], &word.to_le_bytes()[..3]].concat();
+            no(&f, "Corrupt", "total 0 and short, and nothing behind it");
+        }
+    }
+    let f = bad(&h, 1, Record::short(vec![7; 89], 88));
+    no(&f, "Corrupt", "total over raw_len in a short record");
+    let f = bad(&h, 1, Record::short(vec![7; 88], 257));
+    no(
+        &f,
+        "Corrupt",
+        "raw_len over the block size in a short record",
+    );
     let f = bad(&h, 1, Record::full(vec![]));
     no(&f, "Corrupt", "total 0 in a full record");
     let f = bad(&h, 1, Record::full(vec![7; 257]));
@@ -487,6 +598,15 @@ fn one_reject_per_rule() {
     let mut f = good.clone();
     f[last.start + 3] += 1;
     no(&f, "ChecksumMismatch", "raw_len of the last record");
+    // Without the check, both of these would be read as other content.
+    let short = bad(&h, 1, Record::short(vec![7; 9], 200));
+    let at = model::read_frame(&good, 0, None, 600).unwrap().records[1].start;
+    let mut f = short.clone();
+    f[at + 3] += 1;
+    no(&f, "ChecksumMismatch", "raw_len of a short record");
+    let mut f = short;
+    f[at + 2] ^= (SHORT >> 16) as u8;
+    no(&f, "ChecksumMismatch", "a short record made a full one");
 
     // Blocks. The check comes first.
     let reserved = [&[0, 0, 1][..], &[7; 20]].concat();
@@ -517,9 +637,13 @@ fn samples(d: &D) -> Vec<(&'static str, Vec<u8>, Vec<u8>, bool)> {
     let h = Header::new(256, true).flag(TRAILER);
     let trailer = [
         model::write(&h, &records(&src, 256, None, true)),
-        model::trailer(&h, b"opaque"),
+        model::trailer(&h, 0x1_0000, b"opaque"),
     ]
     .concat();
+    let mut rs = records(&src[..256], 256, None, true);
+    rs.insert(1, Record::short(b"flush".to_vec(), 5));
+    let short = model::write(&Header::new(256, true), &rs);
+    let short_content = [&src[..256], b"flush"].concat();
     let one_shot =
         |dict: Option<&D>| frame::compress(&src, dict.map(|d| &d.enc), &opts(true, 256)).unwrap();
     vec![
@@ -533,6 +657,7 @@ fn samples(d: &D) -> Vec<(&'static str, Vec<u8>, Vec<u8>, bool)> {
         ("one-shot", one_shot(None), src.clone(), false),
         ("one-shot, dictionary", one_shot(Some(d)), src.clone(), true),
         ("trailer", trailer, src, false),
+        ("short record", short, short_content, false),
     ]
 }
 
@@ -584,9 +709,11 @@ fn every_flipped_bit_is_noticed() {
             m[i] ^= 1 << (bit % 8);
             let ctx = format!("{name}: bit {} of byte {i}", bit % 8);
             let got = read(&m, dict, 1 << 20);
-            // The word of a record, and raw_len of the last one, come before its block.
-            let in_block = layout.records.iter().enumerate().any(|(k, r)| {
-                let lens = if k + 1 == layout.records.len() { 5 } else { 3 };
+            // The word of a record, and raw_len if it is stored, come before its block.
+            let in_block = layout.records.iter().any(|r| {
+                let word = u32::from_le_bytes([f[r.start], f[r.start + 1], f[r.start + 2], 0]);
+                let stored = word & (LAST | SHORT) != 0 && word & TOTAL != 0;
+                let lens = if stored { 5 } else { 3 };
                 (r.start + lens..r.end).contains(&i)
             });
             if layout.opaque.contains(&i) {
@@ -653,8 +780,8 @@ fn moved_records_break_the_chain() {
 
 // ------------------------------------------------------------------ random frames
 
-/// Random frames, valid and not, against the reference reader: the same content, or an error from
-/// both. Never a panic, and never more than the limit.
+/// Random frames, valid and not, against the reference reader: the same content, or the same error.
+/// Never a panic, and never more than the limit.
 #[test]
 fn random_frames_agree_with_the_reference_reader() {
     let small = gen("text", 10, 500);
@@ -676,12 +803,14 @@ fn random_frames_agree_with_the_reference_reader() {
         }
         let dict = (r.below(8) > 0).then_some(&small);
         let max = [usize::MAX, usize::MAX, 1 << 20, 600, 0][r.below(5) as usize];
-        let want = model::read(&f, dict.map(|d| &d.bytes[..]), max as u64);
+        // The crate accepts no more than an allocation can hold.
+        let most = max.min(isize::MAX as usize) as u64;
+        let want = model::read(&f, dict.map(|d| &d.bytes[..]), most);
         let got = catch_unwind(AssertUnwindSafe(|| read(&f, dict, max)))
             .unwrap_or_else(|_| panic!("seed {seed}: panicked; replay with SIMDLZ_SEED={seed}"));
         let want = want.map_err(|e| e.class());
         assert!(
-            got.as_ref().ok() == want.as_ref().ok(),
+            got == want,
             "seed {seed}: decompress gives {}, the reference reader {}; replay with SIMDLZ_SEED={seed}",
             brief(&got),
             brief(&want)
@@ -710,8 +839,14 @@ fn random_frame(r: &mut Rng, d: &D) -> Vec<u8> {
     let mut rs = Vec::new();
     let mut size = 0;
     for _ in 0..r.below(4) {
-        rs.push(Record::full(random_block(r, dict, bs, !with_dict).0));
-        size += bs;
+        if r.below(3) == 0 {
+            let n = r.range(64, bs);
+            rs.push(Record::short(random_block(r, dict, n, !with_dict).0, n));
+            size += n;
+        } else {
+            rs.push(Record::full(random_block(r, dict, bs, !with_dict).0));
+            size += bs;
+        }
     }
     if r.below(4) == 0 {
         rs.push(Record::end());
@@ -745,7 +880,8 @@ fn random_frame(r: &mut Rng, d: &D) -> Vec<u8> {
     let mut f = model::write(&h, &rs);
     if h.flags & TRAILER != 0 {
         let n = r.range(0, 20);
-        f.extend(model::trailer(&h, &gen("random", 1, n)));
+        let tag = r.below(1 << 32) as u32 >> r.below(32);
+        f.extend(model::trailer(&h, tag, &gen("random", 1, n)));
     }
     f
 }

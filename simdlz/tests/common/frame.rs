@@ -24,6 +24,8 @@ pub const TRAILER: u8 = 8;
 pub const TOTAL: u32 = (1 << 17) - 1;
 /// Bit 17 of a record's word.
 pub const LAST: u32 = 1 << 17;
+/// Bit 18 of a record's word.
+pub const SHORT: u32 = 1 << 18;
 
 pub fn low32(b: &[u8]) -> u32 {
     xxh3_64(b) as u32
@@ -104,6 +106,14 @@ impl Record {
             block,
         }
     }
+    /// A record before the last one that need not be full.
+    pub fn short(block: Vec<u8>, raw_len: usize) -> Record {
+        Record {
+            word: SHORT | block.len() as u32,
+            raw_len: Some(raw_len),
+            block,
+        }
+    }
     pub fn last(block: Vec<u8>, raw_len: usize) -> Record {
         Record {
             word: LAST | block.len() as u32,
@@ -152,15 +162,15 @@ fn next_check(record: &[u8], h: u32, i: u32, before: u32) -> u32 {
         .wrapping_add(before)
 }
 
-/// The first 8 bytes of a trailer, for `n` more.
-pub fn trailer_head(h: &Header, n: u32) -> Vec<u8> {
-    let n = n.to_le_bytes();
-    let n_check = low32(&n).wrapping_add(h.h());
-    [n, n_check.to_le_bytes()].concat()
+/// The first 12 bytes of a trailer, for `n` more.
+pub fn trailer_head(h: &Header, tag: u32, n: u32) -> Vec<u8> {
+    let b = [tag.to_le_bytes(), n.to_le_bytes()].concat();
+    let n_check = low32(&b).wrapping_add(h.h());
+    [&b[..], &n_check.to_le_bytes()].concat()
 }
 
-pub fn trailer(h: &Header, opaque: &[u8]) -> Vec<u8> {
-    [&trailer_head(h, opaque.len() as u32), opaque].concat()
+pub fn trailer(h: &Header, tag: u32, opaque: &[u8]) -> Vec<u8> {
+    [&trailer_head(h, tag, opaque.len() as u32), opaque].concat()
 }
 
 // ------------------------------------------------------------------ reader
@@ -263,11 +273,14 @@ pub fn read_frame(src: &[u8], at: usize, dict: Option<&[u8]>, limit: u64) -> Res
         _ => Some(r.int(4)? as u32),
     };
     let h = low32(&src[at..r.at]);
-    if r.take(1)?[0] != h as u8 || !(8..=16).contains(&block_log2) {
+    if r.take(1)?[0] != h as u8 {
         return Err(FErr::BadHeader);
     }
     if flags & !(DICT | CHECKS | SIZE | TRAILER) != 0 {
         return Err(FErr::Unsupported);
+    }
+    if !(8..=16).contains(&block_log2) {
+        return Err(FErr::BadHeader);
     }
     let dict = match (dict_id, dict) {
         (None, _) => &[],
@@ -288,10 +301,11 @@ pub fn read_frame(src: &[u8], at: usize, dict: Option<&[u8]>, limit: u64) -> Res
         let word = r.int(3)? as u32;
         let total = (word & TOTAL) as usize;
         let last = word & LAST != 0;
-        if word & !(TOTAL | LAST) != 0 || (total == 0 && !last) {
+        let short = word & SHORT != 0;
+        if word & !(TOTAL | LAST | SHORT) != 0 || (last && short) || (total == 0 && !last) {
             return Err(FErr::Corrupt);
         }
-        let raw_len = match (last, total) {
+        let raw_len = match (last || short, total) {
             (false, _) => block_size,
             (true, 0) => 0,
             (true, _) => r.int(2)? as usize + 1,
@@ -324,8 +338,9 @@ pub fn read_frame(src: &[u8], at: usize, dict: Option<&[u8]>, limit: u64) -> Res
     // Trailer.
     let mut n = 0;
     if flags & TRAILER != 0 {
-        let b = r.take(4)?;
-        n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        // The tag, then n. No tag is known, so all are skipped.
+        let b = r.take(8)?;
+        n = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
         if r.int(4)? as u32 != low32(b).wrapping_add(h) {
             return Err(FErr::ChecksumMismatch);
         }

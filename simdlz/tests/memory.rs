@@ -566,11 +566,49 @@ fn frames_do_not_allocate_what_they_only_claim() {
     }
     let h = Header::new(256, true).flag(TRAILER);
     let mut f = model::write(&h, &[Record::end()]);
-    f.extend(model::trailer_head(&h, u32::MAX));
+    f.extend(model::trailer_head(&h, 0, u32::MAX));
     let (r, n) = count_big(MIB, || frame::decompress(&f, None, usize::MAX));
     let r = r.map_err(|e| format!("{e:?}"));
     assert_eq!(r, Err("Truncated".to_string()), "trailer of 4 GiB");
     assert_eq!(n, 0, "trailer of 4 GiB: allocations of 1 MiB or more");
+}
+
+/// Without a content size, the output grows in steps that at least double it, but never past the
+/// caller's limit and the working room of the decoder.
+#[cfg(feature = "frame")]
+#[test]
+fn an_unknown_size_grows_the_output_up_to_the_limit() {
+    use common::frame::{self as model, Header, Record};
+    use simdlz::frame;
+    let t = train64k();
+    let d = Dict::new(&t).unwrap();
+    let ed = EncoderDict::new(&t).unwrap();
+    let room = simdlz::decompressed_buffer_len(0);
+    // 293 KiB: the doubled capacities from one block on are 256 and 512 KiB, or nearly so.
+    let n = 300_000;
+    let src = gen("text", 12, n);
+    for bs in [256usize, 65_536] {
+        for (ed, dict) in [(None, None), (Some(&ed), Some(&d))] {
+            let mut c = Compressor::new();
+            let mut rs: Vec<Record> = src
+                .chunks(bs)
+                .map(|b| Record::short(encode_all(&mut c, b, ed, "chunk"), b.len()))
+                .collect();
+            rs.push(Record::end());
+            let mut h = Header::new(bs, true);
+            if dict.is_some() {
+                h = h.dict(&t);
+            }
+            let f = model::write(&h, &rs);
+            let ctx = format!("block size {bs}, dictionary {}", dict.is_some());
+            let (out, big) = count_big(n + room + 1, || frame::decompress(&f, dict, n));
+            assert!(out.as_deref() == Ok(&src[..]), "{ctx}: content");
+            assert_eq!(big, 0, "{ctx}: allocations over the limit");
+            // From 256 bytes to 300,000 the size doubles 11 times. A few more are the decoder's.
+            let (_, all) = count(|| frame::decompress(&f, dict, n));
+            assert!(all <= 16, "{ctx}: {all} allocations");
+        }
+    }
 }
 
 /// The first reservation for a content size is at most 32 times the input that is left, and at most
