@@ -48,6 +48,9 @@ With a 64 KiB dictionary, not counted in the size:
 - On [single files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#single-files), LZ4 is still ahead in some
   cases: by up to 10% in compression, up to 34% in decompression (`osdb`, 1 KiB blocks, Intel laptop) and up to 4% in
   size.
+- Without a dictionary, blocks are decompressed into a buffer with some spare room, as `decompress_block_append` does.
+  Into a buffer of exactly the right size, LZ4 is faster for small blocks: by about 25 to 50% at 1 KiB on the two
+  machines, and by about 25% at 4 KiB on the Intel laptop.
 - Without a dictionary, ZXC decompresses faster than `simdlz`. zstd makes the smallest blocks.
 - With a dictionary, `simdlz`, LZ4 and zstd decode in place, directly behind the dictionary. ZXC does not.
 - Speeds are means of two runs. Both machines were shared with other work: on the Intel laptop, the averages at 1 KiB

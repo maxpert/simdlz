@@ -26,6 +26,10 @@ AVX2 has not been measured.
   no trainer, so it uses a dictionary made by zstd's.
 - **Decompression with a dictionary:** `simdlz`, LZ4 and zstd decode in place, directly behind the dictionary, which
   is the fastest way to use them. ZXC has no such call: it copies each block out of a buffer of its own.
+- **Decompression without a dictionary:** every codec writes to a buffer with spare room behind the block. `simdlz` is
+  slower without it. In a separate test with buffers of exactly the block's
+  size, on the six data sets, LZ4 was 1.27 times as fast as `simdlz` at 1 KiB on the M3 Pro, and 1.5 times at 1 KiB and
+  1.23 times at 4 KiB on the i7. At 16 and 64 KiB, `simdlz` was faster.
 - **Compression with a dictionary:** LZ4 is fastest when each block is first copied directly behind the dictionary, so
   the benchmark does that. The time includes the copy.
 - **Noise:** each figure is the mean of two runs, and both machines were shared with other work. On the i7, the averages
