@@ -21,12 +21,12 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, APPEND_ROOM};
 
 const MAGIC: [u8; 4] = *b"SDLZ";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const F_DICT: u8 = 1;
 const F_CHECK: u8 = 2;
-/// The shortest block. A frame stores each block's length less this, as a u16: the longest block
-/// has 65,538 bytes.
-const MIN_BLOCK: usize = 3;
+/// The shortest block. A frame stores each block's length less this, as a u16: the longest block has
+/// 65,536 bytes.
+const MIN_BLOCK: usize = 1;
 /// Bytes of a block's length.
 const LEN_BYTES: usize = 2;
 
@@ -109,7 +109,7 @@ pub fn compress(
         let at = f.len();
         f.extend_from_slice(&[0; LEN_BYTES]);
         let len = c.compress_block_append(chunk, dict, &mut f)?;
-        // 3 <= len <= 65,538.
+        // 1 <= len <= 65,536.
         f[at..at + LEN_BYTES].copy_from_slice(&((len - MIN_BLOCK) as u16).to_le_bytes());
     }
     if opts.checksum {

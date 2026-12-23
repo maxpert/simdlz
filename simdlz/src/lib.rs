@@ -92,9 +92,9 @@ pub mod frame;
 pub use dict::{Dict, EncoderDict};
 pub use train::TrainParams;
 
-use dec::{BTAIL, ZPAD};
+use dec::{BTAIL, COPY_MAX, ZPAD};
 use enc::{EncScratch, DIRECT_ROOM};
-use format::{check_raw_len, RAW_HEADER, RLE_ROOM};
+use format::check_raw_len;
 
 /// Spare capacity [`Decompressor::decompress_block_append`] reserves past `raw_len`.
 #[cfg(feature = "frame")]
@@ -111,11 +111,8 @@ pub const MAX_DICT_SIZE: usize = 65_535;
 
 /// The length of the longest block that `raw_len` bytes of input can compress to.
 ///
-/// A destination of this size is always large enough for [`Compressor::compress_block_into`]. The
-/// result is slightly more than `raw_len`, because input that hardly gets smaller is stored
-/// uncompressed behind a short header.
-///
-/// Saturates at `usize::MAX`.
+/// It is `raw_len`: input that hardly gets smaller is stored as it is. A destination of this size is
+/// always large enough for [`Compressor::compress_block_into`].
 ///
 /// ```
 /// let data = [7u8; 1000];
@@ -126,7 +123,7 @@ pub const MAX_DICT_SIZE: usize = 65_535;
 /// # Ok::<(), simdlz::Error>(())
 /// ```
 pub const fn max_compressed_len(raw_len: usize) -> usize {
-    raw_len.saturating_add(RAW_HEADER)
+    raw_len
 }
 
 /// The destination size at which [`Compressor::compress_block_into`] is fastest for `src_len`
@@ -177,7 +174,7 @@ pub enum Error {
     /// The input to compress is empty, or `raw_len` is 0. A block holds at least one byte.
     EmptyInput,
     /// The input, `raw_len` or the length to reserve is more than [`MAX_BLOCK_SIZE`], or a block is
-    /// longer than any block of `raw_len` bytes can be.
+    /// longer than `raw_len`.
     InputTooLarge,
     /// A dictionary, or the size requested for one, is more than [`MAX_DICT_SIZE`].
     DictTooLarge,
@@ -188,10 +185,9 @@ pub enum Error {
     InvalidParams,
     /// This CPU, or this build, does not support the requested instruction set.
     IsaUnavailable(Isa),
-    /// The header of a block, a frame or a saved [`EncoderDict`] is cut short or damaged. For a
-    /// block, this is also the usual result of passing too few or too many bytes.
+    /// The header of a block, a frame or a saved [`EncoderDict`] is cut short or damaged.
     BadHeader,
-    /// The first byte is not that of a block that this version can read.
+    /// The block is of a kind that this version cannot read, or it is damaged.
     Unsupported,
     /// The data is damaged in a way that no other variant describes.
     Corrupt,
@@ -556,14 +552,6 @@ impl Compressor {
     }
 }
 
-/// Makes `rle` hold `n` bytes of RLE literals plus the decoder's slack without allocating later.
-fn reserve_rle(rle: &mut Vec<u8>, n: usize) {
-    if rle.capacity() < n + RLE_ROOM {
-        rle.clear();
-        rle.reserve_exact(n + RLE_ROOM);
-    }
-}
-
 /// The argument checks of the slice decode entries: `raw_len` in range, then `dst` at least
 /// `raw_len` bytes.
 #[inline(always)]
@@ -582,7 +570,7 @@ trait PathSink {
     /// Straight into `dst` with the padded loop.
     #[inline(always)]
     fn padded_direct(&mut self) {}
-    /// Exactly into `dst[..n]`.
+    /// Exactly into `dst[..n]`, straight or by way of the context's own buffer.
     #[inline(always)]
     fn exact(&mut self) {}
     /// Behind the dictionary in the context's buffer, then copied.
@@ -591,14 +579,24 @@ trait PathSink {
 }
 impl PathSink for () {}
 
-/// Decodes a block without a dictionary of `n` bytes (checked by [`check_dst`]) into `dst`:
-/// straight in `dst` with the padded loop of `decompress_block_append` when it has
-/// [`decompressed_buffer_len`]`(n)` bytes, otherwise exactly into `dst[..n]`. Writes nothing
-/// past `dst[..n + ZPAD]`.
+/// The memory that [`dec_slice`] needs to decode a block of `n` bytes, if `dst` has no working room.
+#[inline(always)]
+const fn exact_room(n: usize) -> usize {
+    if n <= COPY_MAX {
+        n + ZPAD
+    } else {
+        0
+    }
+}
+
+/// Decodes a block without a dictionary of `n` bytes (checked by [`check_dst`]) into `dst[..n]`:
+/// straight, if `dst` has [`decompressed_buffer_len`]`(n)` bytes or the block is long, otherwise into
+/// `buf`, which has [`exact_room`]`(n)` bytes, and then copied. Writes nothing past
+/// `dst[..n + ZPAD]`.
 #[inline(always)]
 fn dec_slice<P: PathSink>(
     k: &'static Kernels,
-    rle: &mut Vec<u8>,
+    buf: &mut [u8],
     src: &[u8],
     n: usize,
     dst: &mut [u8],
@@ -610,12 +608,18 @@ fn dec_slice<P: PathSink>(
         n + ZPAD
     } else {
         path.exact();
+        // A raw block needs no working room.
+        if n <= COPY_MAX && src.len() != n {
+            let buf = &mut buf[..n + ZPAD];
+            // SAFETY: the table's level is available; buf has n + ZPAD bytes; no dictionary.
+            unsafe { dec::decode(k, src, buf.as_mut_ptr(), 0, n, n + ZPAD) }?;
+            dst[..n].copy_from_slice(&buf[..n]);
+            return Ok(());
+        }
         n
     };
-    // SAFETY: the table's level is available; dst has cap >= n writable bytes, which is all
-    // dec_plain needs (it writes only below cap, reads only bytes it wrote, and checks every
-    // input bound).
-    unsafe { (k.dec_plain)(rle, src, n, dst.as_mut_ptr(), cap) }
+    // SAFETY: the table's level is available; dst has cap >= n bytes; no dictionary.
+    unsafe { dec::decode(k, src, dst.as_mut_ptr(), 0, n, cap) }
 }
 
 /// Decompresses blocks that were compressed without a dictionary.
@@ -637,17 +641,15 @@ fn dec_slice<P: PathSink>(
 /// ```
 pub struct Decompressor {
     k: &'static Kernels,
-    rle: Vec<u8>,
+    /// Where a block is decoded if its destination has no working room ([`exact_room`]). Only grows.
+    buf: Vec<u8>,
 }
 
 impl Decompressor {
     /// Creates a decompressor that uses the best instruction set of this CPU.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Decompressor {
-        Decompressor {
-            k: Kernels::detect(),
-            rle: Vec::new(),
-        }
+        Decompressor::on(Kernels::detect())
     }
     /// Creates a decompressor that uses `isa`.
     ///
@@ -655,10 +657,18 @@ impl Decompressor {
     ///
     /// [`Error::IsaUnavailable`] if `isa` is not available.
     pub fn with_isa(isa: Isa) -> Result<Decompressor, Error> {
-        Ok(Decompressor {
-            k: Kernels::for_isa(isa)?,
-            rle: Vec::new(),
-        })
+        Ok(Decompressor::on(Kernels::for_isa(isa)?))
+    }
+    fn on(k: &'static Kernels) -> Decompressor {
+        Decompressor { k, buf: Vec::new() }
+    }
+    /// Makes `buf` large enough for blocks of up to `n` bytes.
+    #[inline(always)]
+    fn ensure(&mut self, n: usize) {
+        let need = exact_room(n.min(COPY_MAX));
+        if self.buf.len() < need {
+            self.buf = vec![0; need];
+        }
     }
     /// Allocates the working memory for blocks of up to `max_raw_len` decompressed bytes. Later
     /// calls for such blocks allocate nothing, except to grow the output of
@@ -671,7 +681,7 @@ impl Decompressor {
         if max_raw_len > MAX_BLOCK_SIZE {
             return Err(Error::InputTooLarge);
         }
-        reserve_rle(&mut self.rle, max_raw_len);
+        self.ensure(max_raw_len);
         Ok(())
     }
     /// Decompresses the block `src` into `dst[..raw_len]` and returns `raw_len`.
@@ -706,7 +716,10 @@ impl Decompressor {
         path: &mut P,
     ) -> Result<usize, Error> {
         check_dst(raw_len, dst)?;
-        dec_slice(self.k, &mut self.rle, src, raw_len, dst, path)?;
+        if exact_room(raw_len) > 0 && dst.len() - raw_len < ZPAD {
+            self.ensure(raw_len);
+        }
+        dec_slice(self.k, &mut self.buf, src, raw_len, dst, path)?;
         Ok(raw_len)
     }
     /// Decompresses the block `src` and appends its `raw_len` bytes to `out`.
@@ -727,22 +740,20 @@ impl Decompressor {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         check_raw_len(raw_len)?;
-        out.reserve(raw_len + ZPAD);
         let len = out.len();
-        // SAFETY: the table's level is available; raw_len + ZPAD writable bytes at len (spare
-        // capacity); dec_plain reads only bytes it wrote and checks every input bound.
-        unsafe {
-            let dst = out.as_mut_ptr().add(len);
-            (self.k.dec_plain)(&mut self.rle, src, raw_len, dst, raw_len + ZPAD)
-        }?;
-        // SAFETY: on Ok the first raw_len spare bytes hold the block.
-        unsafe { out.set_len(len + raw_len) };
-        Ok(())
+        // The decoder also reads bytes that the block has not written yet, so they have to be
+        // initialised. It replaces them all.
+        out.resize(len + raw_len + ZPAD, 0);
+        let dst = &mut out[len..];
+        // SAFETY: the table's level is available; dst has raw_len + ZPAD bytes; no dictionary.
+        let r = unsafe { dec::decode(self.k, src, dst.as_mut_ptr(), 0, raw_len, dst.len()) };
+        out.truncate(if r.is_ok() { len + raw_len } else { len });
+        r
     }
     /// Turns this decompressor into one for blocks compressed with `dict`. It keeps the instruction
     /// set, and copies the dictionary.
     pub fn with_dict(self, dict: &Dict) -> DictDecompressor {
-        DictDecompressor::on(self.k, self.rle, dict.as_bytes())
+        DictDecompressor::on(self.k, dict.as_bytes())
     }
     /// Returns the instruction set in use.
     pub fn isa(&self) -> Isa {
@@ -750,7 +761,7 @@ impl Decompressor {
     }
     /// Returns the heap memory in use, in bytes.
     pub fn memory_bytes(&self) -> usize {
-        self.rle.capacity()
+        self.buf.capacity()
     }
 }
 
@@ -786,7 +797,6 @@ const BLOCK_LINE_OFFSET: usize = 32;
 /// ```
 pub struct DictDecompressor {
     k: &'static Kernels,
-    rle: Vec<u8>,
     /// `[lead | dictionary (dn) | block | BTAIL | unused]`, zero-initialised.
     buf: Vec<u8>,
     lead: usize,
@@ -799,7 +809,7 @@ impl DictDecompressor {
     /// Creates a decompressor for blocks compressed with `dict`, using the best instruction set of
     /// this CPU. Copies the dictionary.
     pub fn new(dict: &Dict) -> DictDecompressor {
-        DictDecompressor::on(Kernels::detect(), Vec::new(), dict.as_bytes())
+        DictDecompressor::on(Kernels::detect(), dict.as_bytes())
     }
     /// Creates a decompressor for blocks compressed with `dict` that uses `isa`. Copies the
     /// dictionary.
@@ -810,14 +820,12 @@ impl DictDecompressor {
     pub fn with_isa(dict: &Dict, isa: Isa) -> Result<DictDecompressor, Error> {
         Ok(DictDecompressor::on(
             Kernels::for_isa(isa)?,
-            Vec::new(),
             dict.as_bytes(),
         ))
     }
-    fn on(k: &'static Kernels, rle: Vec<u8>, dict: &[u8]) -> DictDecompressor {
+    fn on(k: &'static Kernels, dict: &[u8]) -> DictDecompressor {
         let mut d = DictDecompressor {
             k,
-            rle,
             buf: Vec::new(),
             lead: 0,
             dn: 0,
@@ -868,7 +876,6 @@ impl DictDecompressor {
             return Err(Error::InputTooLarge);
         }
         self.ensure(max_raw_len);
-        reserve_rle(&mut self.rle, max_raw_len);
         Ok(())
     }
     /// Replaces the dictionary with a copy of `dict`.
@@ -910,28 +917,32 @@ impl DictDecompressor {
         path: &mut P,
     ) -> Result<usize, Error> {
         check_dst(raw_len, dst)?;
+        self.ensure(raw_len);
         if self.dn == 0 {
-            dec_slice(self.k, &mut self.rle, src, raw_len, dst, path)?;
+            let buf = &mut self.buf[self.lead..];
+            dec_slice(self.k, buf, src, raw_len, dst, path)?;
             return Ok(raw_len);
         }
         // With a dictionary the block decodes behind it in the context's own buffer, then is
         // copied to dst[..raw_len] (a padded dst gains nothing: the copy is exact).
         path.dict_copy();
-        self.ensure(raw_len);
-        let (lead, dn) = (self.lead, self.dn);
-        // SAFETY: the table's level is available; buf[lead..] holds the dictionary then at least
-        // raw_len + BTAIL initialised bytes (ensure); dst[..raw_len] exists (check_dst);
-        // dec_own_into checks every input bound.
-        unsafe {
-            (self.k.dec_own_into)(
-                &mut self.rle,
-                &mut self.buf[lead..],
-                dn,
-                src,
-                &mut dst[..raw_len],
-            )
-        }?;
+        self.decode(src, raw_len)?;
+        dst[..raw_len].copy_from_slice(self.block(raw_len));
         Ok(raw_len)
+    }
+    /// Decodes a block of `n` bytes behind the dictionary.
+    #[inline(always)]
+    fn decode(&mut self, src: &[u8], n: usize) -> Result<(), Error> {
+        self.ensure(n);
+        let (lead, dn) = (self.lead, self.dn);
+        let buf = &mut self.buf[lead..][..dn + n + ZPAD];
+        // SAFETY: the table's level is available; buf holds the dictionary, then n + ZPAD bytes.
+        unsafe { dec::decode(self.k, src, buf.as_mut_ptr().add(dn), dn, n, n + ZPAD) }
+    }
+    /// The `n` bytes behind the dictionary.
+    #[inline(always)]
+    fn block(&self, n: usize) -> &[u8] {
+        &self.buf[self.lead + self.dn..][..n]
     }
     /// Decompresses the block `src` in internal memory and returns the `raw_len` bytes, which stay
     /// valid until the decompressor is used again.
@@ -945,11 +956,8 @@ impl DictDecompressor {
     /// - Another [`Error`] if `src` is not a valid block of `raw_len` bytes.
     pub fn decompress_block_ref(&mut self, src: &[u8], raw_len: usize) -> Result<&[u8], Error> {
         check_raw_len(raw_len)?;
-        self.ensure(raw_len);
-        let (lead, dn) = (self.lead, self.dn);
-        // SAFETY: as decompress_block_into.
-        unsafe { (self.k.dec_own_ref)(&mut self.rle, &mut self.buf[lead..], dn, src, raw_len) }?;
-        Ok(&self.buf[lead + dn..lead + dn + raw_len])
+        self.decode(src, raw_len)?;
+        Ok(self.block(raw_len))
     }
     /// Returns the instruction set in use.
     pub fn isa(&self) -> Isa {
@@ -957,7 +965,7 @@ impl DictDecompressor {
     }
     /// Returns the heap memory in use, in bytes, including the copy of the dictionary.
     pub fn memory_bytes(&self) -> usize {
-        self.buf.capacity() + self.rle.capacity()
+        self.buf.capacity()
     }
 }
 
@@ -1101,14 +1109,11 @@ pub mod __internal {
     }
     /// A decompressor on `k`.
     pub fn decompressor(k: KernelSet) -> Result<Decompressor, Error> {
-        Ok(Decompressor {
-            k: table(k)?,
-            rle: Vec::new(),
-        })
+        Ok(Decompressor::on(table(k)?))
     }
     /// A dictionary decompressor on `k`.
     pub fn dict_decompressor(dict: &Dict, k: KernelSet) -> Result<DictDecompressor, Error> {
-        Ok(DictDecompressor::on(table(k)?, Vec::new(), dict.as_bytes()))
+        Ok(DictDecompressor::on(table(k)?, dict.as_bytes()))
     }
     /// [`EncoderDict::new`] with the index built on `k` (that build is plain Rust on every
     /// set).

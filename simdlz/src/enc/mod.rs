@@ -1,9 +1,8 @@
-//! The encoder: greedy LZ77 parse with one hash table, emitting block v1.
+//! The encoder: greedy LZ77 parse with one hash table.
 //!
-//! Plain Rust, generic over the level's [`Simd`] primitives, which are used in exactly two places:
-//! `put_seq` (literals: `copy16`) and the RLE prefilter (`run4_count`). Everything else (hashing,
-//! probing, match lengths, varints, the block assembly, RLE encoding) is shared scalar code, so every
-//! level writes the same bytes.
+//! Plain Rust, generic over the level's [`Simd`] primitives, which are only used to copy literals.
+//! Everything else (hashing, probing, match lengths, tokens, the block assembly) is shared scalar
+//! code, so every level writes the same bytes.
 //!
 //! There are two loops, both with one lookup at each position, minimum match 5 and candidates at any
 //! distance from 1:
@@ -15,21 +14,22 @@
 //!   a hash of 6 bytes, and takes the positions in the block as well.
 //!
 //! After every four misses in a row the step grows by a fraction of the distance since the last
-//! match.
+//! match. Both write a match as soon as they have it ([`Out`]): a token comes from a table, by the
+//! numbers of literals and match bytes.
 
 use core::hint::cold_path;
 use core::ptr;
 use std::sync::Arc;
 
 use crate::format::{
-    check_byte, offset_bits, offsets_len, RAW_HEADER, RLE_HEADER, SEQ_HEADER, TAG, TAG_RLE, W12,
-    W16, W8,
+    offsets_len, repeat_token, HEADER, LITERALS, LITERALS_32, LITERALS_48, MAX_OP_MATCH, MIN_MATCH,
+    NARROW, NARROW_MAX, TOKENS,
 };
 use crate::simd::Simd;
 use crate::{Error, MAX_BLOCK_SIZE};
 
 /// Minimum match length.
-const MM: usize = 5;
+const MM: usize = MIN_MATCH;
 const P64: u64 = 0x9E37_79B1_85EB_CA87;
 /// Log2 of the in-block table's entries, for blocks of up to 1 KiB, up to 4 KiB, and longer.
 pub(crate) const BITS_1K: u32 = 10;
@@ -58,11 +58,17 @@ const DICT_AT: usize = 4;
 /// A block is stored raw unless it saves more than its length shifted right by this: a smaller
 /// saving is not worth decoding.
 const MIN_SAVING_SHIFT: u32 = 6;
-/// Encoder working room past `raw_len` in the parse buffer (literal over-copies and the header).
-pub(crate) const ENC_ROOM: usize = 128;
-/// A destination of at least `raw_len + DIRECT_ROOM` bytes is the parse buffer itself (the
-/// direct path); a smaller one gets the block assembled from the scratch.
-pub(crate) const DIRECT_ROOM: usize = ENC_ROOM + 8;
+/// Room for a block under construction past `raw_len`: the header and the literals, whose copies end
+/// with the input.
+pub(crate) const ENC_ROOM: usize = 16;
+/// A destination of at least `raw_len + DIRECT_ROOM` bytes takes the literals as they are found (the
+/// direct path); for a smaller one the block is assembled from the scratch.
+pub(crate) const DIRECT_ROOM: usize = ENC_ROOM;
+/// What [`Out::put`] may write past the last token.
+const TOKEN_ROOM: usize = 16;
+/// The offset of a match of `m` bytes is at least the smaller of this and `m`, or [`Out::put_near`]
+/// writes it.
+const NEAR: usize = MAX_OP_MATCH;
 
 /// Log2 of the in-block table's entries for a block of `len` bytes. Clearing the table is part of
 /// the cost of a block, so short blocks use a small one.
@@ -168,12 +174,11 @@ pub(crate) struct EncScratch {
     /// What such a block replaced there: the slot above the 16 bits of the old entry. `UNDO_MAX`
     /// entries, or empty like the window.
     undo: Vec<u32>,
-    toks: Vec<u8>,
-    /// `offset - 1` of each token.
-    offs: Vec<u16>,
-    ext: Vec<u8>,
-    /// `max + ENC_ROOM` bytes: the block under construction when the caller's destination is
-    /// small, or the RLE literal section when it is large.
+    /// The offsets of the block under construction, downwards from [`EncScratch::seqs_at`], and its
+    /// tokens, upwards from there: so they are in the order in which a wide block has them.
+    seqs: Vec<u8>,
+    /// `max + ENC_ROOM` bytes: the header and the literals of the block under construction when the
+    /// caller's destination is small.
     buf: Vec<u8>,
     max: usize,
 }
@@ -187,28 +192,27 @@ impl EncScratch {
             window_max: 0,
             undo_table: Vec::new(),
             undo: Vec::new(),
-            toks: Vec::new(),
-            offs: Vec::new(),
-            ext: Vec::new(),
+            seqs: Vec::new(),
             buf: Vec::new(),
             max: 0,
         }
     }
 
-    /// Sizes the scratch for blocks of up to `max` (<= MAX_BLOCK_SIZE) bytes. Every sequence
-    /// covers >= MM bytes, so n_seq <= max / 5; a 1-byte varint needs a length >= 15 (literals)
-    /// or >= 20 (matches), a 2-byte one >= 143, a 3-byte one >= 16,399, so the extras take at
-    /// most max / 15 bytes.
+    /// Where in `seqs` the offsets end and the tokens start: every new offset stands for a match of
+    /// at least [`MM`] bytes, and one more is written before it is known to be new.
+    fn seqs_at(max: usize) -> usize {
+        2 * (max / MM + 1)
+    }
+
+    /// Sizes the scratch for blocks of up to `max` (<= MAX_BLOCK_SIZE) bytes. Every token stands for
+    /// at least one byte of the block.
     pub(crate) fn reserve(&mut self, max: usize) {
         debug_assert!(max <= MAX_BLOCK_SIZE);
         if max <= self.max {
             return;
         }
-        let ns = max / MM + 16;
         self.reserve_table(table_bits(max));
-        self.toks = vec![0; ns];
-        self.offs = vec![0; ns];
-        self.ext = vec![0; max / 15 + 16];
+        self.seqs = vec![0; Self::seqs_at(max) + max + TOKEN_ROOM];
         self.buf = vec![0; max + ENC_ROOM];
         self.max = max;
     }
@@ -260,93 +264,200 @@ impl EncScratch {
             + self.window.capacity()
             + self.undo_table.capacity() * 2
             + self.undo.capacity() * 4
-            + self.toks.capacity()
-            + self.offs.capacity() * 2
-            + self.ext.capacity()
+            + self.seqs.capacity()
             + self.buf.capacity()
     }
 }
 
-// ------------------------------------------------------------------ sequences
-
-#[inline(always)]
-unsafe fn put_varint(e: *mut u8, v: usize) -> *mut u8 {
-    // SAFETY: the ext scratch bound (EncScratch::reserve) covers every varint.
-    unsafe {
-        if v < 0x80 {
-            *e = v as u8;
-            e.add(1)
-        } else if v < 0x4000 {
-            *e = 0x80 | (v & 0x3F) as u8;
-            *e.add(1) = (v >> 6) as u8;
-            e.add(2)
-        } else {
-            *e = 0xC0 | (v & 0x1F) as u8;
-            *e.add(1) = (v >> 5) as u8;
-            *e.add(2) = (v >> 13) as u8;
-            e.add(3)
-        }
-    }
-}
+// ------------------------------------------------------------------ ops
 
 /// Where the parse writes: the literals straight into the block, the rest into the scratch.
 struct Out {
+    /// Behind the last literal.
     lit: *mut u8,
+    /// Behind the last token.
     tok: *mut u8,
-    off: *mut u16,
-    ext: *mut u8,
+    /// At the last new offset; the next one goes below it.
+    off: *mut u8,
+    /// The offset of the last match, or 0.
+    last: usize,
 }
 
 impl Out {
-    /// Appends one sequence: the literals `src[anchor..p]`, then a match of `ml` >= MM bytes at
-    /// distance `off`. `sp` is `src` of `len` bytes.
+    /// Appends the literals `sp[at..at + lits]`, then a match of `m` bytes at distance `off`. `sp`
+    /// has `len` bytes.
+    ///
+    /// # Safety
+    /// `at + lits + m <= len`; `m >= MM`, or `m >= 1` if `off` is the last offset; `off` is at least
+    /// the smaller of `m` and [`MAX_OP_MATCH`]. All that was put before and this covers different
+    /// bytes of a block for which the scratch and the literals' buffer have room.
     #[inline(always)]
-    unsafe fn put_seq<S: Simd>(
+    unsafe fn put<S: Simd>(
         &mut self,
         sp: *const u8,
         len: usize,
-        anchor: usize,
-        p: usize,
-        ml: usize,
+        mut at: usize,
+        mut lits: usize,
+        m: usize,
         off: usize,
     ) {
-        // SAFETY: anchor <= p < len. The 16-byte steps read below p + 16 <= len, and write at most
-        // 15 bytes past the literals, which ENC_ROOM covers. The scratch holds every token, offset
-        // and varint (EncScratch::reserve).
+        // SAFETY: the literals are read below at + lits < len, or 16 bytes at once if these are there.
+        // As many bytes were written to `lit` as were read before `at`, or fewer, so a copy that
+        // ends before `len` ends in its buffer. Each token stands for one byte or more, so the tokens
+        // fit, with TOKEN_ROOM behind them; so do the offsets (EncScratch::seqs_at). The indexes of
+        // TOKENS are at most 1, 15 and MAX_OP_MATCH.
         unsafe {
-            let ll = p - anchor;
-            if p + 16 <= len {
-                // Where the last step stops reading.
-                debug_assert!(anchor + ll.max(1).next_multiple_of(16) <= len);
-                S::copy16(self.lit, sp.add(anchor));
-                let mut k = 16;
-                while k < ll {
-                    S::copy16(self.lit.add(k), sp.add(anchor + k));
-                    k += 16;
+            if lits > 15 {
+                while lits >= 48 {
+                    S::copy32(self.lit, sp.add(at));
+                    S::copy16(self.lit.add(32), sp.add(at + 32));
+                    self.literal_op(LITERALS_48, 48);
+                    at += 48;
+                    lits -= 48;
                 }
+                if lits >= 32 {
+                    S::copy32(self.lit, sp.add(at));
+                    self.literal_op(LITERALS_32, 32);
+                    at += 32;
+                    lits -= 32;
+                } else if lits >= 16 {
+                    S::copy16(self.lit, sp.add(at));
+                    self.literal_op(LITERALS + 16, 16);
+                    at += 16;
+                    lits -= 16;
+                }
+            }
+            if at + 16 <= len {
+                S::copy16(self.lit, sp.add(at));
             } else {
                 cold_path();
-                ptr::copy_nonoverlapping(sp.add(anchor), self.lit, ll);
+                ptr::copy_nonoverlapping(sp.add(at), self.lit, lits);
             }
-            self.lit = self.lit.add(ll);
-            *self.off = (off - 1) as u16;
-            self.off = self.off.add(1);
-            let mlc = ml - MM;
-            let mut token = (ll << 4) as u8;
-            if ll >= 15 {
-                token = 0xF0;
-                self.ext = put_varint(self.ext, ll - 15);
+            self.lit = self.lit.add(lits);
+
+            let repeat = off == self.last;
+            self.last = off;
+            debug_assert!(repeat && m >= 1 || m >= MM);
+            debug_assert!(off >= m.min(MAX_OP_MATCH));
+            let tokens = *TOKENS
+                .get_unchecked(repeat as usize)
+                .get_unchecked(lits)
+                .get_unchecked(m.min(MAX_OP_MATCH));
+            // Written in any case, and kept if it is new.
+            ptr::write_unaligned(self.off.sub(2) as *mut u16, (off as u16).to_le());
+            self.off = self.off.sub(tokens.offset_bytes());
+            ptr::write_unaligned(self.tok as *mut u16, tokens.bytes().to_le());
+            self.tok = self.tok.add(tokens.count());
+            if m > MAX_OP_MATCH {
+                self.repeat(m - MAX_OP_MATCH);
             }
-            if mlc >= 15 {
-                token |= 15;
-                self.ext = put_varint(self.ext, mlc - 15);
-            } else {
-                token |= mlc as u8;
-            }
-            *self.tok = token;
-            self.tok = self.tok.add(1);
         }
     }
+
+    /// A token for literals that have been copied.
+    #[inline(always)]
+    unsafe fn literal_op(&mut self, token: u8, lits: usize) {
+        // SAFETY: as in `put`, its only caller.
+        unsafe {
+            *self.tok = token;
+            self.tok = self.tok.add(1);
+            self.lit = self.lit.add(lits);
+        }
+    }
+
+    /// `m` more bytes at the last offset, which is at least the smaller of `m` and
+    /// [`MAX_OP_MATCH`].
+    #[inline(always)]
+    unsafe fn repeat(&mut self, m: usize) {
+        const FULL: u8 = repeat_token(MAX_OP_MATCH);
+        let (full, rest) = (m / MAX_OP_MATCH, m % MAX_OP_MATCH);
+        // SAFETY: as for the tokens of `put`; up to TOKEN_ROOM of them at once.
+        unsafe {
+            if full <= TOKEN_ROOM {
+                ptr::write_bytes(self.tok, FULL, TOKEN_ROOM);
+            } else {
+                cold_path();
+                ptr::write_bytes(self.tok, FULL, full);
+            }
+            self.tok = self.tok.add(full);
+            if rest > 0 {
+                *self.tok = repeat_token(rest);
+                self.tok = self.tok.add(1);
+            }
+        }
+    }
+
+    /// As `put`, for a match that is longer than its offset, and an offset under [`NEAR`]: the bytes
+    /// that repeat become literals until there are [`MM`] of them ([`near_lits`]). Then each op copies
+    /// what there is of the pattern so far, which doubles, at a multiple of the offset.
+    ///
+    /// # Safety
+    /// As `put`, but for the offset; `m >= near_lits(off) + MM`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn put_near<S: Simd>(
+        &mut self,
+        sp: *const u8,
+        len: usize,
+        mut at: usize,
+        lits: usize,
+        m: usize,
+        off: usize,
+    ) {
+        // For a long match 8 bytes: one op less.
+        let extra = if m >= 24 && off < 8 {
+            8usize.div_ceil(off) * off - off
+        } else {
+            near_lits(off)
+        };
+        let (mut lits, mut rest, mut off) = (lits + extra, m - extra, off + extra);
+        debug_assert!(rest >= MM && off >= MM);
+        // SAFETY: the parts cover the literals and the match in order. In every round rest >= MM, as
+        // it is at the start, and later more than the offset of the round before. No op is longer
+        // than its offset.
+        unsafe {
+            loop {
+                let k = if off < NEAR { rest.min(off) } else { rest };
+                self.put::<S>(sp, len, at, lits, k, off);
+                at += lits + k;
+                lits = 0;
+                rest -= k;
+                if rest == 0 {
+                    return;
+                }
+                if rest <= off {
+                    return self.repeat(rest);
+                }
+                off *= 2;
+            }
+        }
+    }
+}
+
+/// How many bytes of a match at the offset `off` become literals, so that a multiple of the offset is
+/// at least [`MM`], the smallest one that there is.
+#[inline(always)]
+fn near_lits(off: usize) -> usize {
+    if off >= MM {
+        0
+    } else {
+        MM.div_ceil(off) * off - off
+    }
+}
+
+/// Whether the match of `sp[r..]` and `sp[q..]`, less than [`MM`] bytes apart, is too short for
+/// [`Out::put_near`]. The arguments are those of [`match_len`].
+#[cold]
+#[inline(never)]
+unsafe fn too_short<const AT: usize>(
+    sp: *const u8,
+    r: usize,
+    q: usize,
+    x: u64,
+    lim: usize,
+) -> bool {
+    // SAFETY: forwarded caller contract.
+    unsafe { match_len::<AT>(sp, r, q, x, lim) < near_lits(q - r) + MM }
 }
 
 /// The xor of 8 bytes at `sp[r..]` and `sp[q..]`, which agree in their first 4: of the bytes from
@@ -450,14 +561,25 @@ macro_rules! start {
     ($sc:ident, $dst:ident, $cap:ident, $len:ident) => {{
         debug_assert!($len > 0 && $len <= $sc.max);
         let direct = $cap >= $len + DIRECT_ROOM;
-        let lits = if direct { $dst } else { $sc.buf.as_mut_ptr() }.add(SEQ_HEADER);
-        let out = Out {
-            lit: lits,
-            tok: $sc.toks.as_mut_ptr(),
-            off: $sc.offs.as_mut_ptr(),
-            ext: $sc.ext.as_mut_ptr(),
-        };
-        (lits, out)
+        let mid = $sc.seqs.as_mut_ptr().add(EncScratch::seqs_at($sc.max));
+        Out {
+            lit: if direct { $dst } else { $sc.buf.as_mut_ptr() }.add(HEADER),
+            tok: mid,
+            off: mid,
+            last: 0,
+        }
+    }};
+}
+
+/// Appends the match that a loop has found, `$ip - $r` apart, from `$p` on to `$end`.
+macro_rules! put {
+    ($out:ident, $sp:ident, $len:ident, $anchor:ident, $p:ident, $end:ident, $off:expr) => {{
+        let (lits, m, off) = ($p - $anchor, $end - $p, $off);
+        if off < NEAR.min(m) {
+            $out.put_near::<S>($sp, $len, $anchor, lits, m, off);
+        } else {
+            $out.put::<S>($sp, $len, $anchor, lits, m, off);
+        }
     }};
 }
 
@@ -479,6 +601,8 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32, const AT: usize>(
     let limit = search_limit(len);
     let sp = src.as_ptr();
     let mut anchor = 0usize;
+    // Where the misses are counted from: the last match, or one that was too short for its offset.
+    let mut base = 0usize;
     debug_assert!(sc.table.len() >= 1 << BITS);
     // SAFETY: a probe is at q < limit = len - 8, so 8 bytes are readable there, which is what
     // diff_at_end asks; four at once load the 8 bytes at the first of them. Table entries are 0 or an
@@ -486,7 +610,7 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32, const AT: usize>(
     // are below 1 << BITS. A match ends at most at len. The literals go to a buffer of len + ENC_ROOM
     // bytes (dst or the scratch).
     unsafe {
-        let (lits, mut out) = start!(sc, dst, cap, len);
+        let mut out = start!(sc, dst, cap, len);
         let table = sc.table.as_mut_ptr();
         ptr::write_bytes(table, 0, 1 << BITS);
         let hash = |x: u64| (hmul(x, 24) >> (64 - BITS)) as usize;
@@ -506,8 +630,19 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32, const AT: usize>(
                         if rd32(sp.add(r)) == y as u32 {
                             let x = diff_at_end::<AT>(sp, r, q, len - q);
                             if enough::<AT>(x) {
-                                ip = q;
-                                break 'search (r, x);
+                                if q - r < MM && too_short::<AT>(sp, r, q, x, len - q) {
+                                    // The older entry stays, so that a run is found again once it is
+                                    // far enough away.
+                                    *e = r as u16;
+                                    // The last positions of the block step by 1 and do not use it.
+                                    #[allow(unused_assignments)]
+                                    {
+                                        base = q;
+                                    }
+                                } else {
+                                    ip = q;
+                                    break 'search (r, x);
+                                }
                             }
                             cold_path();
                         }
@@ -521,7 +656,7 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32, const AT: usize>(
                     at!(w, 2);
                     at!(w, 3);
                     ip += 4;
-                    ip += (ip - anchor) >> SKIP;
+                    ip += (ip - base) >> SKIP;
                 }
                 while ip < limit {
                     let w = rd64(sp.add(ip));
@@ -532,15 +667,16 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32, const AT: usize>(
             };
             let end = ip + match_len::<AT>(sp, r, ip, x, len - ip);
             let p = extend_back(sp, ip, r, anchor);
-            out.put_seq::<S>(sp, len, anchor, p, end - p, ip - r);
+            put!(out, sp, len, anchor, p, end, ip - r);
             anchor = end;
+            base = end;
             if end >= limit {
                 break;
             }
             *table.add(hash(rd64(sp.add(end - 2)))) = (end - 2) as u16;
             ip = end;
         }
-        assemble::<S>(sc, src, dst, cap, lits, out, anchor)
+        assemble(sc, src, dst, cap, out, anchor, len <= NARROW_MAX)
     }
 }
 
@@ -608,7 +744,7 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32, const UNDO: bool>(
     // at most at end_all, and extend_back stays in the window. The literals go to a buffer of len +
     // ENC_ROOM bytes. The log has UNDO_MAX entries whenever a dictionary is in the window.
     unsafe {
-        let (lits, mut out) = start!(sc, dst, cap, len);
+        let mut out = start!(sc, dst, cap, len);
         let wp = sc.window.as_ptr();
         let table = if UNDO {
             sc.undo_table.as_mut_ptr()
@@ -632,6 +768,8 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32, const UNDO: bool>(
             }};
         }
         let mut anchor = n;
+        // As in encode_plain.
+        let mut base = n;
         let mut ip = n;
         'outer: loop {
             let (r, x) = 'search: {
@@ -651,9 +789,18 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32, const UNDO: bool>(
                                 diff::<DICT_AT>(wp, r, q)
                             };
                             // At least MM equal bytes, and not q itself.
-                            if enough::<DICT_AT>(x) & (r != q) {
-                                ip = q;
-                                break 'search (r, x);
+                            if enough::<DICT_AT>(x) && r != q {
+                                if q - r < MM && too_short::<DICT_AT>(wp, r, q, x, end_all - q) {
+                                    *table.add(hash(y)) = old;
+                                    // The last positions of the block step by 1 and do not use it.
+                                    #[allow(unused_assignments)]
+                                    {
+                                        base = q;
+                                    }
+                                } else {
+                                    ip = q;
+                                    break 'search (r, x);
+                                }
                             }
                             cold_path();
                         }
@@ -674,7 +821,7 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32, const UNDO: bool>(
                     at!(w2, 2, false);
                     at!(w2, 3, false);
                     ip += 4;
-                    ip += (ip - anchor) >> SKIP;
+                    ip += (ip - base) >> SKIP;
                 }
                 while ip < limit {
                     let w0 = rd64(wp.add(ip));
@@ -685,8 +832,9 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32, const UNDO: bool>(
             };
             let end = ip + match_len::<DICT_AT>(wp, r, ip, x, end_all - ip);
             let p = extend_back(wp, ip, r, anchor);
-            out.put_seq::<S>(wp, end_all, anchor, p, end - p, ip - r);
+            put!(out, wp, end_all, anchor, p, end, ip - r);
             anchor = end;
+            base = end;
             if end >= limit {
                 break;
             }
@@ -704,247 +852,89 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32, const UNDO: bool>(
             }
             sc.window_max = room;
         }
-        assemble::<S>(sc, src, dst, cap, lits, out, anchor - n)
+        assemble(sc, src, dst, cap, out, anchor - n, false)
     }
 }
 
-// ------------------------------------------------------------------ literals and block assembly
+// ------------------------------------------------------------------ block assembly
 
-/// Exact prefilter: RLE can only win if the literals hold enough 4-byte runs.
+/// Writes the 16-bit offsets of `offs`, as a wide block has them, with 12 bits each to the
+/// `offsets_len(offs.len() / 2, true)` bytes that end at `end`.
 #[inline(always)]
-fn rle_may_win<S: Simd>(l: &[u8]) -> bool {
-    let n = l.len();
-    if n < 4 {
-        return false;
-    }
-    let bar = (n * 16) >> 8;
-    2 * run4_total::<S>(l) > bar
-}
-
-/// Positions `j < n - 3` with `l[j] == l[j+1] == l[j+2] == l[j+3]` (`n = l.len() >= 4`): the
-/// level's `run4_count`, then the rest byte by byte.
-#[inline(always)]
-fn run4_total<S: Simd>(l: &[u8]) -> usize {
-    let n = l.len();
-    // SAFETY: run4_count reads below its returned end + 3 <= n.
-    let (mut q, i) = unsafe { S::run4_count(l.as_ptr(), n) };
-    // The rest: positions i .. n - 3, as a pointer walk with a count-down (one loop counter;
-    // an index loop compiles to one more instruction per byte).
-    let mut k = n - 3 - i;
-    // SAFETY: i + 3 <= n (run4_count), so each read p[0..4] stays below l.as_ptr() + n.
+unsafe fn put_offsets12(end: *mut u8, offs: &[u8]) {
+    // From the first offset on, which is the last one in memory.
+    let (odd, pairs) = offs.as_rchunks::<4>();
+    // SAFETY: 3 bytes for each pair and 2 for an odd one: as many as the caller has room for.
     unsafe {
-        let mut p = l.as_ptr().add(i);
-        while k != 0 {
-            if *p == *p.add(1) && *p.add(1) == *p.add(2) && *p.add(2) == *p.add(3) {
-                q += 1;
-            }
-            p = p.add(1);
-            k -= 1;
+        let mut w = end;
+        for p in pairs.iter().rev() {
+            let v = u32::from_le_bytes(*p);
+            let v = v >> 16 << 12 | v & 0xFFF;
+            w = w.sub(3);
+            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), w, 3);
         }
-    }
-    q
-}
-
-/// RLE literal section: writes the encoding into `out` while it fits and returns
-/// its exact length (bytes past `out.len()` are counted, not written).
-fn rle_encode(lits: &[u8], out: &mut [u8]) -> usize {
-    let cap = out.len();
-    let mut w = 0usize;
-    let mut put = |w: &mut usize, b: &[u8]| {
-        if *w + b.len() <= cap {
-            out[*w..*w + b.len()].copy_from_slice(b);
+        if let [a, b] = *odd {
+            let v = u16::from_le_bytes([a, b]) << 4;
+            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), w.sub(2), 2);
         }
-        *w += b.len();
-    };
-    let n = lits.len();
-    let mut i = 0;
-    while i < n {
-        let b = lits[i];
-        let start = i;
-        i += 1;
-        while i < n && lits[i] == b {
-            i += 1;
-        }
-        let mut run = i - start;
-        if run >= 4 {
-            while run >= 4 {
-                let c = run.min(131);
-                put(&mut w, &[0x80 | (c - 4) as u8, b]);
-                run -= c;
-            }
-            if run > 0 {
-                put(&mut w, &[(run - 1) as u8]);
-                put(&mut w, &lits[i - run..i]);
-            }
-        } else {
-            let ls = start;
-            while i < n {
-                if i + 3 < n
-                    && lits[i] == lits[i + 1]
-                    && lits[i + 1] == lits[i + 2]
-                    && lits[i + 2] == lits[i + 3]
-                {
-                    break;
-                }
-                i += 1;
-            }
-            let mut k = ls;
-            while k < i {
-                let c = (i - k).min(128);
-                put(&mut w, &[(c - 1) as u8]);
-                put(&mut w, &lits[k..k + c]);
-                k += c;
-            }
-        }
-    }
-    w
-}
-
-/// Writes the groups at `d`: four tokens, then their four offsets, narrowed to `W`; the last
-/// group may hold fewer.
-#[inline(always)]
-unsafe fn put_groups<const W: u8>(mut d: *mut u8, toks: &[u8], offs: &[u16]) {
-    // Up to four values of offset_bits(W) bits, value 0 lowest.
-    let pack = |c: &[u16]| {
-        let mut x = 0u64;
-        for (i, &v) in c.iter().enumerate() {
-            x |= (v as u64) << (offset_bits(W) * i);
-        }
-        x.to_le_bytes()
-    };
-    // The same for exactly four: narrows the 16-bit lanes in one register.
-    let pack4 = |c: &[u16; 4]| {
-        let mut x = c[0] as u64 | (c[1] as u64) << 16 | (c[2] as u64) << 32 | (c[3] as u64) << 48;
-        match W {
-            W8 => {
-                x = (x | x >> 8) & 0x0000_FFFF_0000_FFFF;
-                x |= x >> 16;
-            }
-            W12 => {
-                x = (x & 0x0000_0FFF_0000_0FFF) | (x >> 4 & 0x00FF_F000_00FF_F000);
-                x = (x & 0x00FF_FFFF) | (x >> 8 & 0x0000_FFFF_FF00_0000);
-            }
-            _ => {}
-        }
-        x.to_le_bytes()
-    };
-    let (toks, last_toks) = toks.as_chunks::<4>();
-    let (offs, last_offs) = offs.as_chunks::<4>();
-    // SAFETY: caller guarantees toks.len() + offsets_len(W, toks.len()) writable bytes at d, and as
-    // many offsets as tokens.
-    unsafe {
-        for (t, o) in toks.iter().zip(offs) {
-            ptr::copy_nonoverlapping(t.as_ptr(), d, 4);
-            ptr::copy_nonoverlapping(pack4(o).as_ptr(), d.add(4), offsets_len(W, 4));
-            d = d.add(4 + offsets_len(W, 4));
-        }
-        let r = last_toks.len();
-        ptr::copy_nonoverlapping(last_toks.as_ptr(), d, r);
-        ptr::copy_nonoverlapping(pack(last_offs).as_ptr(), d.add(r), offsets_len(W, r));
     }
 }
 
-/// From the parse to the block: the literals behind the last match, RLE literals, the offset
-/// width, the sections and the header; or a raw block, if that saves too little
-/// ([`MIN_SAVING_SHIFT`]).
+/// From the parse to the block: the literals behind the last match, the offsets, the tokens and the
+/// header; or a raw block, if that saves too little ([`MIN_SAVING_SHIFT`]).
 ///
 /// # Safety
-/// As [`encode_plain`]; `out` is where the parse of `src` with this scratch ended, `lits` where its
-/// literals start and `anchor` the end of its last match.
+/// As [`encode_plain`]; `out` is where the parse of `src` with this scratch ended, and `anchor` the
+/// end of its last match. `narrow` only without a dictionary and for up to [`NARROW_MAX`] bytes.
 #[inline(always)]
-unsafe fn assemble<S: Simd>(
+unsafe fn assemble(
     sc: &mut EncScratch,
     src: &[u8],
     dst: *mut u8,
     cap: usize,
-    lits: *mut u8,
     out: Out,
     anchor: usize,
+    narrow: bool,
 ) -> Result<usize, Error> {
     let len = src.len();
     let direct = cap >= len + DIRECT_ROOM;
-    // SAFETY: the literal buffer holds len + ENC_ROOM bytes, and the literals are part of src. The
+    let mid = EncScratch::seqs_at(sc.max);
+    // SAFETY: the literals are part of src, and their buffer holds the header and len bytes. The
     // sections are written at dst only if total <= cap.
     unsafe {
         let rest = len - anchor;
         ptr::copy_nonoverlapping(src.as_ptr().add(anchor), out.lit, rest);
-        let n_lit = out.lit.offset_from(lits) as usize + rest;
-        let n_seq = out.tok.offset_from(sc.toks.as_ptr()) as usize;
-        let n_ext = out.ext.offset_from(sc.ext.as_ptr()) as usize;
-        // The literal bytes were all written by the parse.
-        let lits = core::slice::from_raw_parts(lits, n_lit);
-
-        // RLE literals: encoded into the scratch's buf (direct) or straight into the block's
-        // place in dst (else); the length is exact either way.
-        let mut rle = None;
-        if n_lit > 0 && rle_may_win::<S>(lits) {
-            let place: &mut [u8] = if direct {
-                &mut sc.buf[..]
-            } else if cap > RLE_HEADER {
-                // Not direct: dst's cap bytes are initialised (contract above).
-                core::slice::from_raw_parts_mut(dst.add(RLE_HEADER), cap - RLE_HEADER)
-            } else {
-                &mut []
-            };
-            let n = rle_encode(lits, place);
-            // Worth decoding only if it saves 1/16. That also keeps n below 2^16.
-            if n + ((n_lit * 16) >> 8) < n_lit {
-                rle = Some(n);
-            }
-        }
-        // The bits that any stored offset uses.
-        let used = sc.offs[..n_seq].iter().fold(0, |a, &v| a | v);
-        let width = match used {
-            0..=0xFF => W8,
-            0x100..=0xFFF => W12,
-            _ => W16,
-        };
-        let ext_at = match rle {
-            Some(n) => RLE_HEADER + n,
-            None => SEQ_HEADER + n_lit,
-        };
-        let groups_at = ext_at + n_ext;
-        let total = groups_at + n_seq + offsets_len(width, n_seq);
+        let block = if direct { dst } else { sc.buf.as_mut_ptr() };
+        let lits_end = out.lit.offset_from(block) as usize + rest;
+        let seqs = sc.seqs.as_ptr();
+        let offs = &sc.seqs[out.off.offset_from(seqs) as usize..mid];
+        let toks = &sc.seqs[mid..out.tok.offset_from(seqs) as usize];
+        let toks_at = lits_end + offsets_len(offs.len() / 2, narrow);
+        let total = toks_at + toks.len();
         if total + (len >> MIN_SAVING_SHIFT) < len {
             if total > cap {
                 return Err(Error::OutputTooSmall);
             }
-            match rle {
-                Some(n) if direct => {
-                    ptr::copy_nonoverlapping(sc.buf.as_ptr(), dst.add(RLE_HEADER), n)
-                }
-                None if !direct => {
-                    ptr::copy_nonoverlapping(lits.as_ptr(), dst.add(SEQ_HEADER), n_lit)
-                }
-                _ => {}
+            if !direct {
+                ptr::copy_nonoverlapping(block, dst, lits_end);
             }
-            ptr::copy_nonoverlapping(sc.ext.as_ptr(), dst.add(ext_at), n_ext);
-            let (toks, offs) = (&sc.toks[..n_seq], &sc.offs[..n_seq]);
-            match width {
-                W8 => put_groups::<W8>(dst.add(groups_at), toks, offs),
-                W12 => put_groups::<W12>(dst.add(groups_at), toks, offs),
-                _ => put_groups::<W16>(dst.add(groups_at), toks, offs),
+            if narrow {
+                put_offsets12(dst.add(toks_at), offs);
+            } else {
+                ptr::copy_nonoverlapping(offs.as_ptr(), dst.add(lits_end), offs.len());
             }
-            // n_seq <= 13,107 has 14 bits, n_lit <= 65,536 has 17.
-            let counts = n_seq as u64 | (n_lit as u64) << 14;
-            let mut h = (TAG | width) as u64 | counts << 16;
-            let mut header_len = SEQ_HEADER;
-            if let Some(n) = rle {
-                h |= TAG_RLE as u64 | (n as u64) << 48;
-                header_len = RLE_HEADER;
-            }
-            h |= (check_byte(h, total) as u64) << 8;
-            ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), dst, header_len);
+            ptr::copy_nonoverlapping(toks.as_ptr(), dst.add(toks_at), toks.len());
+            // Fewer tokens than bytes in the block, which are fewer than len: at most 65,535, and
+            // less than NARROW in a narrow block.
+            let header = toks.len() as u16 | if narrow { NARROW } else { 0 };
+            ptr::copy_nonoverlapping(header.to_le_bytes().as_ptr(), dst, HEADER);
             return Ok(total);
         }
-        let total = RAW_HEADER + len;
-        if total > cap {
+        if len > cap {
             return Err(Error::OutputTooSmall);
         }
-        let h = [TAG, check_byte(TAG as u64, total)];
-        ptr::copy_nonoverlapping(h.as_ptr(), dst, RAW_HEADER);
-        ptr::copy_nonoverlapping(src.as_ptr(), dst.add(RAW_HEADER), len);
-        Ok(total)
+        ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
+        Ok(len)
     }
 }
 
@@ -1063,82 +1053,5 @@ mod tests {
         sc.window_max = 0;
         sc.load_dict(&ix);
         assert!(sc.undo_table == small && sc.window_max == 100);
-    }
-
-    /// The run-of-4 count of the scalar level (word-at-a-time `run4_count`, then the byte
-    /// tail) equals a byte-by-byte count, for every length up to 120 on run-rich and run-poor
-    /// data (every lane of the word step, the step boundary and the byte tail are hit), and on
-    /// high-bit alphabets: the SWAR zero-byte test must not count a lone 0x80 difference byte
-    /// as a run, and a carry out of a difference byte >= 0x81 must not hide a run in the lane
-    /// above it. Random draws for n 4..=200 at every word offset 0..8, plus every string over
-    /// {00, 80, 01} of length 11 and 12 (one full word step, then the tail).
-    #[test]
-    fn scalar_run4_total_matches_bytewise() {
-        fn bytewise(l: &[u8]) -> usize {
-            l.windows(4)
-                .filter(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
-                .count()
-        }
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        for n in 4..120 {
-            for dens in [1u64, 2, 3, 256] {
-                for _ in 0..8 {
-                    let l: Vec<u8> = (0..n).map(|_| (next() % dens) as u8).collect();
-                    let want = bytewise(&l);
-                    assert_eq!(run4_total::<Scalar>(&l), want, "n {n} dens {dens}");
-                }
-            }
-        }
-        // High-bit alphabets, random draws, every word offset.
-        let alphabets: [&[u8]; 7] = [
-            &[0x00, 0x80],
-            &[0x7F, 0xFF],
-            &[0x00, 0x01, 0x80, 0x81],
-            &[0x00, 0xFF],
-            &[0x7F, 0x80, 0xFF, 0x00],
-            &[0x00, 0x80, 0x01],
-            &[0x01, 0x82, 0xFE],
-        ];
-        let mut buf = vec![0u8; 200 + 8];
-        for a in alphabets {
-            for n in 4..=200 {
-                for off in 0..8 {
-                    for _ in 0..2 {
-                        for b in buf.iter_mut() {
-                            *b = a[(next() % a.len() as u64) as usize];
-                        }
-                        let l = &buf[off..off + n];
-                        assert_eq!(
-                            run4_total::<Scalar>(l),
-                            bytewise(l),
-                            "alphabet {a:02X?} n {n} off {off} input {l:02X?}"
-                        );
-                    }
-                }
-            }
-        }
-        // Exhaustive over {00, 80, 01} at lengths 11 and 12.
-        let sym = [0x00u8, 0x80, 0x01];
-        for n in [11usize, 12] {
-            let mut l = vec![0u8; n];
-            for code in 0..3usize.pow(n as u32) {
-                let mut c = code;
-                for b in l.iter_mut() {
-                    *b = sym[c % 3];
-                    c /= 3;
-                }
-                assert_eq!(
-                    run4_total::<Scalar>(&l),
-                    bytewise(&l),
-                    "exhaustive n {n} input {l:02X?}"
-                );
-            }
-        }
     }
 }
