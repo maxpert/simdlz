@@ -22,7 +22,14 @@ read data written by another.
 
 ### Changed
 
-- The compressor writes different blocks, which earlier versions can read. It is faster with a dictionary: it now
+- **Blocks have a new layout, and earlier ones can no longer be read.** Every token is now one operation of a fixed
+  form, so the decoder does the same for each and does not branch on lengths. A block that does not compress is stored
+  as it is, without a header, so `max_compressed_len(n)` is `n`, and `compressed_buffer_len(n)` is `n + 16`.
+- Frames have version 2. They contain the new blocks and store the length of each as one less than it is. Version 1 can
+  no longer be read.
+- `Decompressor::decompress_block_append` fills the memory that it adds with zeros before it decodes.
+- Decompression into a slice of the exact size goes through a buffer of the `Decompressor` for blocks of up to 4 KiB.
+- The compressor is faster with a dictionary: it now
   searches the dictionary and the block as one input. On average, blocks of 1, 4 and 16 KiB with a dictionary are 2 to
   4% larger for it, and those of 64 KiB have the same size. It stores a block uncompressed unless that costs more than
   1/64 of its size, because a smaller saving is not worth decompressing.

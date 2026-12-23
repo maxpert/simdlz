@@ -57,16 +57,16 @@ it, and reserve the memory they need. `DictDecompressor::decompress_block_ref` r
 own buffer and so avoids a copy.
 
 **The caller supplies both lengths.** A block stores neither its compressed nor its decompressed length, because
-containers usually know them already. A wrong decompressed length is always an error. A wrong compressed length is
-caught by the one-byte check of the header, except by chance.
+containers usually know them already. If either is wrong, the sections of a coded block do not add up, which is an
+error, except by chance. A block whose two lengths are equal is raw, and nothing in it can be checked.
 
 **Buffer sizes.** These are the values in this version. Call the functions instead of relying on the numbers, which may
 change.
 
 | Function | Value | Meaning |
 |---|---|---|
-| `max_compressed_len(n)` | `n + 2` | The longest block for `n` input bytes |
-| `compressed_buffer_len(n)` | `n + 136` | The encoder can work directly in the destination |
+| `max_compressed_len(n)` | `n` | The longest block for `n` input bytes |
+| `compressed_buffer_len(n)` | `n + 16` | The encoder can work directly in the destination |
 | `decompressed_buffer_len(n)` | `n + 192` | The decoder can work directly in the destination at full speed |
 
 Smaller destinations also work, as long as the result fits. Padding only affects speed.
@@ -82,7 +82,7 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 | G2 | **No hidden state** | The crate reads no environment variables, starts no threads, does no I/O and keeps no mutable global state |
 | G3 | **Exact output** | Decompression yields exactly the requested number of bytes, or an error. It never writes outside the destination. Bytes of the destination past the output, and the whole destination after an error, are unspecified. The `_append` methods leave the contents of the `Vec` unchanged on error |
 | G4 | **Deterministic output** | For one version of the crate, a block depends only on the input, the dictionary (its bytes and match index) and the level. It does not depend on the CPU, the platform, the thread or earlier calls |
-| G5 | **Compatible decoding** | Every release decodes every version 1 block and frame written by an earlier release. This starts with 0.1.0 (§10) |
+| G5 | **Compatible decoding** | Every release decodes every block and frame written by an earlier release. This starts with 0.1.0 (§10) |
 | G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, with two exceptions: `_append` may grow the caller's `Vec`, and a `Compressor` allocates its window (§6) for the first block with a dictionary, or with a longer one than before |
 | G7 | **Decoding is not an integrity check** | A damaged block can decode to wrong bytes without an error. Use the frame's checksum, or your own |
 | G8 | **Documented `unsafe`** | `unsafe` code is limited to the encoder, the decoder, the dictionary index, the SIMD kernels and the code that calls them. Training and the frame have none. Every `unsafe` block has a `// SAFETY:` comment |
@@ -182,29 +182,28 @@ x86 Linux, which uses the scalar code. The tests compare every level that the CP
 **Measured speed.** [BENCHMARKS.md](BENCHMARKS.md) has results for NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy
 Bridge). The speed of the AVX2 kernels has not been measured.
 
-**What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle adds
-the extras of a group to its four tokens and so gives eight lengths (§11). Elsewhere, most of the speed comes from the
-algorithm and the memory layout. The table gives the speed of the NEON level relative to the scalar code on an Apple M3
-Pro, for 4 KiB blocks of the first six data sets (§4), as the mean of two runs. There is no such measurement for SSE4.2.
+**What SIMD contributes.** The decoder copies 16 and 32 bytes at a time, and the vector levels also unpack eight 12-bit
+offsets with one shuffle. The scalar code makes the same copies in pieces of 8 bytes. Compression has no vector code
+other than copies. The table gives the speed of the NEON level relative to the scalar code on an Apple M3 Pro, for
+4 KiB blocks of `dickens`, `nci` and `osdb` (§4). There is no such measurement for SSE4.2 or AVX2.
 
 | | Compression | Decompression |
 |---|---|---|
-| Without a dictionary | 1.01x | 2.1x |
-| With a 64 KiB dictionary | 1.02x | 1.3x |
+| Without a dictionary | 1.0x | 1.4x |
+| With a 64 KiB dictionary | 1.0x | 1.2x |
 
 ## 6. Memory
 
 | Object | Holds | Size |
 |---|---|---|
-| `Compressor`, without a dictionary | Hash table of 2, 8 or 16 KiB, and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 125,802 bytes for 64 KiB blocks |
-| `Compressor`, with a dictionary | Hash table of 2, 16 or 32 KiB, the same buffers, a window (a copy of the dictionary, and room for one block), and 20 KiB for blocks of up to 1 KiB: a table and a log | 113,513 bytes for 4 KiB blocks and a 65,535-byte dictionary; 293,737 bytes for 64 KiB blocks |
+| `Compressor`, without a dictionary | Hash table of 2, 8 or 16 KiB, and buffers sized for the largest block | 18,056 bytes for 4 KiB blocks; 173,704 bytes for 64 KiB blocks |
+| `Compressor`, with a dictionary | Hash table of 2, 16 or 32 KiB, the same buffers, a window (a copy of the dictionary, and room for one block), and 20 KiB for blocks of up to 1 KiB: a table and a log | 116,359 bytes for 4 KiB blocks and a 65,535-byte dictionary; 341,639 bytes for 64 KiB blocks |
 | `EncoderDict` | Dictionary bytes, and match indexes of 16 and 32 KiB | 114,703 bytes for a 65,535-byte dictionary |
 | `Dict` | Dictionary bytes | The dictionary's length |
-| `Decompressor` | Buffer for run-length encoded literals | Empty until needed, then about the length of the largest block |
-| `DictDecompressor` | Dictionary bytes, one block and working room | 74,207 bytes for 4 KiB blocks and a 65,535-byte dictionary; 197,087 bytes for 64 KiB blocks |
+| `Decompressor` | One block of up to 4 KiB and working room, for destinations without that room (§11) | Empty until needed, then at most 4,288 bytes |
+| `DictDecompressor` | Dictionary bytes, one block and working room | 69,951 bytes for 4 KiB blocks and a 65,535-byte dictionary; 131,391 bytes for 64 KiB blocks |
 
 These are the values of `memory_bytes()` after `reserve`, and with a dictionary after the first block that uses it.
-`DictDecompressor` includes the buffer for run-length encoded literals.
 
 **The window of a `Compressor`** (§11) is allocated for the first block with a dictionary, because `reserve` does not
 know whether there will be one. It is replaced by a larger one if a longer dictionary or a larger block needs that. The
@@ -218,7 +217,8 @@ the `Compressor` keeps a reference to a small shared allocation of the `EncoderD
 keep the dictionary alive.
 
 **`DictDecompressor` copies the dictionary.** The decoder is fastest when the dictionary sits directly before the
-output in memory, because a match can then be copied without checking which of the two it starts in. Each context
+output in memory: it is then output that came earlier, and a match is copied without asking which of the two it starts
+in. Each context
 therefore owns a buffer laid out as `[dictionary | block | working room]`. The copy happens in `new` and `rebind`, and
 never while decoding a block.
 
@@ -273,7 +273,7 @@ of bounds.
 |---|---|
 | `simdlz/src/lib.rs` | Public API: contexts, errors, `Isa` |
 | `simdlz/src/dict.rs`, `simdlz/src/train.rs` | Dictionaries, their index and their saved form; training |
-| `simdlz/src/format.rs` | Block layout: constants, header and section parsing |
+| `simdlz/src/format.rs` | Block layout: header, tokens and their tables |
 | `simdlz/src/enc/`, `simdlz/src/dec/` | Encoder and decoder |
 | `simdlz/src/simd/` | Primitives for each instruction set, detection and dispatch |
 | `simdlz/src/frame.rs` | Frame format (feature `frame`) |
@@ -305,29 +305,35 @@ simdlz only encodes and decodes blocks. Unless you use the frame format, your ap
 - detecting damaged data, for example with a checksum;
 - recording which dictionary a block was written with.
 
-A block that would shrink by 1/64 or less is stored uncompressed with a 2-byte header. If your container can mark data
-as uncompressed itself, it can avoid that overhead.
+A block that would shrink by 1/64 or less is stored uncompressed, without a header, so no block is longer than its
+input.
 
 ## 10. Versioning
 
 | Item | Policy |
 |---|---|
 | API | Semantic versioning. Before 1.0, a breaking change raises the minor version. `Isa`, `Level` and `Error` are `#[non_exhaustive]`, so new variants are not breaking changes |
-| Block and frame formats | Until 0.1.0 is released, the formats can change without a new version number, and data written by one commit may be unreadable to another. Version 1 is frozen from that release on. Any change to the bytes gets a new block tag or frame version, which older decoders reject |
-| Encoder output | May change between releases, and the [changelog](CHANGELOG.md) says when it does. The new output is still valid version 1 data |
+| Block and frame formats | Until 0.1.0 is released, the formats can change without a new version number, and data written by one commit may be unreadable to another. They are frozen from that release on. Later kinds of blocks use an op count of 0, and any other change gets a new frame version. Older decoders reject both |
+| Encoder output | May change between releases, and the [changelog](CHANGELOG.md) says when it does. Every release can read the new output |
 | Saved encoder dictionaries | They have their own version. A release either loads an older version or returns an error. The dictionary bytes can be recovered from any version |
 | Minimum Rust version | 1.95, for `core::hint::cold_path`. Raised only in a minor release |
 
 ## 11. Encoder and decoder
 
-A *sequence* is a run of literals (bytes copied from the block) followed by a match (a copy of earlier output or of the
-dictionary, at a given offset). A *token* is a byte that holds both lengths of a sequence. Lengths that do not fit are
-continued in the *extras*. [FORMAT.md](FORMAT.md#14-sequence-block) defines the layout.
+A coded block is a list of *ops*. An op copies up to 48 literals (bytes stored in the block) or up to 15 literals and
+then a *match* of up to 32 bytes: a copy of earlier output or of the dictionary, at a given offset. A *token* is one byte
+that stands for one op: how many literals, how long the match, and whether it has a new offset or the last one again.
+[FORMAT.md](FORMAT.md#14-tokens) has the table. Longer runs and matches take several ops.
 
-**Why the sections are separate.** An LZ4 sequence holds its token, literals, offset and any extra length bytes in one
-piece of variable size, so the position of the next token depends on the lengths of this one. In a simdlz block, tokens
-and offsets are in groups of a fixed size behind the literals and the extras. The next group is always at a known
-position, and the four tokens of a group can be loaded together.
+**Why this layout.** In LZ4, the lengths of a sequence decide where the next one starts, and long ones have extra
+bytes. Decoders branch on both, and the branches are hard to predict. Here, every op is one byte, and the decoder does
+the same for all of them, so the only branches are those of its loops and of checks that never fail in a valid block.
+Tokens, literals and offsets are in sections of their own, so each is read in sequence. The offsets are stored backwards
+from the tokens, so that the decoder finds the start of all sections from the op count.
+
+**Why a match is not longer than its offset.** One 32-byte copy, which loads everything before it stores anything, is
+then right for every match. A run or a short repeating pattern takes several ops, which mostly repeat the last offset
+and cost one byte each.
 
 **Finding matches.** The encoder makes one pass over the block, with one lookup at each position, in one of two loops:
 
@@ -369,42 +375,40 @@ a test of one byte sorts out the many that do not extend.
 **After a match.** With a dictionary, matches often follow directly on each other. The first position behind a match is
 therefore looked up apart from the loop, with a branch of its own, which the CPU predicts better.
 
-**Short distances.** Matches may start at any distance from 1, so a run or a short repeating pattern becomes one match.
-The decoder builds the pattern in a register before it copies.
+**Short distances.** When a match is longer than its distance, the encoder writes it in pieces. The first ones may be
+literals, until the pattern is at least 5 bytes long, which is the shortest match that can have a new offset. Later pieces
+can use a multiple of the distance.
 
-**Writing the block.** The encoder writes literals as it finds them, directly into the destination if that is large
-enough. At the end it run-length encodes them if that saves more than a sixteenth of their size. Offsets take 8, 12 or
-16 bits each, the least that holds every offset of the block. The block is stored uncompressed unless
-that costs more than 1/64 of its size: a smaller saving is not worth the time to decode it.
+**Writing the block.** The encoder writes literals as it finds them, directly into the destination if that has 16 bytes
+more than the input. Tokens and offsets go to the scratch and are put behind the literals at the end. A table gives the
+token for the literals and the length of a match. If there is none for both together, the literals get an op of their own.
+Blocks of up to 4 KiB without a dictionary store their offsets in 12 bits, all others in 16. The block is stored
+uncompressed unless that costs more than 1/64 of its size: a smaller saving is not worth the time to decode it.
 
-**Decoding without a dictionary** works on batches of up to 128 groups (512 sequences), in two steps:
+**Decoding.** For each op, the decoder looks up the token in a table of 256 entries, copies 16 bytes of literals, then 32
+bytes from the match, or from the literals if the op has more than 16, and advances by the real lengths. The next op
+overwrites what was copied too much. The source of the second copy is chosen without a branch. The loop does four ops for
+each check of the room that is left, and then single ops. Offsets of 12 bits are unpacked to 16 before the loop starts, so
+both widths use the same one. A dictionary makes no difference to it either (§6).
 
-1. Turn the tokens and extras of the batch into lengths, and add them up. One shuffle per group moves the extras to the
-   lengths that need them, so there is no branch for each length. A group with an extra of more than one byte ends the
-   batch and is decoded one sequence at a time.
-2. Compare the sums with the room left, once for the whole batch, and copy the literals and matches. All lengths are
-   known by then, so a mispredicted branch in a copy does not hold up the parsing.
+**Checks.** An offset that reaches before the output or the dictionary is found before the copy. With a dictionary of
+65,535 bytes no offset can, so the loop leaves that check out. An offset less than the length of its match only gives wrong
+bytes, so the loop collects these errors and looks at them once, at the end. That the first match has a new offset is
+tested before the loop. That the sections meet, and that they give exactly the length asked for, is one comparison at the
+end. When any check fails, a slow pass over the ops finds out which error to return.
 
-**Decoding with a dictionary** takes one step. A loop loads the four tokens of a group, then parses and copies its
-sequences one after the other, with a branch for lengths that have extras. One check of the room covers all four
-sequences, unless one of them has extras. Matches in the dictionary and in the block are copied in the same way, because
-the dictionary lies directly before the output (§6).
-
-A match without extras is at most 19 bytes long. If it is not longer than its distance, one 32-byte copy is enough: the
-copy loads all its bytes before it stores any, and what it writes behind the match is replaced later. Only a match that
-overlaps itself needs a pattern, so few matches take that branch, which is hard to predict.
-
-**Copying in chunks.** Both decoders copy 16 or 32 bytes at a time, which can run past the end of a literal run or
-match. The checks above therefore include some room for this. After the output it is the working room of the buffer.
-After the literals it is the rest of the block. Where there is too little of either, the decoder copies exactly.
+**Copying in chunks.** The copies can run up to 48 bytes past the start of an op. After the output, that room is the
+working room of the buffer. After the literals, it is the rest of the block. Where there is too little of either, the
+last ops are copied exactly, one by one.
 
 The room after the output depends on the call:
 
 | Room | Used by | Behaviour |
 |---|---|---|
 | Own buffer | `DictDecompressor` with a dictionary | Decodes behind the dictionary in the context's buffer; `decompress_block_into` then copies the result out |
-| Padded | `Decompressor::decompress_block_append`, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination. It never reads memory it has not written, so the memory may be uninitialised |
-| Exact | Shorter destinations | The same loop while there is room, then exact copies up to the end |
+| Padded | `Decompressor::decompress_block_append`, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination. The 32-byte copies can read bytes that the block has not written yet, so `decompress_block_append` fills the new part of the `Vec` with zeros first |
+| Exact | Shorter destinations | Blocks of up to 4 KiB are decoded in the context's buffer and copied out. For longer ones, the same loop while there is room, then exact copies up to the end |
 
-The exact form is slower than the padded one: it takes about 1.4x the time on an Apple M3 Pro, for 4 KiB blocks. A
-`DictDecompressor` bound to an empty dictionary uses the padded or exact form, like a `Decompressor`.
+On an Apple M3 Pro, for 4 KiB blocks, the exact form takes up to 1.3x the time of a padded slice, and
+`decompress_block_append` up to 1.2x, because of the zeros. A `DictDecompressor` bound to an empty dictionary uses the
+padded or exact form, like a `Decompressor`.
