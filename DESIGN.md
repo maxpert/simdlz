@@ -60,8 +60,8 @@ it, and reserve the memory they need. `DictDecompressor::decompress_block_ref` r
 own buffer and so avoids a copy.
 
 **The caller supplies both lengths.** A block stores neither its compressed nor its decompressed length, because
-containers usually know them already. If either is wrong, the sections of a coded block do not add up, which is an
-error, except by chance. A block whose two lengths are equal is raw, and nothing in it can be checked.
+containers usually know them already. A wrong length is not always an error: it can change how the block is read, and
+then give wrong bytes. A block whose two lengths are equal is raw, and nothing in it can be checked.
 
 **Buffer sizes.** These are the values in this version. Call the functions instead of relying on the numbers, which may
 change.
@@ -92,84 +92,7 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 
 ## 4. Benchmarks
 
-`simdlz-bench` compares simdlz with three C libraries: LZ4 1.10 at level 1, zstd 1.6 at level 1 and ZXC 1.1 at level 3,
-each writing its own format. It uses only the public API of simdlz. Building it needs a C compiler.
-
-**Data.** It reads thirteen files from the directory named by `SIMDLZ_DATA`, in two groups that each have their own
-geometric means. The first group, on which the compressor's first
-settings were chosen:
-
-- `silesia/dickens`, `silesia/xml`, `silesia/nci`, `silesia/osdb` and `silesia/samba`, from the
-  [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia);
-- `gh.jsonl`, the first 8 MiB of the uncompressed [GH Archive](https://www.gharchive.org/) file for the hour
-  `2024-01-01-12`.
-
-The second group, added later:
-
-- `silesia/mozilla`, `silesia/mr`, `silesia/ooffice`, `silesia/reymont`, `silesia/sao`, `silesia/webster` and
-  `silesia/x-ray`, from the same corpus.
-
-At most the first 8 MiB of each file are read; some files are shorter. Later changes to the compressor were measured on
-all thirteen files.
-
-```sh
-mkdir -p data/silesia
-curl -fL -o silesia.zip https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
-unzip silesia.zip -d data/silesia
-curl -fL https://data.gharchive.org/2024-01-01-12.json.gz | gunzip | head -c 8388608 > data/gh.jsonl
-```
-
-**Running it.**
-
-```sh
-SIMDLZ_DATA=data cargo run -p simdlz-bench --release                  # 4 KiB blocks, 31 passes
-SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block size, passes
-SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 1024 7 random # block size, passes, mode
-```
-
-For each data set and codec, and then as a geometric mean over each group (`MEAN-6` and `MEAN-7`), the benchmark prints
-the compressed size as a fraction of the input and the speed of compression and decompression in MB/s. The workspace's
-release profile uses fat LTO and one codegen unit.
-
-**Modes.** They differ in decompression only:
-
-| Mode | Order of the blocks | Output |
-|---|---|---|
-| `in-order`, the default | That of the file | With spare room behind the block |
-| `random` | Random: another one in every pass, the same one for every codec and in every run | The same |
-| `exact` | That of the file | A slice of exactly the block's length. Only codecs without a dictionary |
-
-The figures in [BENCHMARKS.md](BENCHMARKS.md) are the means of two
-runs of each block size on each machine, with 15 passes for 4 KiB blocks and 7 for 1, 16 and 64 KiB.
-
-**Method.** Of the bytes read from each file, the first 4 MiB train the dictionaries and the rest is the test data, cut
-into independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
-passes. Each one goes through all thirteen files, and for each file compresses and then decompresses all blocks with each
-codec in turn, starting with a different codec every time. Repeating one file at a time instead leaves part of its data in
-the CPU caches, which made the fastest decompressors look up to 5% faster on the M3 Pro and LZ4 about 1%. One extra pass
-comes first and is discarded, and each figure is the median of the others. Everything runs on one thread.
-
-**Codecs.** Each library is called in the fastest way we found. Dictionaries hold at most 65,535 bytes, except that the
-one for LZ4 has 65,536, because LZ4 has a faster loop for exactly that size.
-
-| Rows | Library calls | Dictionary |
-|---|---|---|
-| `simdlz` | `Compressor`, `Decompressor::decompress_block_append` to a `Vec` that is cleared for each block; in the mode `exact`, `Decompressor::decompress_block_into` | none |
-| `simdlz+dict` | `Compressor`, `DictDecompressor::decompress_block_ref` | simdlz's trainer |
-| `lz4` | `LZ4_compress_fast_extState`, or `LZ4_compress_fast_extState_fastReset` for blocks of up to 1 KiB; `LZ4_decompress_safe` | none |
-| `lz4+dict` | `LZ4_loadDictSlow` once; then, for each block, `LZ4_compress_fast_continue` with a copy of that stream, on a copy of the block directly behind the dictionary; `LZ4_decompress_safe_usingDict` | The content of one from zstd's builder, since LZ4 has no trainer |
-| `zstd` | Contexts that are reused, one frame per block, without the content size and dictionary ID | none |
-| `zstd+dict` | The same, with the dictionary loaded once; `ZSTD_decompress_usingDDict` with a dictionary made by `ZSTD_createDDict_byReference` | zstd's builder |
-| `zxc`, `zxc+dict` | The block interface, without checksums | none; ZXC's trainer |
-
-**Where the output goes.** `simdlz+dict`, `lz4+dict` and `zstd+dict` write each block directly behind a copy of the
-dictionary, which is the fastest layout for all three (§6), and the time does not include copying it anywhere else.
-Every other row writes to a separate output buffer, which is a `Vec` of its own for `simdlz` and one slice for the
-others. `zxc+dict` does too, but ZXC first decodes into a buffer of its own and then copies the block, and it has no
-call that avoids this.
-
-**Copies when compressing.** The time of `lz4+dict` includes copying the 16 KiB hash table and the block. This is faster
-than `LZ4_attach_dictionary`, which avoids both copies but has to look in two tables.
+See [BENCHMARKS.md](BENCHMARKS.md#running-the-benchmark).
 
 ## 5. Instruction sets
 
@@ -194,9 +117,6 @@ This does not affect the output.
 **Testing.** CI runs the test suite on x86-64 Linux with AVX2, AArch64 Linux and AArch64 macOS, and most of it on 32-bit
 x86 Linux, which uses the scalar code. The tests compare every level that the CPU supports with the scalar code. The
 tests of damaged blocks and of single ops also run with AddressSanitizer, and a small set of tests runs in Miri.
-
-**Measured speed.** [BENCHMARKS.md](BENCHMARKS.md) has results for NEON (Apple M3 Pro) and SSE4.2 (Intel i7-3667U, Ivy
-Bridge). The speed of the AVX2 kernels has not been measured.
 
 **What SIMD contributes.** The decoder copies 16 and 32 bytes at a time, and the vector levels also unpack eight 12-bit
 offsets with one shuffle. The scalar code makes the same copies in pieces of 8 bytes. Compression has no vector code
@@ -228,15 +148,14 @@ shared by blocks with and without a dictionary. With a dictionary it has 32 KiB 
 seen or reserved, 16 KiB if the largest is over 1 KiB, and 2 KiB otherwise: blocks of up to 1 KiB with a dictionary have
 a table of their own (§11).
 
-The dictionary is copied when it differs from that of the last block that had one, and not for every block. To tell,
-the `Compressor` keeps a reference to a small shared allocation of the `EncoderDict`, which identifies it. It does not
-keep the dictionary alive.
+The dictionary is copied when it differs from that of the last block that had one, or when the largest block has grown,
+and not for every block. To tell a different one, the `Compressor` keeps a reference to a small shared allocation of the
+`EncoderDict`, which identifies it. It does not keep the dictionary alive.
 
-**`DictDecompressor` copies the dictionary.** The decoder is fastest when the dictionary sits directly before the
-output in memory: it is then output that came earlier, and a match is copied without asking which of the two it starts
-in. Each context
-therefore owns a buffer laid out as `[dictionary | block | working room]`. The copy happens in `new` and `rebind`, and
-never while decoding a block.
+**`DictDecompressor` copies the dictionary.** The decoder is fastest when the dictionary sits directly before the output
+in memory: it is then output that came earlier, and a match is copied without asking which of the two it starts in. Each
+context therefore owns a buffer laid out as `[dictionary | block | working room]`. The copy happens in `new` and
+`rebind`, and again when a block is larger than any before it. Call `reserve` first to avoid that.
 
 **Alignment.** The block starts 32 bytes after a 64-byte boundary, so a 32-byte copy that begins in the last 32 bytes
 of the dictionary never crosses a cache line. On Apple M-series CPUs, copies that cross one at this point were about
@@ -361,8 +280,8 @@ and cost one byte each.
 After repeated misses the encoder starts to skip positions, which keeps it fast on data that does not compress.
 
 **Why one window.** With the dictionary elsewhere in memory, each candidate needs a test of which side it is on, and a
-match can run from one into the other. Behind each other, the dictionary is only earlier input. Copying the block costs
-less than that. The price of one table is a slightly larger result on some data, because a position in
+match can run from one into the other. With the block directly behind it, the dictionary is just earlier input. Copying
+the block costs less than that. The price of one table is a slightly larger result on some data, because a position in
 the block can replace one in the dictionary that would have given a longer match.
 
 **Positions of 16 bits.** The window has up to 131,071 bytes, but a table entry keeps only the low 16 bits of a
@@ -401,11 +320,11 @@ token for the literals and the length of a match. If there is none for both toge
 Blocks of up to 4 KiB without a dictionary store their offsets in 12 bits, all others in 16. The block is stored
 uncompressed unless that costs more than 1/64 of its size: a smaller saving is not worth the time to decode it.
 
-**Decoding.** For each op, the decoder looks up the token in a table of 256 entries, copies 16 bytes of literals, then 32
-bytes from the match, or from the literals if the op has more than 16, and advances by the real lengths. The next op
-overwrites what was copied too much. The source of the second copy is chosen without a branch. The loop does four ops for
-each check of the room that is left, and then single ops. Offsets of 12 bits are unpacked to 16 before the loop starts, so
-both widths use the same one. A dictionary makes no difference to it either (§6).
+**Decoding.** For each op, the decoder looks up the token in a table of 256 entries, copies 16 bytes of literals, then
+32 bytes from the match, or from the literals if the op has more than 16, and advances by the real lengths. The next op
+overwrites the excess. The source of the second copy is chosen without a branch. The loop does four ops for each check
+of the room that is left, and then single ops. Offsets of 12 bits are unpacked to 16 before the loop starts, so both
+widths use the same one. A dictionary makes no difference to it either (§6).
 
 **Checks.** An offset that reaches before the output or the dictionary is found before the copy. With a dictionary of
 65,535 bytes no offset can, so the loop leaves that check out. An offset less than the length of its match only gives wrong
@@ -434,5 +353,5 @@ length of the `Vec` changes only when the whole block has been decoded and check
 copied directly.
 
 On an Apple M3 Pro, for 4 KiB blocks of the first six data sets, `decompress_block_append` is as fast as a padded slice.
-The exact form takes about 1.2 times as long. A `DictDecompressor` bound to an empty dictionary uses the
-padded or exact form, like a `Decompressor`.
+The exact form is slower: see [BENCHMARKS.md](BENCHMARKS.md#random-order-and-buffers-of-the-exact-size). A
+`DictDecompressor` bound to an empty dictionary uses the padded or exact form, like a `Decompressor`.

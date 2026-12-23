@@ -5,7 +5,7 @@
 //! SIMDLZ_DATA=<dir> cargo run -p simdlz-bench --release -- [block-size] [passes] [mode]
 //! ```
 //!
-//! DESIGN.md §4 describes the data and the method.
+//! BENCHMARKS.md, "Running the benchmark", describes the data and the method.
 
 mod codecs;
 
@@ -102,7 +102,7 @@ fn run() -> Result<(), String> {
         ));
     }
     let dir = std::env::var_os("SIMDLZ_DATA")
-        .ok_or("set SIMDLZ_DATA to the data directory (DESIGN.md, section 4)")?;
+        .ok_or("set SIMDLZ_DATA to the data directory (see BENCHMARKS.md)")?;
     // Every file is read before the first measurement, so a missing one fails at once.
     let groups = GROUPS
         .iter()

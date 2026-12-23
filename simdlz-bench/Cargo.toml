@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "simdlz compared with LZ4, zstd and ZXC on small blocks (DESIGN.md §4). Never published."
+description = "simdlz compared with LZ4, zstd and ZXC on small blocks (BENCHMARKS.md). Never published."
 
 [dependencies]
 simdlz = { path = "../simdlz" }

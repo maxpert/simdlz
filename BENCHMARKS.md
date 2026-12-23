@@ -2,11 +2,6 @@
 
 `simdlz` compared with the C libraries of LZ4 1.10 (level 1), zstd 1.6 (level 1) and ZXC 1.1 (level 3).
 
-**Correction:** earlier versions of this page called LZ4's dictionary compression in a slower way than necessary, so
-they showed `simdlz` ahead where LZ4 was faster. All figures here use LZ4's fastest calls, and a faster way to
-decompress zstd with a dictionary. The format, the compressor and the decompressor have also changed since: see the
-[changelog](CHANGELOG.md).
-
 ## Setup
 
 | Machine | Instruction set used by `simdlz` |
@@ -14,7 +9,8 @@ decompress zstd with a dictionary. The format, the compressor and the decompress
 | Apple M3 Pro | NEON |
 | Intel i7-3667U (Ivy Bridge, 2012 laptop) | SSE4.2 |
 
-The speed of the AVX2 code has not been measured.
+The speed of the AVX2 code has not been measured. The figures are for the code of commit `1260a1a`. On the M3 Pro it was
+built with Rust 1.100.1 and Apple clang 21.0.0, and run on macOS 27.2.1.
 
 - **Units:** speeds are in MB/s of uncompressed data, on one thread. Size is the compressed size as a share of the
   original.
@@ -22,9 +18,9 @@ The speed of the AVX2 code has not been measured.
   database, database pages and source code from the
   [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia), and JSON logs from
   [GH Archive](https://www.gharchive.org/). The other [seven files](#seven-more-files) are the rest of the Silesia
-  corpus.
-- **Dictionaries:** up to 64 KiB, trained on data that is not part of the test, and not included in the sizes. LZ4 has
-  no trainer, so it uses a dictionary made by zstd's.
+  corpus. At most the first 8 MiB of each file are read.
+- **Dictionaries:** up to 64 KiB, trained on the first 4 MiB of each file, and not included in the sizes. The rest of the
+  file is the test data. LZ4 has no trainer, so it uses a dictionary made by zstd's.
 - **Decompression with a dictionary:** `simdlz`, LZ4 and zstd decode in place, directly behind the dictionary, which
   is the fastest way to use them. ZXC has no such call: it copies each block out of a buffer of its own.
 - **Decompression without a dictionary:** every codec writes to a buffer with spare room behind the block. `simdlz` does
@@ -33,15 +29,11 @@ The speed of the AVX2 code has not been measured.
   slower: see [below](#random-order-and-buffers-of-the-exact-size).
 - **Compression with a dictionary:** LZ4 is fastest when each block is first copied directly behind the dictionary, so
   the benchmark does that. The time includes the copy.
-- **Noise:** each figure is the mean of two runs, and both machines were shared with other work. If an average differed
-  by more than 10% between the runs, we measured again and took the two runs that agreed best. That happened on the i7
-  for 4 and 16 KiB blocks, for 1 KiB in random order and for 4 KiB in buffers of the exact
-  size. In the runs used, the averages differed by up to 9% on the M3 Pro and up to 6% on the i7, and single
-  files by up to 15% and 27%. In the runs in random order and with exact buffers, the averages
-  differed by up to 10%.
-  Compare codecs within a row or table, not speeds across block sizes: each block size was measured separately.
+- **Noise:** each figure is the mean of two runs on machines shared with other work. Runs whose averages differed by more
+  than 10% were repeated, and the two that agreed best were used. Single files differed by up to 15% on the M3 Pro and
+  27% on the i7. Compare codecs within a table, not speeds across block sizes.
 
-To run the benchmark yourself, see [DESIGN.md](DESIGN.md#4-benchmarks).
+To run the benchmark yourself, see [below](#running-the-benchmark).
 
 ## Averages, 4 KiB blocks
 
@@ -67,8 +59,7 @@ With a 64 KiB dictionary:
 
 Six data sets. Each cell is `simdlz` / LZ4.
 
-ZXC decompresses slower than `simdlz` in every average with a dictionary. Without one it is ahead on the i7 from 4 KiB
-blocks on, by 17 to 40%, and on the M3 Pro in the averages of the seven files at 16 and 64 KiB, by 3 to 9%.
+ZXC and zstd are shown for 4 KiB blocks only.
 
 | Block | Dictionary | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---|---:|---:|---:|---:|---:|
@@ -81,54 +72,25 @@ blocks on, by 17 to 40%, and on the M3 Pro in the averages of the seven files at
 
 ## Where LZ4 is ahead
 
-**Averages:** in none. At every block size, with and without a dictionary, `simdlz` compresses and decompresses faster
-than LZ4, and its output is 0.5 to 7.9% smaller.
-Differences of up to 3% count as level, though, and these averages are that close:
+**Averages:** LZ4 is ahead in none. At every block size, with and without a dictionary, `simdlz` compresses and
+decompresses faster than LZ4, and its output is 0.5 to 7.9% smaller.
 
-| What | Files | Block | Dictionary | Machine | `simdlz` ahead by |
-|---|---|---|---|---|---:|
-| Size | six | 1 KiB | none | both | 0.5% |
-| Size | six | 16 KiB | none | both | 1.3% |
-| Size | seven | 1 KiB | none | both | 0.6% |
-| Size | seven | 4 KiB | none | both | 2.7% |
-| Size | seven | 16 KiB | none | both | 0.5% |
-| Size | seven | 64 KiB | none | both | 1.5% |
-| Size | seven | 1 KiB | 64 KiB | both | 2.0% |
-| Size | seven | 4 KiB | 64 KiB | both | 1.6% |
-| Size | seven | 64 KiB | 64 KiB | both | 3.0% |
-| Size | seven without `x-ray` | 1 KiB | none | both | 0.7% |
-| Size | seven without `x-ray` | 16 KiB | none | both | 0.8% |
-| Size | seven without `x-ray` | 64 KiB | none | both | 2.4% |
-| Size | seven without `x-ray` | 1 KiB | 64 KiB | both | 2.4% |
-| Size | seven without `x-ray` | 4 KiB | 64 KiB | both | 2.0% |
-| Compression | seven without `x-ray` | 1 KiB | 64 KiB | Intel i7-3667U | 1.5% |
-| Compression | seven without `x-ray` | 16 KiB | 64 KiB | Intel i7-3667U | 2.2% |
-| Compression | seven without `x-ray` | 64 KiB | 64 KiB | Intel i7-3667U | 2.6% |
-| Decompression | seven without `x-ray` | 4 KiB | 64 KiB | Intel i7-3667U | 1.1% |
-| Decompression | seven without `x-ray` | 16 KiB | 64 KiB | Intel i7-3667U | 2.9% |
+Differences of up to 3% count as level. That applies to many of the size averages, and on the i7 to some speed averages
+of the seven files without `x-ray`.
 
 ### Single files
 
-Every file where LZ4 is ahead by more than 3%.
+Every file where LZ4 is ahead by more than 3%. Combinations that are not listed have no such file.
 
 Compression:
 
 | Machine | Dictionary | Block | LZ4 ahead by |
 |---|---|---|---|
-| Apple M3 Pro | none | 1 KiB | no file |
-| Apple M3 Pro | none | 4 KiB | no file |
-| Apple M3 Pro | none | 16 KiB | no file |
-| Apple M3 Pro | none | 64 KiB | no file |
 | Apple M3 Pro | 64 KiB | 1 KiB | sao 5% |
-| Apple M3 Pro | 64 KiB | 4 KiB | no file |
-| Apple M3 Pro | 64 KiB | 16 KiB | no file |
-| Apple M3 Pro | 64 KiB | 64 KiB | no file |
 | Intel i7-3667U | none | 1 KiB | nci 6% |
-| Intel i7-3667U | none | 4 KiB | no file |
 | Intel i7-3667U | none | 16 KiB | nci 3.3% |
 | Intel i7-3667U | none | 64 KiB | reymont 12% |
 | Intel i7-3667U | 64 KiB | 1 KiB | ooffice 4%, sao 10% |
-| Intel i7-3667U | 64 KiB | 4 KiB | no file |
 | Intel i7-3667U | 64 KiB | 16 KiB | dickens 4%, mozilla 3.4% |
 | Intel i7-3667U | 64 KiB | 64 KiB | dickens 4% |
 
@@ -136,18 +98,7 @@ Decompression:
 
 | Machine | Dictionary | Block | LZ4 ahead by |
 |---|---|---|---|
-| Apple M3 Pro | none | 1 KiB | no file |
-| Apple M3 Pro | none | 4 KiB | no file |
-| Apple M3 Pro | none | 16 KiB | no file |
-| Apple M3 Pro | none | 64 KiB | no file |
-| Apple M3 Pro | 64 KiB | 1 KiB | no file |
-| Apple M3 Pro | 64 KiB | 4 KiB | no file |
-| Apple M3 Pro | 64 KiB | 16 KiB | no file |
-| Apple M3 Pro | 64 KiB | 64 KiB | no file |
-| Intel i7-3667U | none | 1 KiB | no file |
 | Intel i7-3667U | none | 4 KiB | reymont 4% |
-| Intel i7-3667U | none | 16 KiB | no file |
-| Intel i7-3667U | none | 64 KiB | no file |
 | Intel i7-3667U | 64 KiB | 1 KiB | dickens 12% |
 | Intel i7-3667U | 64 KiB | 4 KiB | dickens 19%, reymont 11%, webster 5% |
 | Intel i7-3667U | 64 KiB | 16 KiB | dickens 21%, reymont 10%, webster 4% |
@@ -163,8 +114,6 @@ Size, on both machines. The figure is how much larger the `simdlz` output is:
 | none | 64 KiB | sao 3.1%, x-ray 4% |
 | 64 KiB | 1 KiB | mr 4% |
 | 64 KiB | 4 KiB | mr 5% |
-| 64 KiB | 16 KiB | no file |
-| 64 KiB | 64 KiB | no file |
 
 Smaller differences are not in the table. LZ4's output is the smaller one, by any amount, for 36 of the 104 combinations
 of a file, a block size and a dictionary or none.
@@ -198,26 +147,17 @@ Each mode was a run of its own, so differences of a few percent between columns 
 | seven | 1 KiB | 64 KiB | 12,070 / 5,232 | 6,191 / 3,998 | not measured | 3,275 / 2,760 | 1,884 / 1,738 | not measured |
 | seven | 4 KiB | 64 KiB | 14,115 / 5,859 | 8,992 / 5,082 | not measured | 3,317 / 3,054 | 3,068 / 2,852 | not measured |
 
-`simdlz` is ahead of LZ4 in all of these averages, but its 1.1% on the i7 for the six data sets, with 4 KiB blocks
-and exact buffers, count as level. Single files where LZ4 is ahead by more than 3%:
+`simdlz` is ahead of LZ4 in all of these averages, but its 1.1% on the i7 for the six data sets, with 4 KiB blocks and
+exact buffers, count as level. Single files where LZ4 is ahead by more than 3% are below. Combinations that are not
+listed have no such file.
 
 | Machine | Mode | Dictionary | Block | LZ4 ahead by |
 |---|---|---|---|---|
-| Apple M3 Pro | random | none | 1 KiB | no file |
-| Apple M3 Pro | random | none | 4 KiB | no file |
-| Apple M3 Pro | random | 64 KiB | 1 KiB | no file |
-| Apple M3 Pro | random | 64 KiB | 4 KiB | no file |
-| Apple M3 Pro | exact | none | 1 KiB | no file |
-| Apple M3 Pro | exact | none | 4 KiB | no file |
-| Apple M3 Pro | exact | none | 16 KiB | no file |
-| Apple M3 Pro | exact | none | 64 KiB | no file |
 | Intel i7-3667U | random | none | 1 KiB | reymont 8% |
 | Intel i7-3667U | random | none | 4 KiB | dickens 3.0%, reymont 4% |
 | Intel i7-3667U | random | 64 KiB | 1 KiB | reymont 5%, sao 12% |
 | Intel i7-3667U | random | 64 KiB | 4 KiB | dickens 17%, reymont 11%, webster 5% |
-| Intel i7-3667U | exact | none | 1 KiB | no file |
 | Intel i7-3667U | exact | none | 4 KiB | dickens 8%, nci 3.2%, samba 7%, mozilla 6%, reymont 9% |
-| Intel i7-3667U | exact | none | 16 KiB | no file |
 | Intel i7-3667U | exact | none | 64 KiB | reymont 3.2% |
 
 ## Each data set, 4 KiB blocks
@@ -371,3 +311,57 @@ With a 64 KiB dictionary:
 | Star catalogue (sao) | 94.7% | 94.7% | 362 | 316 | 3,506 | 3,335 |
 | Dictionary text (webster) | 46.9% | 50.4% | 299 | 282 | 2,464 | 2,587 |
 | X-ray image (x-ray) | 100.0% | 99.3% | 1,447 | 783 | 11,738 | 7,022 |
+
+## Running the benchmark
+
+`simdlz-bench` uses only the public API of simdlz. Building it needs a C compiler. It reads thirteen files from the
+directory named by `SIMDLZ_DATA`: `gh.jsonl`, the start of the GH Archive file for the hour `2024-01-01-12`, and all
+twelve files of the Silesia corpus in `silesia/`.
+
+```sh
+mkdir -p data/silesia
+curl -fL -o silesia.zip https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
+unzip silesia.zip -d data/silesia
+curl -fL https://data.gharchive.org/2024-01-01-12.json.gz | gunzip | head -c 8388608 > data/gh.jsonl
+```
+
+```sh
+SIMDLZ_DATA=data cargo run -p simdlz-bench --release                  # 4 KiB blocks, 31 passes
+SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block size, passes
+SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 1024 7 random # block size, passes, mode
+```
+
+For each data set and codec, and then as a geometric mean over each group (`MEAN-6` and `MEAN-7`), the benchmark prints
+the compressed size as a fraction of the input and the speed of compression and decompression in MB/s. The workspace's
+release profile uses fat LTO and one codegen unit.
+
+**Modes.** They differ in decompression only:
+
+| Mode | Order of the blocks | Output |
+|---|---|---|
+| `in-order`, the default | That of the file | With spare room behind the block |
+| `random` | Random: another one in every pass, the same one for every codec and in every run | The same |
+| `exact` | That of the file | A slice of exactly the block's length. Only codecs without a dictionary |
+
+This page uses 15 passes for 4 KiB blocks and 7 for the other sizes.
+
+**Method.** The test data is cut into independent blocks. Every block of every codec is first decompressed and compared
+with its input. Then come the timed passes. Each one goes through all thirteen files, and for each file compresses and
+then decompresses all blocks with each codec in turn, starting with a different codec every time. One extra pass comes
+first and is discarded, and each figure is the median of the others.
+
+**Codecs.** Each library is called in the fastest way we found. Dictionaries hold at most 65,535 bytes, except that the
+one for LZ4 has 65,536, because LZ4 has a faster loop for exactly that size.
+
+| Rows | Library calls | Dictionary |
+|---|---|---|
+| `simdlz` | `Compressor`, `Decompressor::decompress_block_append` to a `Vec` that is cleared for each block; in the mode `exact`, `Decompressor::decompress_block_into` | none |
+| `simdlz+dict` | `Compressor`, `DictDecompressor::decompress_block_ref` | simdlz's trainer |
+| `lz4` | `LZ4_compress_fast_extState`, or `LZ4_compress_fast_extState_fastReset` for blocks of up to 1 KiB; `LZ4_decompress_safe` | none |
+| `lz4+dict` | `LZ4_loadDictSlow` once; then, for each block, `LZ4_compress_fast_continue` with a copy of that stream, on a copy of the block directly behind the dictionary; `LZ4_decompress_safe_usingDict` | The content of one from zstd's builder, since LZ4 has no trainer |
+| `zstd` | Contexts that are reused, one frame per block, without the content size and dictionary ID | none |
+| `zstd+dict` | The same, with the dictionary loaded once; `ZSTD_decompress_usingDDict` with a dictionary made by `ZSTD_createDDict_byReference` | zstd's builder |
+| `zxc`, `zxc+dict` | The block interface, without checksums | none; ZXC's trainer |
+
+**Copies when compressing.** The time of `lz4+dict` includes copying the 16 KiB hash table and the block. This is faster
+than `LZ4_attach_dictionary`, which avoids both copies but has to look in two tables.

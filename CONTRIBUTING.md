@@ -68,13 +68,14 @@ the output and a golden test fails, fix the code and leave the files as they are
 - Run the tests with `--cfg simdlz_internal`, on a CPU that has the instruction set you changed.
 - Every `unsafe` block needs a `// SAFETY:` comment that says why it is sound.
 - For a change that is meant to be faster, give the numbers before and after, and the CPU. `simdlz-bench` measures whole
-  blocks; [BENCHMARKS.md](BENCHMARKS.md) describes the method.
+  blocks; [BENCHMARKS.md](BENCHMARKS.md#running-the-benchmark) describes the method.
 
 ## Pull requests
 
 - Keep each pull request to one topic, and say what it changes and why.
 - Add a test. For a bug fix, it should fail without the fix.
 - Update the documentation and [CHANGELOG.md](CHANGELOG.md) if users will notice the change.
+- `README.md` and `simdlz/README.md` are copies: change both.
 - A new public item also goes in the list in `simdlz/tests/public_api.rs`.
 
 Contributions are accepted under the [MIT license](LICENSE) of the project.
