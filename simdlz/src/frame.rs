@@ -586,10 +586,7 @@ fn decompress_one<'s>(
 /// before memory is allocated. A claim within the limit is not trusted either: at first, at most
 /// 32 times the length of the input is reserved.
 ///
-/// Without checks ([`FrameOptions::checksum`]), damage in `src` may go unnoticed. With them, damage
-/// in the header and the blocks is found, except for rare cases. Two things are never noticed: that
-/// joined frames were cut exactly between two of them, and damage in the data of a trailer, which is
-/// skipped. The checks are no protection against an attacker, who can make them fit.
+/// See the [module documentation](self) for what the checks find.
 ///
 /// ```
 /// use simdlz::frame::{self, FrameOptions};

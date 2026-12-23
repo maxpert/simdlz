@@ -325,7 +325,8 @@ pub enum Level {
 /// The samples should look like the data to compress: typical blocks, records or messages. They are
 /// copied into one buffer in the order given. The dictionary is made of pieces of them, and can be
 /// shorter than `max_size`. If the samples are not much longer than one segment
-/// ([`TrainParams::segment`]) in total, the dictionary is simply the start of them.
+/// ([`TrainParams::segment`]) in total, the dictionary is simply the start of them. As a guide, the
+/// published benchmarks train a dictionary of 64 KiB on 4 MiB of samples.
 ///
 /// To compress, pass the result to [`EncoderDict::new`]. [`train_encoder_dictionary`] does both
 /// steps and usually gives slightly smaller blocks.
@@ -735,6 +736,9 @@ impl Decompressor {
     /// contents of `out` are kept. After an error they are unchanged, but the capacity may have
     /// grown.
     ///
+    /// It reserves [`decompressed_buffer_len`]`(raw_len)` bytes of spare capacity, except for a
+    /// block stored uncompressed.
+    ///
     /// # Errors
     ///
     /// - [`Error::EmptyInput`] if `raw_len` is 0, and [`Error::InputTooLarge`] if it is more than
@@ -791,6 +795,9 @@ const BLOCK_LINE_OFFSET: usize = 32;
 ///
 /// It holds a copy of one dictionary, which [`DictDecompressor::rebind`] replaces. Reuse one for
 /// many blocks. Blocks compressed without a dictionary decompress correctly too.
+///
+/// The first block larger than any before it reallocates the memory and copies the dictionary
+/// again; [`DictDecompressor::reserve`] avoids that.
 ///
 /// A block does not record its dictionary. With the wrong one, the result can be wrong bytes
 /// without an error.
