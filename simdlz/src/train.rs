@@ -1,5 +1,10 @@
 //! Dictionary training (FastCover-like): segment 1024, k-mer 7, step 2, 2^16 counters, segments
 //! ordered by score. Plain Rust on every level: training is not a hot loop.
+//!
+//! Derived from zstd's dictionary builder, `lib/dictBuilder/fastcover.c` and `cover.c`
+//! (Copyright (c) Meta Platforms, Inc. and affiliates, BSD License; see LICENSE-THIRD-PARTY): the
+//! counts of hashed k-mers, the sliding window that finds the best segment of each epoch, the end
+//! after a run of epochs without a score, and how the last segment is cut to the room that is left.
 
 use core::hint::cold_path;
 use std::borrow::Cow;

@@ -181,6 +181,20 @@ fn licence_files_are_inside_the_crate() {
     }
 }
 
+/// The notices for the code that simdlz derives from ZXC and zstd are in the crate, and the copy in
+/// the root of the repository is the same.
+#[test]
+fn third_party_notices_are_complete() {
+    let shipped = read(&crate_dir().join("LICENSE-THIRD-PARTY"));
+    for line in [
+        "Copyright (c) 2025 Bertrand Lebonnois and contributors.",
+        "Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.",
+    ] {
+        assert!(shipped.contains(line), "no notice with `{line}`");
+    }
+    assert_eq!(shipped, read(&crate_dir().join("../LICENSE-THIRD-PARTY")));
+}
+
 #[test]
 fn docs_rs_builds_the_frame_feature() {
     let toml = read(&crate_dir().join("Cargo.toml"));
