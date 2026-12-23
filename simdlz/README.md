@@ -5,8 +5,8 @@
 Fast, SIMD-first compression for small blocks, in Rust.
 
 `simdlz` is for data that is stored in small pieces and read back one piece at a time, such as database pages, cache
-entries and messages. Each block is up to 64 KiB and is decompressed on its own. Speed is in the same class as LZ4, and
-the output is usually smaller.
+entries and messages. Each block is up to 64 KiB and is decompressed on its own. On average it is faster than LZ4 in
+the benchmarks below, and its output is smaller.
 
 - Shared dictionaries for small blocks, with a built-in trainer
 - NEON, SSE4.2 and AVX2, selected at run time, with a portable fallback
@@ -27,28 +27,31 @@ Without a dictionary:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| **simdlz** | **51.3%** | **1,133** | **8,596** | **474** | **3,022** |
-| LZ4 1.10 -1 | 53.2% | 934 | 5,165 | 475 | 2,797 |
-| ZXC 1.1 -3 | 58.9% | 802 | 12,061 | 337 | 3,860 |
-| zstd 1.6 -1 | 38.6% | 453 | 1,089 | 180 | 480 |
+| **simdlz** | **51.3%** | **1,166** | **8,468** | **532** | **2,926** |
+| LZ4 1.10 -1 | 53.2% | 939 | 5,165 | 460 | 2,721 |
+| ZXC 1.1 -3 | 58.9% | 801 | 12,003 | 330 | 3,781 |
+| zstd 1.6 -1 | 38.6% | 452 | 1,090 | 173 | 466 |
 
 With a 64 KiB dictionary, not counted in the size:
 
 | Compressor | Size | M3 Pro compress | M3 Pro decompress | i7-3667U compress | i7-3667U decompress |
 |---|---:|---:|---:|---:|---:|
-| **simdlz** | **36.1%** | **844** | **8,978** | **375** | **3,421** |
-| LZ4 1.10 -1 | 39.5% | 911 | 5,520 | 418 | 3,066 |
-| ZXC 1.1 -3 | 39.0% | 221 | 8,620 | 91 | 2,684 |
-| zstd 1.6 -1 | 29.1% | 504 | 1,671 | 196 | 751 |
+| **simdlz** | **37.4%** | **1,050** | **9,344** | **446** | **3,401** |
+| LZ4 1.10 -1 | 39.5% | 910 | 5,550 | 402 | 3,021 |
+| ZXC 1.1 -3 | 39.0% | 220 | 8,534 | 89 | 2,612 |
+| zstd 1.6 -1 | 29.1% | 500 | 1,675 | 190 | 727 |
 
-- With a dictionary, LZ4 compresses blocks of 4, 16 and 64 KiB faster than `simdlz`, by 6 to 24% on these six data
-  sets. Without one, LZ4 is ahead in two averages, both on the Intel laptop: 4% in compressing 64 KiB blocks and 5%
-  in decompressing 1 KiB blocks. Differences of up to 3% are counted as level.
-- On [seven more files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#seven-more-files) that were not used
-  for tuning, LZ4 is ahead only with a dictionary: by up to 37% in compression, and by up to 5% in decompression, on
-  the Intel laptop.
+- We measured blocks of 1, 4, 16 and 64 KiB on these six data sets and on
+  [seven more files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#seven-more-files). In every average,
+  `simdlz` compresses faster than LZ4 and its output is smaller. It also decompresses faster in every average except
+  one: 1 KiB blocks without a dictionary on the Intel laptop, where LZ4 is 2.5% faster. We count up to 3% as level.
+- On [single files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#single-files), LZ4 is still ahead in some
+  cases: by up to 10% in compression, up to 34% in decompression (`osdb`, 1 KiB blocks, Intel laptop) and up to 4% in
+  size.
+- Without a dictionary, ZXC decompresses faster than `simdlz`. zstd makes the smallest blocks.
 - With a dictionary, `simdlz`, LZ4 and zstd decode in place, directly behind the dictionary. ZXC does not.
-- Both machines were shared with other work, so expect some noise. AVX2 has not been measured.
+- Speeds are means of two runs. Both machines were shared with other work: on the Intel laptop, the averages at 1 KiB
+  varied by up to 16% between the runs. AVX2 has not been measured.
 - Method, other block sizes and each data set: [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md)
 
 ## Installation
