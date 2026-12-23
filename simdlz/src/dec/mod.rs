@@ -144,7 +144,8 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
     //   the op may write. An offset of 0, or one below the length of the match, only gives wrong
     //   bytes. `bad` collects it.
     // - That comparison is right because the subtraction does not wrap: if the output starts in the
-    //   first 64 KiB of the address space, the loops are not used.
+    //   first 64 KiB of the address space, the loops are not used. No test shows that, because the
+    //   systems that the tests run on do not give a program memory there.
     //
     // Why dst[..n] is initialised in a valid block, whatever was there before: after each op, all bytes
     // before d are. Its literals are bytes of the block. The bytes of its match come from before the
