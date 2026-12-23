@@ -28,9 +28,12 @@ read data written by another.
   as it is, without a header, so `max_compressed_len(n)` is `n`, and `compressed_buffer_len(n)` is `n + 16`.
 - **Frames have a new layout, version 2, and earlier ones can no longer be read.** It can be written and read as a
   stream, although the crate has no functions for that yet. The content size is optional. Instead of one checksum of the
-  content there is a check of each block as it is stored, so damage is found before a block is decompressed.
-- `frame::decompress` also reads joined frames, with one limit for all of them. It never reserves more than 32 times the
-  length of the input because of a content size that the frame claims.
+  content there is a check of each block as it is stored, so damage is found before a block is decompressed. A writer
+  can flush: a block before the last one may be short. A trailer has a tag that says what it holds, and readers skip
+  tags that they do not know.
+- `frame::decompress` also reads joined frames, with one limit for all of them. For a content size that a frame claims, it first
+  reserves at most 32 times the length of the input. If the output has to grow, its capacity doubles, up to the limit of
+  the caller.
 - A frame that is cut short gives the new error `Truncated`. `ChecksumMismatch` and `LimitExceeded` have new texts.
 - `Decompressor::decompress_block_append` decodes directly into the spare capacity of the `Vec`. The decoder may copy
   bytes there that nothing has written, but they never influence the result.

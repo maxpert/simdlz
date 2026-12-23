@@ -20,7 +20,11 @@
 //!
 //! With checks (the default), a block that is damaged, missing, repeated or in the wrong place is an
 //! error, except once in 2^32 times. The checks cover the stored bytes. They do not find a mistake
-//! made while compressing or decompressing.
+//! made while compressing or decompressing. Two more things are not found:
+//!
+//! - whole frames that are missing or in the wrong place where several are joined, so also a cut
+//!   exactly between two frames;
+//! - damage in the data that a trailer holds. [`decompress`] skips it.
 //!
 //! **Without checks, damage may go unnoticed.** Blocks that do not compress are stored as they are,
 //! and no damage in them is noticed.
@@ -58,10 +62,12 @@ const HEAD_MAX: usize = WORD + 2;
 const TOTAL: u32 = (1 << 17) - 1;
 /// Bit 17 of the word: the record is the last one.
 const LAST: u32 = 1 << 17;
+/// Bit 18 of the word: the record is not the last one, and its block need not be full.
+const SHORT: u32 = 1 << 18;
 const CHECK: usize = 4;
 
-/// The bytes of a trailer before the opaque ones.
-const TRAILER_HEAD: usize = 8;
+/// The bytes of a trailer before the opaque ones: tag, length and check.
+const TRAILER_HEAD: usize = 12;
 
 /// A coded block decodes to less than this many times its length.
 const MAX_EXPANSION: usize = 32;
@@ -171,11 +177,15 @@ impl Header {
         let (hashed, header_check) = b.split_at(b.len() - 1);
         let h = low32(hashed);
         let (flags, block_log2) = (b[5], b[6]);
-        if header_check[0] != h as u8 || !(8..=16).contains(&block_log2) {
+        if header_check[0] != h as u8 {
             return Err(Error::BadHeader);
         }
+        // Before the fields: with a flag of a later version they may mean something else.
         if flags & !(DICT | CHECKS | SIZE | TRAILER) != 0 {
             return Err(Error::Unsupported);
+        }
+        if !(8..=16).contains(&block_log2) {
+            return Err(Error::BadHeader);
         }
         let fields = &hashed[HEADER_FIXED..];
         let (size, id) = fields.split_at(if flags & SIZE != 0 { 8 } else { 0 });
@@ -218,7 +228,17 @@ impl Header {
 
 // ------------------------------------------------------------------ records
 
-/// The lengths in the head of a record: its word and, in a last block, `raw_len`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// The block has the frame's block size.
+    Full,
+    /// Any block before the last record. [`compress`] writes none.
+    Short,
+    /// The last block, or the end behind it.
+    Last,
+}
+
+/// The lengths in the head of a record: its word and, unless the block is full, `raw_len`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Record {
     /// The length of the head.
@@ -226,35 +246,53 @@ struct Record {
     /// The length of the block, or 0 if there is none.
     total: usize,
     raw_len: usize,
-    last: bool,
+    kind: Kind,
 }
 
 /// The length of the head of a record whose block has `total` bytes.
-fn head_bytes(total: usize, last: bool) -> usize {
-    if last && total > 0 {
+fn head_bytes(total: usize, kind: Kind) -> usize {
+    if kind != Kind::Full && total > 0 {
         HEAD_MAX
     } else {
         WORD
     }
 }
 
+/// The length of the block and the kind of the record whose head starts with `word`.
+fn read_word(word: &[u8]) -> Result<(usize, Kind), Error> {
+    let word = int(&word[..WORD]) as u32;
+    let total = (word & TOTAL) as usize;
+    let kind = match word & !TOTAL {
+        0 => Kind::Full,
+        SHORT => Kind::Short,
+        LAST => Kind::Last,
+        // A reserved bit, or both.
+        _ => return Err(Error::Corrupt),
+    };
+    if total == 0 && kind != Kind::Last {
+        return Err(Error::Corrupt);
+    }
+    Ok((total, kind))
+}
+
 /// The length of the record head that starts with `b`, as far as `b` tells, like [`header_len`].
 /// Checks the word.
 fn head_len(b: &[u8]) -> Result<usize, Error> {
-    let Some(word) = b.get(..WORD) else {
+    if b.len() < WORD {
         return Ok(WORD);
-    };
-    let word = int(word) as u32;
-    let (total, last) = (word & TOTAL, word & LAST != 0);
-    if word & !(TOTAL | LAST) != 0 || (total == 0 && !last) {
-        return Err(Error::Corrupt);
     }
-    Ok(head_bytes(total as usize, last))
+    let (total, kind) = read_word(b)?;
+    Ok(head_bytes(total, kind))
 }
 
 /// Writes the head of a record to `dst`, which has [`head_bytes`] bytes.
-fn write_head(dst: &mut [u8], total: usize, raw_len: usize, last: bool) {
-    let word = total as u32 | if last { LAST } else { 0 };
+fn write_head(dst: &mut [u8], total: usize, raw_len: usize, kind: Kind) {
+    let flag = match kind {
+        Kind::Full => 0,
+        Kind::Short => SHORT,
+        Kind::Last => LAST,
+    };
+    let word = total as u32 | flag;
     dst[..WORD].copy_from_slice(&word.to_le_bytes()[..WORD]);
     if dst.len() == HEAD_MAX {
         // 1 <= raw_len <= 65,536.
@@ -312,19 +350,18 @@ impl Records {
     /// caller's limit still allows.
     fn next(&mut self, head: &[u8], room: usize) -> Result<Record, Error> {
         let (word, raw_len) = head.split_at(WORD);
-        let word = int(word) as u32;
-        let (total, last) = ((word & TOTAL) as usize, word & LAST != 0);
-        let raw_len = match (last, total) {
-            (false, _) => self.block_size,
-            (true, 0) => 0,
-            (true, _) => int(raw_len) as usize + 1,
+        let (total, kind) = read_word(word)?;
+        let raw_len = match (kind, total) {
+            (Kind::Full, _) => self.block_size,
+            (_, 0) => 0,
+            _ => int(raw_len) as usize + 1,
         };
         if raw_len > self.block_size || total > raw_len {
             return Err(Error::Corrupt);
         }
         let content = self.content.saturating_add(raw_len as u64);
         if let Some(n) = self.content_size {
-            if content > n || (last && content != n) {
+            if content > n || (kind == Kind::Last && content != n) {
                 return Err(Error::Corrupt);
             }
         }
@@ -336,7 +373,7 @@ impl Records {
             head: head.len(),
             total,
             raw_len,
-            last,
+            kind,
         })
     }
     /// The length of the check behind each record.
@@ -360,13 +397,14 @@ impl Records {
 
 // ------------------------------------------------------------------ trailer
 
-/// The number of opaque bytes behind `head`, the first [`TRAILER_HEAD`] bytes of a trailer.
+/// The number of opaque bytes behind `head`, the first [`TRAILER_HEAD`] bytes of a trailer. Whatever
+/// their tag is, this version skips them.
 fn trailer_len(head: &[u8], h: u32) -> Result<u32, Error> {
-    let (n, n_check) = head.split_at(4);
-    if low32(n).wrapping_add(h).to_le_bytes() != *n_check {
+    let (hashed, n_check) = head.split_at(TRAILER_HEAD - CHECK);
+    if low32(hashed).wrapping_add(h).to_le_bytes() != *n_check {
         return Err(Error::ChecksumMismatch);
     }
-    Ok(int(n) as u32)
+    Ok(int(&hashed[4..]) as u32)
 }
 
 // ------------------------------------------------------------------ compression
@@ -403,14 +441,15 @@ pub fn compress(
         let (content, behind) = rest.split_at(rest.len().min(bs));
         let last = behind.is_empty();
         let at = out.len();
-        let head = head_bytes(content.len(), last);
+        let kind = if last { Kind::Last } else { Kind::Full };
+        let head = head_bytes(content.len(), kind);
         out.resize(at + head, 0);
         let total = if content.is_empty() {
             0
         } else {
             c.compress_block_append(content, dict, &mut out)?
         };
-        write_head(&mut out[at..at + head], total, content.len(), last);
+        write_head(&mut out[at..at + head], total, content.len(), kind);
         if let Some(chain) = &mut chain {
             let check = chain.next(&out[at..]);
             out.extend_from_slice(&check.to_le_bytes());
@@ -524,7 +563,7 @@ fn decompress_one<'s>(
             make_room(out, r.raw_len, limit)?;
             blocks.append(dict, &record[r.head..], r.raw_len, out)?;
         }
-        if r.last {
+        if r.kind == Kind::Last {
             break;
         }
     }
@@ -547,8 +586,10 @@ fn decompress_one<'s>(
 /// before memory is allocated. A claim within the limit is not trusted either: at first, at most
 /// 32 times the length of the input is reserved.
 ///
-/// Without checks ([`FrameOptions::checksum`]), damage in `src` may go unnoticed. With them, it is
-/// found, but they are no protection against an attacker, who can make them fit.
+/// Without checks ([`FrameOptions::checksum`]), damage in `src` may go unnoticed. With them, damage
+/// in the header and the blocks is found, except for rare cases. Two things are never noticed: that
+/// joined frames were cut exactly between two of them, and damage in the data of a trailer, which is
+/// skipped. The checks are no protection against an attacker, who can make them fit.
 ///
 /// ```
 /// use simdlz::frame::{self, FrameOptions};
@@ -621,16 +662,18 @@ mod tests {
 
     #[test]
     fn record_heads_say_how_long_they_are() {
-        for (total, raw_len, last, len) in [
-            (1, 256, false, 3),
-            (256, 256, false, 3),
-            (1, 1, true, 5),
-            (200, 256, true, 5),
-            (0, 0, true, 3),
+        for (total, raw_len, kind, len) in [
+            (1, 256, Kind::Full, 3),
+            (256, 256, Kind::Full, 3),
+            (1, 1, Kind::Short, 5),
+            (200, 256, Kind::Short, 5),
+            (1, 1, Kind::Last, 5),
+            (200, 256, Kind::Last, 5),
+            (0, 0, Kind::Last, 3),
         ] {
             let mut b = [0; HEAD_MAX];
-            assert_eq!(head_bytes(total, last), len);
-            write_head(&mut b[..len], total, raw_len, last);
+            assert_eq!(head_bytes(total, kind), len);
+            write_head(&mut b[..len], total, raw_len, kind);
             for k in 0..=HEAD_MAX {
                 assert_eq!(head_len(&b[..k]), Ok(if k < WORD { WORD } else { len }));
             }
@@ -639,7 +682,7 @@ mod tests {
                 head: len,
                 total,
                 raw_len,
-                last,
+                kind,
             };
             assert_eq!(records.next(&b[..len], raw_len), Ok(want));
             assert_eq!(records.content, raw_len as u64);
