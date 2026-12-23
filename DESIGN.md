@@ -93,19 +93,21 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 each writing its own format. It uses only the public API of simdlz. Building it needs a C compiler.
 
 **Data.** It reads thirteen files from the directory named by `SIMDLZ_DATA`, in two groups that each have their own
-geometric means. The first group, also used while choosing the compressor's settings:
+geometric means. The first group, on which the compressor's first
+settings were chosen:
 
 - `silesia/dickens`, `silesia/xml`, `silesia/nci`, `silesia/osdb` and `silesia/samba`, from the
   [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia);
 - `gh.jsonl`, the first 8 MiB of the uncompressed [GH Archive](https://www.gharchive.org/) file for the hour
   `2024-01-01-12`.
 
-The second group, not used for that, apart from confirming the block size at which the dictionary search changes:
+The second group, added later:
 
 - `silesia/mozilla`, `silesia/mr`, `silesia/ooffice`, `silesia/reymont`, `silesia/sao`, `silesia/webster` and
   `silesia/x-ray`, from the same corpus.
 
-At most the first 8 MiB of each file are read; some files are shorter.
+At most the first 8 MiB of each file are read; some files are shorter. Later changes to the compressor were measured on
+all thirteen files.
 
 ```sh
 mkdir -p data/silesia
@@ -123,8 +125,8 @@ SIMDLZ_DATA=data cargo run -p simdlz-bench --release -- 65536 11      # block si
 
 For each data set and codec, and then as a geometric mean over each group (`MEAN-6` and `MEAN-7`), the benchmark prints
 the compressed size as a fraction of the input and the speed of compression and decompression in MB/s. The workspace's
-release profile uses fat LTO and one codegen unit. The figures in [BENCHMARKS.md](BENCHMARKS.md) come from one run of
-each block size on each machine, with 15 passes for 4 KiB blocks and 7 for 1, 16 and 64 KiB.
+release profile uses fat LTO and one codegen unit. The figures in [BENCHMARKS.md](BENCHMARKS.md) are the means of two
+runs of each block size on each machine, with 15 passes for 4 KiB blocks and 7 for 1, 16 and 64 KiB.
 
 **Method.** Of the bytes read from each file, the first 4 MiB train the dictionaries and the rest is the test data, cut
 into independent blocks. Every block of every codec is first decompressed and compared with its input. Then come the timed
@@ -183,19 +185,19 @@ Bridge). The speed of the AVX2 kernels has not been measured.
 **What SIMD contributes.** Vector instructions matter most in decompression without a dictionary, where one shuffle adds
 the extras of a group to its four tokens and so gives eight lengths (§11). Elsewhere, most of the speed comes from the
 algorithm and the memory layout. The table gives the speed of the NEON level relative to the scalar code on an Apple M3
-Pro, for 4 KiB blocks. There is no such measurement for SSE4.2.
+Pro, for 4 KiB blocks of the first six data sets (§4), as the mean of two runs. There is no such measurement for SSE4.2.
 
 | | Compression | Decompression |
 |---|---|---|
-| Without a dictionary | 0.98x | 2.1x |
-| With a 64 KiB dictionary | 0.95x | 1.1x |
+| Without a dictionary | 1.01x | 2.1x |
+| With a 64 KiB dictionary | 1.02x | 1.3x |
 
 ## 6. Memory
 
 | Object | Holds | Size |
 |---|---|---|
 | `Compressor`, without a dictionary | Hash table of 2, 8 or 16 KiB, and buffers sized for the largest block | 15,210 bytes for 4 KiB blocks; 125,802 bytes for 64 KiB blocks |
-| `Compressor`, with a dictionary | Hash table of 16 or 32 KiB, the same buffers, a window (a copy of the dictionary, and room for one block), and 20 KiB for blocks of up to 1 KiB: a table and a log | 113,513 bytes for 4 KiB blocks and a 65,535-byte dictionary; 293,737 bytes for 64 KiB blocks |
+| `Compressor`, with a dictionary | Hash table of 2, 16 or 32 KiB, the same buffers, a window (a copy of the dictionary, and room for one block), and 20 KiB for blocks of up to 1 KiB: a table and a log | 113,513 bytes for 4 KiB blocks and a 65,535-byte dictionary; 293,737 bytes for 64 KiB blocks |
 | `EncoderDict` | Dictionary bytes, and match indexes of 16 and 32 KiB | 114,703 bytes for a 65,535-byte dictionary |
 | `Dict` | Dictionary bytes | The dictionary's length |
 | `Decompressor` | Buffer for run-length encoded literals | Empty until needed, then about the length of the largest block |
@@ -208,7 +210,8 @@ These are the values of `memory_bytes()` after `reserve`, and with a dictionary 
 know whether there will be one. It is replaced by a larger one if a longer dictionary or a larger block needs that. The
 room for a block is rounded up to a power of two, so slowly growing blocks do not allocate each time. The table is
 shared by blocks with and without a dictionary. With a dictionary it has 32 KiB if blocks of 16 KiB or more have been
-seen or reserved, and 16 KiB otherwise. Blocks of up to 1 KiB with a dictionary have a table of their own (§11).
+seen or reserved, 16 KiB if the largest is over 1 KiB, and 2 KiB otherwise: blocks of up to 1 KiB with a dictionary have
+a table of their own (§11).
 
 The dictionary is copied when it differs from that of the last block that had one, and not for every block. To tell,
 the `Compressor` keeps a reference to a small shared allocation of the `EncoderDict`, which identifies it. It does not
@@ -237,22 +240,22 @@ format stores one, derived from a hash of the bytes.
 
 **Training.** The trainer splits the samples into segments and selects those with the most frequently repeated byte
 sequences. By default, segments are 1,024 bytes long, sequences are 7 bytes long, and every second position is
-counted; `TrainParams` changes these values. On the benchmark data, compression with these dictionaries is within 0.2%
-of the ratio achieved with zstd's dictionary builder, and training takes about a tenth of the time (13 ms instead of
-136 ms for 4 MiB of samples).
+counted; `TrainParams` changes these values. On the first six data sets of the benchmark, with 4 KiB blocks and indexes
+from `EncoderDict::new`, the compressed size is within 0.3% of that with a dictionary from zstd's builder. Training takes
+about an eighth of the time: 13 ms instead of 108 ms for 4 MiB of samples, on an Apple M3 Pro.
 
 **Two ways to build the match indexes.** The encoder finds matches in the dictionary through an index with one entry per
 hash value. There are two, of 2^14 entries for blocks of 16 KiB or more and of 2^13 for shorter ones (§11). When several
 positions in the dictionary share a hash value, one of them has to be chosen:
 
-| Function | How it chooses | Compressed size on the benchmark data |
+| Function | How it chooses | Compressed size, same data and blocks |
 |---|---|---|
-| `train_encoder_dictionary` | Replays the samples and keeps the position that gives the longest matches | 0.361 of the original |
-| `EncoderDict::new` | Uses the dictionary bytes alone and keeps the position whose content is repeated most often | 0.364 of the original |
+| `train_encoder_dictionary` | Replays the samples and keeps the position that gives the longest matches | 0.374 of the original |
+| `EncoderDict::new` | Uses the dictionary bytes alone and keeps the position whose content is repeated most often | 0.379 of the original |
 
-The first gives slightly smaller output but needs the samples. The second takes about 2 ms and needs only the
-dictionary. The choice affects only which matches the encoder finds: a decoder needs just the dictionary bytes, however
-the index was built.
+The first gives slightly smaller output but needs the samples. The second needs only the dictionary, and takes 2.5 to
+6.5 ms on an Apple M3 Pro, depending on the data. The choice affects only which matches the encoder finds: a decoder
+needs just the dictionary bytes, however the index was built.
 
 Often neither gives a reason to prefer one position: nothing in the dictionary repeats, or no sample used it. Then a hash
 of the slot number picks one of them. Taking the newest instead would leave the start of the dictionary without entries,
@@ -403,5 +406,5 @@ The room after the output depends on the call:
 | Padded | `Decompressor::decompress_block_append`, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination. It never reads memory it has not written, so the memory may be uninitialised |
 | Exact | Shorter destinations | The same loop while there is room, then exact copies up to the end |
 
-The exact form is slower than the padded one: it takes about 1.5x the time on an Apple M-series CPU, for 4 KiB blocks. A
+The exact form is slower than the padded one: it takes about 1.4x the time on an Apple M3 Pro, for 4 KiB blocks. A
 `DictDecompressor` bound to an empty dictionary uses the padded or exact form, like a `Decompressor`.
