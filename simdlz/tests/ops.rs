@@ -195,6 +195,34 @@ fn offsets_up_to_the_first_byte_in_every_place() {
     }
 }
 
+/// The same with longer dictionaries, for a match without literals. Only a dictionary of 65,535 bytes
+/// has every offset in reach: with one byte less, the largest offset at the first byte of the output
+/// is one too many.
+#[test]
+fn offsets_up_to_the_first_byte_of_long_dictionaries() {
+    let mut all = All::new();
+    let bytes = random(4, 65_535);
+    for len in [101, 999, 1000, 4096, 32_768, 65_000, 65_533, 65_534, 65_535] {
+        let dict = &bytes[..len];
+        for tail in [0usize, 1000] {
+            for k in 0..8usize {
+                let mut ops: Vec<Op> = (0..8u8).map(|i| op(&[i; 12], 12, 10)).collect();
+                let reach = (22 * k + len).min(65_535);
+                ops[k] = op(b"", reach, 10);
+                let (mut p, e) = plan(dict, &ops, &random(3, tail), false);
+                let ctx = format!("offset {reach} of op {k}, {tail} literals, dictionary of {len}");
+                all.check(&p.assemble(), dict, e.len(), Ok(&e), &ctx);
+                if 22 * k + len < 65_535 {
+                    p.offs[k] += 1;
+                    let ctx = format!("one more than {ctx}");
+                    let want = Err(Error::BadOffset);
+                    all.check(&p.assemble(), dict, e.len(), want, &ctx);
+                }
+            }
+        }
+    }
+}
+
 /// Literal runs of 1 to 300 bytes behind the last op, or in ops at the end, where the block has as
 /// few bytes behind them as it can: a copy in chunks may not read past the end of the block.
 #[test]

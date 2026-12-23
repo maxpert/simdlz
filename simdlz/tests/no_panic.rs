@@ -17,7 +17,7 @@ mod common;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use common::api::{assert_matches_model, isas, mutate, seeds, SentinelDecoders, ALL_ISAS};
-use common::format::model_decode;
+use common::format::{model_decode, parse, Block};
 use common::hostile;
 use common::inputs::{gen, Rng, KINDS};
 use common::vectors::{self, dict_bytes, random_block};
@@ -520,6 +520,45 @@ fn overrun_blocks_into_every_decode_entry() {
             );
             let res = no_panic(&ctx, || d.run(&b, dict, n, false, &ctx));
             assert_matches_model(&res, &model, &ctx);
+        }
+    }
+}
+
+/// Damaged blocks with dictionaries of 101 to 65,534 bytes, most of them with an offset close to the
+/// start of the dictionary, on either side of it.
+#[test]
+fn damaged_blocks_with_long_dictionaries() {
+    let bytes = gen("random", 9, 65_534);
+    for len in [101usize, 1000, 5000, 40_000, 65_533, 65_534] {
+        let dict = &bytes[..len];
+        let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
+        for seed in seeds(250) {
+            let mut r = Rng::new(seed ^ 0xD1C7 ^ (len as u64) << 32);
+            let n = [r.range(40, 300), r.range(300, 9000)][r.below(2) as usize];
+            let (mut b, _) = random_block(&mut r, dict, n, false);
+            if r.below(4) != 0 {
+                let Ok(Block::Coded(mut p)) = parse(&b, n) else {
+                    panic!("seed {seed}: not a coded block");
+                };
+                if !p.offs.is_empty() {
+                    let i = r.range(0, (p.offs.len() - 1).min(12));
+                    p.offs[i] = r.range(len, (len + 2 * n).min(65_535)) as u16;
+                }
+                b = p.assemble();
+            }
+            if r.below(4) == 0 {
+                b = mutate(&mut r, &b);
+            }
+            let model = model_decode(&b, dict, n);
+            for d in ds.iter_mut() {
+                let ctx = format!(
+                    "seed {seed} (dictionary of {len} B, {:?}, raw_len {n}); replay with \
+                     SIMDLZ_SEED={seed}",
+                    d.isa
+                );
+                let res = no_panic(&ctx, || d.run(&b, dict, n, false, &ctx));
+                assert_matches_model(&res, &model, &ctx);
+            }
         }
     }
 }
