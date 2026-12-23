@@ -46,3 +46,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.95 --profile minimal && cargo +1.95 check -p simdlz --all-features
+
+  # Reads and writes out of bounds, in buffers of exactly the size that they need, and in the
+  # crate's own. The nightly toolchain is pinned, so that only a change here changes it.
+  address-sanitizer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-10 --profile minimal
+      - run: >
+          cargo +nightly-2026-12-10 test -p simdlz --release --target x86_64-unknown-linux-gnu
+          --test no_panic --test ops --test bounds
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          CARGO_PROFILE_RELEASE_LTO: "off"
+
+  # Undefined behaviour of any kind, in the SSE4.2 and AVX2 code. These tests have fewer cases there.
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-10 --profile minimal --component miri,rust-src
+      - run: cargo +nightly-2026-12-10 miri test -p simdlz --target x86_64-unknown-linux-gnu --test small --test bounds
+        env:
+          RUSTFLAGS: -C target-feature=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt

@@ -40,6 +40,9 @@ cargo clippy -p simdlz --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p simdlz --no-deps --all-features
 ```
 
+Two more checks need a nightly toolchain, and CI has them as well: AddressSanitizer and Miri. The commands are in
+`.github/workflows/ci.yml`. A test in `simdlz/tests/bounds.rs` that ends with a signal means an access outside a buffer.
+
 CI runs the tests on Linux (x86-64, 32-bit x86 and 64-bit ARM) and macOS (ARM), and checks that the crate builds with
 Rust 1.95.
 
