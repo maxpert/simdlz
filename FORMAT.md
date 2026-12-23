@@ -132,11 +132,8 @@ Two examples: token 28 is a new offset, 1 literal and a match of 5 bytes. Token 
 To check a copy of the table, write tokens 0 to 237 as triples of bytes, in order: 0 for new or 1 for last, the literals,
 the match length. The XXH3-64 (seed 0) of these 714 bytes is `68226743475187b0`.
 
-**How the table was made.** 60 of the tokens are there so that an encoder can write any literals and any match of 5 bytes
-or more: a new offset without literals for matches of 5 to 32 bytes, and the last offset without literals for matches of
-1 to 32 bytes. The other 178 are the ops that were used most often in a set of files compressed in blocks of 4 KiB, with
-and without a dictionary. The files are generated JSON, CSV, key-value lines and binary records, source code in Rust, C
-and Python, and a program file. None of them is in the benchmark. The tokens are sorted by offset, literals and length.
+**What an encoder needs.** It can write any literals and any match of 5 bytes or more with tokens 0 to 27, 199 to 230 and
+238 to 255. The other tokens combine common pairs.
 
 ### 1.5 Offsets
 
@@ -323,8 +320,6 @@ as `Unsupported` and not as damage.
 
 **The dictionary.** With flags bit 0, all blocks of the frame use the same dictionary, and a reader needs one with this
 `dict_id`. Without it, no block uses one, and a reader ignores one that it is given.
-
-Version 1 had another layout. This crate no longer reads it.
 
 ### 2.2 Records
 
@@ -571,8 +566,6 @@ new blob version and stop reading this one (`UnsupportedVersion`); when `from_by
 --  2×2^13  small index the same
 --  8   checksum        u64, XXH3-64 (seed 0) of every byte before it
 ```
-
-Version 1 had one index, of 2^14 slots of 4 bytes, and is no longer loaded.
 
 **Frozen prefix.** The first `12 + dict_len` bytes (magic, version, three configuration bytes, `dict_len`, the
 dictionary) have this layout in **every** blob version; only what follows the dictionary may change.
