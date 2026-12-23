@@ -1,8 +1,8 @@
 //! Golden-vector generator (FORMAT.md §3). The encoded blocks, frames and trained dictionaries
-//! come from the crate itself, so the files pin its output; what they are checked against is the
-//! FORMAT.md §1 model of the test tree (`simdlz/tests/common/format.rs`), which shares no code
-//! with the crate. Inputs and hand-built blocks come from the test tree as well, so the tests
-//! rebuild exactly what is recorded here.
+//! come from the crate itself, so the files pin its output; what they are checked against are the
+//! models of FORMAT.md §1 and §2 in the test tree (`simdlz/tests/common/format.rs` and `frame.rs`),
+//! which share no code with the crate. Inputs and hand-built blocks come from the test tree as well,
+//! so the tests rebuild exactly what is recorded here.
 //!
 //! Writes into the directory given as the only argument:
 //! - `manifest.txt`: one line per vector (format in the header it writes);
@@ -12,11 +12,14 @@
 //!
 //! Nothing is written unless every check passes: each instruction set the CPU has writes the
 //! same block, and the model decodes it to the input; the model gives each hand-built block its
-//! expected result.
+//! expected result, and reads each frame.
 
 #[path = "../../../simdlz/tests/common/format.rs"]
 #[allow(dead_code)]
 mod format;
+#[path = "../../../simdlz/tests/common/frame.rs"]
+#[allow(dead_code)]
+mod frame_model;
 #[path = "../../../simdlz/tests/common/inputs.rs"]
 #[allow(dead_code)]
 mod inputs;
@@ -204,6 +207,11 @@ fn main() {
         assert!(
             frame::decompress(&f, dict.then_some(&d), n).as_ref() == Ok(&content),
             "{name}: round trip"
+        );
+        let dict_bytes = dict.then_some(&train64k[..]);
+        assert!(
+            frame_model::read(&f, dict_bytes, n as u64).as_ref() == Ok(&content),
+            "{name}: the model does not read the frame"
         );
         let (at, len) = (frames_bin.len(), f.len());
         frames_bin.extend_from_slice(&f);

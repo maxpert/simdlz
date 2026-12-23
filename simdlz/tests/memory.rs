@@ -7,7 +7,7 @@
 //! per thread, so parallel tests do not disturb each other.
 //!
 //! Feature `frame`: decoding a frame allocates its output once; the last
-//! block does not reallocate it (`--features frame`).
+//! block does not reallocate it, and sizes that a frame only claims cost nothing (`--features frame`).
 
 mod common;
 
@@ -512,4 +512,63 @@ fn frame_decode_allocates_the_output_once() {
             }
         }
     }
+}
+
+/// What a frame claims costs no memory: the caller's limit is checked before the first allocation,
+/// and a size within the limit is not believed until the input holds that much.
+#[cfg(feature = "frame")]
+#[test]
+fn frames_do_not_allocate_what_they_only_claim() {
+    use common::frame::{self as model, Header, Record, TRAILER};
+    use simdlz::{frame, Error};
+    const MIB: usize = 1 << 20;
+    let t = train64k();
+    let d = Dict::new(&t).unwrap();
+    let block = Record::full(encode_all(
+        &mut Compressor::new(),
+        &vec![0; MAX_BLOCK_SIZE],
+        None,
+        "zeros",
+    ));
+    let big = Header::new(MAX_BLOCK_SIZE, true);
+
+    // Over the limit: nothing is allocated.
+    for (h, dict) in [(big.clone(), None), (big.clone().dict(&t), Some(&d))] {
+        for claim in [1001, 1 << 40, u64::MAX] {
+            let f = h.clone().size(claim).bytes();
+            let (r, n) = count(|| frame::decompress(&f, dict, 1000));
+            let ctx = format!("{claim} B, dictionary {}", dict.is_some());
+            assert_eq!(r, Err(Error::LimitExceeded), "{ctx}");
+            assert_eq!(n, 0, "{ctx}: allocations before the limit was checked");
+        }
+    }
+    // An unknown size: decoding stops at the limit, not at the end of the input.
+    let mut rs = vec![block; 100];
+    rs.push(Record::end());
+    let f = model::write(&big, &rs);
+    let (r, n) = count_big(MIB, || frame::decompress(&f, None, 2 * MAX_BLOCK_SIZE));
+    assert_eq!(r, Err(Error::LimitExceeded), "100 blocks, limit 2");
+    assert_eq!(n, 0, "100 blocks, limit 2: allocations of 1 MiB or more");
+
+    // Within the limit: a few bytes that claim a lot, and end.
+    for claim in [1 << 30, 1 << 40, i64::MAX as u64, u64::MAX] {
+        for checks in [false, true] {
+            let h = Header::new(MAX_BLOCK_SIZE, checks).size(claim);
+            for f in [h.bytes(), model::write(&h, &rs[..1])] {
+                let (r, n) = count_big(MIB, || frame::decompress(&f, None, usize::MAX));
+                // More than any allocation can hold may be refused for that.
+                let ok = r == Err(Error::LimitExceeded) && claim > isize::MAX as u64 / 2
+                    || r.as_ref().is_err_and(|e| format!("{e:?}") == "Truncated");
+                assert!(ok, "{claim} B claimed: {:?}", r.map(|b| b.len()));
+                assert_eq!(n, 0, "{claim} B claimed: allocations of 1 MiB or more");
+            }
+        }
+    }
+    let h = Header::new(256, true).flag(TRAILER);
+    let mut f = model::write(&h, &[Record::end()]);
+    f.extend(model::trailer_head(&h, u32::MAX));
+    let (r, n) = count_big(MIB, || frame::decompress(&f, None, usize::MAX));
+    let r = r.map_err(|e| format!("{e:?}"));
+    assert_eq!(r, Err("Truncated".to_string()), "trailer of 4 GiB");
+    assert_eq!(n, 0, "trailer of 4 GiB: allocations of 1 MiB or more");
 }

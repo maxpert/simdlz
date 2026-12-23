@@ -26,9 +26,12 @@ tools/golden-gen/run.sh
 cargo test -p simdlz --release --features frame --test golden --test frame
 ```
 
-The generator writes nothing if two instruction sets give different blocks, or if a block does not decompress to its
-input. Check with `git diff --stat` that only the files you expect have changed, and add an entry to
+The generator writes nothing if two instruction sets give different blocks, or if the models do not decode a block or a
+frame to its input. Check with `git diff --stat` that only the files you expect have changed, and add an entry to
 [CHANGELOG.md](../../../CHANGELOG.md).
+
+A change to the frame alone changes `frames.bin` and the F1 lines of `manifest.txt`: the digest of the frame and its
+position. If another line or file changes, the blocks or the training have changed too.
 
 ## Test cases
 
@@ -40,14 +43,19 @@ The first column of the manifest is the kind of test case.
 | D2 | Invalid blocks are rejected | Blocks built by hand in `vectors.rs`, with the errors to accept. `*` stands for any error |
 | E1 | The compressor writes the same bytes as before | The crate |
 | T1 | Training gives the same dictionary as before | The crate |
-| F1 | Frames are written as before, and read correctly | The crate |
+| F1 | `frame::compress` writes the same frames as before, and they are read correctly | The crate |
 
 The blocks in `blocks.bin` belong to the E1 lines. The tests and [FORMAT.md](../../../FORMAT.md) call them D3 when they
 are used to test decompression.
 
 E1, T1 and F1 only show that the output has changed, not that it was right. Correctness is checked by a separate model
 decoder in [`format.rs`](../common/format.rs), which is written from FORMAT.md and shares no code with the crate. It
-decodes the blocks of D1, E1 and F1.
+decodes the blocks of D1, E1 and F1. The frames of F1 are read by a second model, in [`frame.rs`](../common/frame.rs), in
+the same way.
+
+F1 has only frames that `frame::compress` writes. The other valid frames of FORMAT.md §2, for example those of unknown
+content size and those with a trailer, are built by the tests in [`frame.rs`](../frame.rs). So are the invalid ones.
+`frames.bin` holds the frames of the F1 lines in their order and nothing else.
 
 The dictionary column of an E1 line is `none`, or a prefix and the name of a dictionary:
 
