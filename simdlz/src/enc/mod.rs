@@ -46,6 +46,9 @@ pub(crate) const IX_HSH: u32 = 64 - 8 * 6;
 pub(crate) const IX_SMALL_BITS: u32 = 13;
 pub(crate) const IX_LARGE_BITS: u32 = 14;
 const IX_LARGE_MIN: usize = 16 * 1024;
+/// Blocks of up to this many bytes undo their entries in a table that is kept, because that takes
+/// less time than a copy of the index. Longer ones make more entries.
+pub(crate) const UNDO_MAX: usize = 1024;
 /// Where the first compare of a match starts without a dictionary ([`diff`]): behind the 4 bytes that
 /// are known to agree on x86, where that is faster, and at the match elsewhere, because it was 4 to 7%
 /// slower on ARM. The lengths found, and so the blocks written, are the same.
@@ -159,6 +162,12 @@ pub(crate) struct EncScratch {
     window_dict: Option<Arc<()>>,
     /// The largest block for which the window and the table have room behind that dictionary.
     window_max: usize,
+    /// The small index of that dictionary, for blocks of up to [`UNDO_MAX`] bytes. They change it,
+    /// and change it back.
+    undo_table: Vec<u16>,
+    /// What such a block replaced there: the slot above the 16 bits of the old entry. `UNDO_MAX`
+    /// entries, or empty like the window.
+    undo: Vec<u32>,
     toks: Vec<u8>,
     /// `offset - 1` of each token.
     offs: Vec<u16>,
@@ -176,6 +185,8 @@ impl EncScratch {
             window: Vec::new(),
             window_dict: None,
             window_max: 0,
+            undo_table: Vec::new(),
+            undo: Vec::new(),
             toks: Vec::new(),
             offs: Vec::new(),
             ext: Vec::new(),
@@ -223,6 +234,12 @@ impl EncScratch {
     #[inline(never)]
     fn fill_window(&mut self, ix: &IndexRef<'_>) {
         let n = ix.dict.len();
+        // Before the window and the table: where these end up in memory then made blocks of 4 KiB 2%
+        // faster on an Apple M3, measured over 20 heap layouts.
+        self.undo_table.clear();
+        self.undo_table.reserve_exact(ix.small.len());
+        self.undo_table.extend_from_slice(ix.small);
+        self.undo.resize(UNDO_MAX, 0);
         // Rounded up, so that slowly growing blocks do not allocate a window each.
         let need = n + self.max.next_power_of_two();
         if self.window.len() < need {
@@ -231,7 +248,9 @@ impl EncScratch {
             self.window = vec![0; need];
         }
         self.window[..n].copy_from_slice(ix.dict);
-        self.reserve_table(dict_table_bits(self.max));
+        if self.max > UNDO_MAX {
+            self.reserve_table(dict_table_bits(self.max));
+        }
         self.window_dict = Some(Arc::clone(ix.id));
         self.window_max = self.max;
     }
@@ -239,6 +258,8 @@ impl EncScratch {
     pub(crate) fn bytes(&self) -> usize {
         self.table.capacity() * 2
             + self.window.capacity()
+            + self.undo_table.capacity() * 2
+            + self.undo.capacity() * 4
             + self.toks.capacity()
             + self.offs.capacity() * 2
             + self.ext.capacity()
@@ -533,9 +554,13 @@ pub(crate) unsafe fn encode_plain<S: Simd, const BITS: u32, const AT: usize>(
 /// the position 65,536 further on, which is only a candidate like any other: what counts is whether
 /// the bytes match. A distance of 0 (exactly 65,536 back) is not a candidate.
 ///
+/// With `UNDO`, for blocks of up to [`UNDO_MAX`] bytes, there is no copy of the index: the block uses
+/// [`EncScratch::undo_table`], which holds the small index already, and takes its own entries out
+/// again at the end.
+///
 /// The dictionary must be in the window ([`EncScratch::load_dict`]).
 #[inline(always)]
-pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
+pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32, const UNDO: bool>(
     sc: &mut EncScratch,
     src: &[u8],
     ix: &IndexRef<'_>,
@@ -548,29 +573,49 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
     // Both copies are checked: from here on the window has at least end_all bytes, and the table
     // 1 << BITS entries, which are those of the index.
     sc.window[n..end_all].copy_from_slice(src);
-    let index = if BITS == IX_LARGE_BITS {
-        ix.large
+    if UNDO {
+        assert!(sc.undo_table.len() == 1 << BITS && sc.undo.len() == UNDO_MAX && len <= UNDO_MAX);
+        debug_assert!(sc.undo_table == ix.small);
     } else {
-        ix.small
-    };
-    sc.table[..1 << BITS].copy_from_slice(index);
+        let index = if BITS == IX_LARGE_BITS {
+            ix.large
+        } else {
+            ix.small
+        };
+        sc.table[..1 << BITS].copy_from_slice(index);
+    }
     debug_assert!(sc.window[..n] == *ix.dict);
+    // Until the entries of this block are out of undo_table again, nothing may use it: a room of 0
+    // makes load_dict fill it anew. Only a panic in the loop, which has none, would leave it so.
+    let room = sc.window_max;
+    if UNDO {
+        sc.window_max = 0;
+    }
     // An entry holds the low 16 bits of a position e <= q when q is looked up: a slot of the index,
     // which is 0 or below n (IndexRef) and so before the block, or an earlier probe or match in this
     // block. The distance (q - e) mod 2^16 is at most q - e, so the candidate r = q - distance is in
     // e..=q: inside the window, with at least as many bytes behind it as q has. This holds for any n
     // up to 65,535 and any len up to 65,536, whatever wrapped.
     //
+    // The positions entered grow strictly: ip only grows, and end - 2 is behind the start of the
+    // match, which is the last one looked up, and before the next, which is end. They are in
+    // n..limit, so there are fewer than len <= UNDO_MAX of them: the log has room.
+    //
     // SAFETY: hashes are below 1 << BITS. A probe is at q < limit = end_all - 8, so 8 bytes are
     // readable there and at r <= q; two probes at once load the 8 bytes at the first. All but the
     // probes that use diff_at_end are at most at limit - 4 = end_all - 12, so that diff may read 12
     // bytes at q and r. end - 2 is hashed only if n + MM <= end < limit. A match has r < q and ends
     // at most at end_all, and extend_back stays in the window. The literals go to a buffer of len +
-    // ENC_ROOM bytes.
+    // ENC_ROOM bytes. The log has UNDO_MAX entries whenever a dictionary is in the window.
     unsafe {
         let (lits, mut out) = start!(sc, dst, cap, len);
         let wp = sc.window.as_ptr();
-        let table = sc.table.as_mut_ptr();
+        let table = if UNDO {
+            sc.undo_table.as_mut_ptr()
+        } else {
+            sc.table.as_mut_ptr()
+        };
+        let mut log = sc.undo.as_mut_ptr();
         let hash = |x: u64| (hmul(x, IX_HSH) >> (64 - BITS)) as usize;
         // Puts position $q into slot $h; the value is what was there.
         macro_rules! enter {
@@ -579,6 +624,10 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
                 let e = table.add(h);
                 let old = *e;
                 *e = $q as u16;
+                if UNDO {
+                    *log = (h as u32) << 16 | old as u32;
+                    log = log.add(1);
+                }
                 old
             }};
         }
@@ -643,6 +692,17 @@ pub(crate) unsafe fn encode_dict<S: Simd, const BITS: u32>(
             }
             enter!(hash(rd64(wp.add(end - 2))), end - 2);
             ip = end;
+        }
+        if UNDO {
+            // Every way out of the loop leads here. Newest first: a slot entered more than once gets
+            // back what was there before the first time.
+            let first = sc.undo.as_mut_ptr();
+            debug_assert!(log.offset_from(first) as usize <= len);
+            while log > first {
+                log = log.sub(1);
+                *table.add((*log >> 16) as usize) = *log as u16;
+            }
+            sc.window_max = room;
         }
         assemble::<S>(sc, src, dst, cap, lits, out, anchor - n)
     }
@@ -979,6 +1039,30 @@ mod tests {
             same::<BITS_4K>(sc, &mixture(1, 4096));
             same::<BITS_64K>(sc, &mixture(2, MAX_BLOCK_SIZE));
         }
+    }
+
+    /// A block that did not come to its end leaves a window room of 0, and then the next block gets a
+    /// new copy of the index.
+    #[test]
+    fn an_unfinished_block_has_the_table_filled_again() {
+        let dict = mixture(3, 500);
+        let small: Vec<u16> = (0..1 << IX_SMALL_BITS).map(|i| i % 500).collect();
+        let large = vec![0u16; 1 << IX_LARGE_BITS];
+        let id = Arc::new(());
+        let ix = IndexRef {
+            dict: &dict,
+            small: &small,
+            large: &large,
+            id: &id,
+        };
+        let mut sc = EncScratch::new();
+        sc.reserve(100);
+        sc.load_dict(&ix);
+        assert!(sc.undo_table == small);
+        sc.undo_table.fill(u16::MAX);
+        sc.window_max = 0;
+        sc.load_dict(&ix);
+        assert!(sc.undo_table == small && sc.window_max == 100);
     }
 
     /// The run-of-4 count of the scalar level (word-at-a-time `run4_count`, then the byte

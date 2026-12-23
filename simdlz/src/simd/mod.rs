@@ -292,16 +292,19 @@ macro_rules! level_entries {
         }
         #[inline(never)]
         $(#[target_feature(enable = $feat)])?
-        unsafe fn dict_loop<const BITS: u32>(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
+        unsafe fn dict_loop<const BITS: u32, const UNDO: bool>(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
             // SAFETY: forwarded caller contract.
-            unsafe { $crate::enc::encode_dict::<$S, BITS>(e, src, ix, dst, cap) }
+            unsafe { $crate::enc::encode_dict::<$S, BITS, UNDO>(e, src, ix, dst, cap) }
         }
         pub(crate) unsafe fn encode_dict(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
             // SAFETY: forwarded caller contract; the table size is that of the block.
             unsafe {
+                if src.len() <= $crate::enc::UNDO_MAX {
+                    return dict_loop::<{ $crate::enc::IX_SMALL_BITS }, true>(e, src, ix, dst, cap);
+                }
                 match $crate::enc::dict_table_bits(src.len()) {
-                    $crate::enc::IX_SMALL_BITS => dict_loop::<{ $crate::enc::IX_SMALL_BITS }>(e, src, ix, dst, cap),
-                    _ => dict_loop::<{ $crate::enc::IX_LARGE_BITS }>(e, src, ix, dst, cap),
+                    $crate::enc::IX_SMALL_BITS => dict_loop::<{ $crate::enc::IX_SMALL_BITS }, false>(e, src, ix, dst, cap),
+                    _ => dict_loop::<{ $crate::enc::IX_LARGE_BITS }, false>(e, src, ix, dst, cap),
                 }
             }
         }

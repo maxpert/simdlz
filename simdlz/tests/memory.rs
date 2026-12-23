@@ -188,9 +188,10 @@ fn window_is_allocated_when_first_needed() {
     };
     assert_eq!(run(&mut c, 4096, None), (0, mem));
     assert_eq!(run(&mut c, 4096, Some(&empty)), (0, mem));
-    // The table grows from 8 to 16 KiB.
-    let small = mem + 1000 + 4096 + 8192;
-    assert_eq!(run(&mut c, 100, Some(&short)), (2, small));
+    // The window, a table that grows from 8 to 16 KiB, and for blocks of up to 1 KiB another table
+    // of 16 KiB and the 4 KiB that they need to restore it.
+    let small = mem + 1000 + 4096 + 8192 + 16_384 + 4096;
+    assert_eq!(run(&mut c, 100, Some(&short)), (4, small));
     assert_eq!(run(&mut c, 4096, Some(&short)), (0, small));
     let large = small - 1000 + t.len();
     assert_eq!(run(&mut c, 4096, Some(&ed)), (1, large));
@@ -206,6 +207,21 @@ fn window_is_allocated_when_first_needed() {
         for d in [None, Some(&ed), Some(&short)] {
             assert_eq!(run(&mut c, n, d), (0, full), "{n} B");
         }
+    }
+}
+
+/// If no block is longer than 1 KiB, the first table is not made larger for a dictionary.
+#[test]
+fn small_blocks_need_one_table_with_a_dictionary() {
+    let ed = EncoderDict::new(&train64k()).unwrap();
+    let mut dst = vec![0u8; simdlz::compressed_buffer_len(1024)];
+    let mut c = Compressor::new();
+    c.reserve(1024).unwrap();
+    let mem = c.memory_bytes() + MAX_DICT_SIZE + 1024 + 16_384 + 4096;
+    for n in [1, 1024] {
+        let src = gen("json", 94, n);
+        c.compress_block_into(&src, Some(&ed), &mut dst).unwrap();
+        assert_eq!(c.memory_bytes(), mem, "{n} B");
     }
 }
 
@@ -409,8 +425,8 @@ fn memory_is_bounded_as_designed() {
     // Compressor: the figures of DESIGN.md §6, for 4 and 64 KiB blocks, without and with a dictionary
     // of 65,535 B.
     for (n, plain, with_dict) in [
-        (4096usize, 15_210usize, 93_033usize),
-        (MAX_BLOCK_SIZE, 125_802, 273_257),
+        (4096usize, 15_210usize, 113_513usize),
+        (MAX_BLOCK_SIZE, 125_802, 293_737),
     ] {
         let src = gen("json", 93, n);
         let mut dst = vec![0u8; simdlz::compressed_buffer_len(n)];

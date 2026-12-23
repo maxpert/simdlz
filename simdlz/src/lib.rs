@@ -447,7 +447,8 @@ impl Compressor {
     /// Allocates the working memory for blocks of up to `max_raw_len` bytes of input. Later calls for
     /// such blocks allocate nothing, except to grow the output of
     /// [`Compressor::compress_block_append`], and for a dictionary: the first block that uses one
-    /// allocates room for its bytes and a block, and so does the first with a longer one.
+    /// allocates its tables and room for its bytes and a block, and the first with a longer one
+    /// allocates that room again.
     ///
     /// # Errors
     ///
