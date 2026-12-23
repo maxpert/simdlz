@@ -5,17 +5,18 @@
 Fast, SIMD-first compression for small blocks, in Rust.
 
 `simdlz` is for data that is stored in small pieces and read back one piece at a time, such as database pages, cache
-entries and messages. Each block is up to 64 KiB and is decompressed on its own. On average it is faster than LZ4 in
-the benchmarks below, and its output is smaller.
+entries and messages. Each block holds 1 byte to 64 KiB and is decompressed on its own. In the benchmarks below, it is on
+average faster than LZ4, with smaller output.
+
+The format is its own: `simdlz` can't read or write LZ4 or zstd data. If size matters more than speed, use zstd.
 
 - Shared dictionaries for small blocks, with a built-in trainer
 - NEON, SSE4.2 and AVX2, selected at run time, with a portable fallback
 - The same output on every CPU
-- Optional frame format with checksums, for data of any size
+- Optional frame format with checksums, for data of any size (`frame` feature)
 - No C code
 
-**Status:** beta. The API and the format can change before 0.1.0, so don't use it for data you need to keep. Both the
-block and the frame format are new in this version: blocks and frames written by earlier versions can't be read.
+**Status:** beta. The API and the formats can change before 0.1.0, so don't use it for data you need to keep.
 
 ## Benchmarks
 
@@ -42,29 +43,20 @@ With a 64 KiB dictionary, not counted in the size:
 | ZXC 1.1 -3 | 39.0% | 212 | 8,238 | 86 | 2,610 |
 | zstd 1.6 -1 | 29.1% | 482 | 1,615 | 188 | 720 |
 
-- We measured blocks of 1, 4, 16 and 64 KiB on these six data sets and on
-  [seven more files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#seven-more-files). In every average,
-  `simdlz` compresses and decompresses faster than LZ4, and its output is smaller. Some of these leads are under
-  3%, which we count as level: in size, and in speed on the Intel laptop.
-- On [single files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#single-files), LZ4 is still ahead in some
-  cases: by up to 12% in compression (`reymont`, 64 KiB blocks, Intel laptop), up to 21% in decompression
-  (`dickens`, 64 KiB blocks with a dictionary, Intel laptop) and up to 5% in size (`osdb`, 1 KiB blocks).
-- These speeds are for blocks read in the order of the file.
-  [In a random order](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#random-order-and-buffers-of-the-exact-size),
-  decompression is slower, and `simdlz` loses more than LZ4 but stays ahead: for 1 KiB blocks without a dictionary,
-  6,516 against 3,948 MB/s on the M3 Pro, and 1,883 against 1,570 on the Intel laptop.
-- Without a dictionary, blocks are decompressed into a buffer with some spare room, as `decompress_block_append` does.
-  Into buffers of exactly the right size, `simdlz` is slower, and level with LZ4 for 4 KiB blocks on the Intel laptop.
-- Without a dictionary, ZXC decompresses faster than `simdlz` on the Intel laptop, except for 1 KiB blocks. zstd makes
-  the smallest blocks.
-- With a dictionary, `simdlz`, LZ4 and zstd decode in place, directly behind the dictionary. ZXC does not.
-- Speeds are means of two runs. Both machines were shared with other work: the averages varied by up to 9% between
-  the runs. The speed of the AVX2 code has not been measured.
+- At every block size tested (1 to 64 KiB), `simdlz` is on average faster than LZ4 and its output is smaller. Some leads
+  are 3% or less: in size, and in speed on the Intel CPU.
+- LZ4 wins on [some files](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#single-files): by up to
+  12% in compression speed, 21% in decompression speed and 5% in size.
+- In these tables, zstd makes the smallest blocks, and without a dictionary ZXC decompresses faster on the Intel CPU.
+- Blocks are read in file order.
+  [Random access](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md#random-order-and-buffers-of-the-exact-size)
+  is slower, and the lead over LZ4 is smaller. AVX2 speed has not been measured.
 - Method, other block sizes and each data set: [BENCHMARKS.md](https://github.com/maxpert/simdlz/blob/main/BENCHMARKS.md)
 
 ## Installation
 
-Requires Rust 1.95 or later and a little-endian target with `std`. Not on crates.io yet, so add it from Git:
+Requires Rust 1.95 or later. `no_std` and big-endian targets are not supported. CI tests Linux (x86-64, 32-bit x86 and
+ARM64) and macOS (ARM64). Not on crates.io yet, so add it from Git:
 
 ```toml
 [dependencies]
@@ -78,7 +70,7 @@ fn main() -> Result<(), simdlz::Error> {
     let data = b"hello hello hello hello hello hello hello hello hello hello";
 
     let block = simdlz::block::compress(data)?;
-    // A block does not store its decompressed length, so keep it alongside.
+    // A block stores neither its compressed nor its decompressed length: keep both.
     let back = simdlz::block::decompress(&block, data.len())?;
 
     assert_eq!(back, data);
@@ -107,10 +99,12 @@ fn round_trip(blocks: &[&[u8]]) -> Result<(), simdlz::Error> {
 }
 ```
 
+Larger blocks compress better, but a block must be decompressed whole. Choose the size you usually read at once.
+
 ### Dictionaries
 
-Small blocks compress much better with a dictionary trained on similar data. The same dictionary is needed to
-decompress, so keep it for as long as the data.
+Small blocks compress much better with a dictionary trained on similar data. Store the dictionary: blocks compressed
+with it can't be decompressed without it.
 
 ```rust
 use simdlz::{Compressor, Dict, DictDecompressor};
@@ -132,9 +126,13 @@ fn with_dictionary(samples: &[&[u8]], data: &[u8]) -> Result<(), simdlz::Error> 
 
 ### Frames
 
-Frames hold data of any size. They store the lengths and a check of each block, which finds accidental damage but is no
-protection against an attacker. Without checks, damage may go unnoticed. Enable frames with `features = ["frame"]`.
-There are no streaming functions yet, but the frame format is ready for them.
+Frames hold data of any size and store the lengths for you. By default, each block has a checksum that detects
+accidental damage, but not deliberate changes. Compression and decompression work in memory; there is no streaming API
+yet. Enable the `frame` feature:
+
+```toml
+simdlz = { git = "https://github.com/maxpert/simdlz", features = ["frame"] }
+```
 
 ```rust
 use simdlz::frame::{self, FrameOptions};
@@ -151,22 +149,22 @@ fn main() -> Result<(), simdlz::Error> {
 
 ## Safety
 
-Decompressing invalid input never panics or writes out of bounds, but a damaged block can decode to wrong data without an
-error. Use frames or your own checksum if you need to detect corruption. The crate uses `unsafe` for SIMD and copying;
-the tests cover truncated, corrupted and random input.
+Invalid input never causes a panic or an out-of-bounds memory access. However, a damaged block, a wrong length or the
+wrong dictionary can give wrong data without an error. Use frames or your own checksum to detect corruption. The crate
+uses `unsafe` for SIMD and copying; the tests cover truncated, corrupted and random input. Report vulnerabilities as
+described in [SECURITY.md](https://github.com/maxpert/simdlz/blob/main/SECURITY.md).
 
 ## Documentation and contributing
 
 - API reference: run `cargo doc -p simdlz --all-features --open` in a clone of the repository
 - [FORMAT.md](https://github.com/maxpert/simdlz/blob/main/FORMAT.md): block and frame format
 - [DESIGN.md](https://github.com/maxpert/simdlz/blob/main/DESIGN.md): how it works
-- [CHANGELOG.md](https://github.com/maxpert/simdlz/blob/main/CHANGELOG.md): changes
+- [CHANGELOG.md](https://github.com/maxpert/simdlz/blob/main/CHANGELOG.md): what changed, including format changes
 - [CONTRIBUTING.md](https://github.com/maxpert/simdlz/blob/main/CONTRIBUTING.md): reporting bugs and sending changes
 
 ## License
 
-[MIT](https://github.com/maxpert/simdlz/blob/main/LICENSE). The structure of the blocks and
-of the decoder was inspired by [ZXC](https://github.com/hellobertrand/zxc) by Bertrand Lebonnois and contributors, and
-earlier versions of simdlz were a port of it. The dictionary trainer is derived from the one in
+[MIT](https://github.com/maxpert/simdlz/blob/main/LICENSE). The block and decoder structure was inspired by
+[ZXC](https://github.com/hellobertrand/zxc) by Bertrand Lebonnois and contributors. The dictionary trainer is derived from the one in
 [zstd](https://github.com/facebook/zstd). Both are under BSD licences: see
 [LICENSE-THIRD-PARTY](https://github.com/maxpert/simdlz/blob/main/LICENSE-THIRD-PARTY).
