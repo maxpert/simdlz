@@ -181,8 +181,8 @@ fn licence_files_are_inside_the_crate() {
     }
 }
 
-/// The notices for the code that simdlz derives from ZXC and zstd are in the crate, and the copy in
-/// the root of the repository is the same.
+/// The notices for ZXC and zstd are in the crate, and the copy in the root of the repository is the
+/// same.
 #[test]
 fn third_party_notices_are_complete() {
     let shipped = read(&crate_dir().join("LICENSE-THIRD-PARTY"));

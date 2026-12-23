@@ -158,6 +158,8 @@ the tests cover truncated, corrupted and random input.
 
 ## License
 
-[MIT](https://github.com/maxpert/simdlz/blob/main/LICENSE). The block format is derived from
-[ZXC](https://github.com/hellobertrand/zxc) by Bertrand Lebonnois and contributors (BSD 3-Clause, see
-[LICENSE-THIRD-PARTY](https://github.com/maxpert/simdlz/blob/main/LICENSE-THIRD-PARTY)).
+[MIT](https://github.com/maxpert/simdlz/blob/main/LICENSE). The structure of the blocks and
+of the decoder was inspired by [ZXC](https://github.com/hellobertrand/zxc) by Bertrand Lebonnois and contributors, and
+earlier versions of simdlz were a port of it. The dictionary trainer is derived from the one in
+[zstd](https://github.com/facebook/zstd). Both are under BSD licences: see
+[LICENSE-THIRD-PARTY](https://github.com/maxpert/simdlz/blob/main/LICENSE-THIRD-PARTY).
