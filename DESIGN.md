@@ -24,7 +24,9 @@ bytes. It targets data that is stored and read back in small pieces, where each 
 The following are out of scope for 0.1:
 
 - blocks over 65,536 bytes, and matches that cross a block boundary;
-- streaming. The frame header holds the content size, so a streaming encoder needs a new frame version;
+- functions to compress or decompress a stream in pieces. The frame format is ready for them: a writer does not need the
+  content size, and a reader needs one record at a time ([FORMAT.md](FORMAT.md#2-frame-v2-optional-crate-feature-frame)
+  §2). `frame::compress` and `frame::decompress` work in memory;
 - entropy coding, which makes blocks smaller but slower to decompress;
 - compatibility with the formats of LZ4, zstd, ZXC or any other library;
 - `no_std`, big-endian targets, AVX-512 and SVE.
@@ -84,7 +86,7 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 | G4 | **Deterministic output** | For one version of the crate, a block depends only on the input, the dictionary (its bytes and match index) and the level. It does not depend on the CPU, the platform, the thread or earlier calls |
 | G5 | **Compatible decoding** | Every release decodes every block and frame written by an earlier release. This starts with 0.1.0 (§10) |
 | G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, with two exceptions: `_append` may grow the caller's `Vec`, and a `Compressor` allocates its window (§6) for the first block with a dictionary, or with a longer one than before |
-| G7 | **Decoding is not an integrity check** | A damaged block can decode to wrong bytes without an error. Use the frame's checksum, or your own |
+| G7 | **Decoding is not an integrity check** | A damaged block can decode to wrong bytes without an error. Use a frame with checks, or a checksum of your own. The checks of a frame cover each block as it is stored. Without them, damage in a frame may go unnoticed too. They are XXH3 hashes, so they are no protection against an attacker |
 | G8 | **Documented `unsafe`** | `unsafe` code is limited to the encoder, the decoder, the dictionary index, the SIMD kernels and the code that calls them. Training and the frame have none. Every `unsafe` block has a `// SAFETY:` comment |
 
 ## 4. Benchmarks

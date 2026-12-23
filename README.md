@@ -127,7 +127,8 @@ fn with_dictionary(samples: &[&[u8]], data: &[u8]) -> Result<(), simdlz::Error> 
 
 ### Frames
 
-Frames store the length and a checksum, and hold data of any size. Enable them with `features = ["frame"]`.
+Frames hold data of any size. They store the lengths and a check of each block, which finds accidental damage but is no
+protection against an attacker. Without checks, damage may go unnoticed. Enable frames with `features = ["frame"]`.
 
 ```rust
 use simdlz::frame::{self, FrameOptions};
@@ -135,7 +136,7 @@ use simdlz::frame::{self, FrameOptions};
 fn main() -> Result<(), simdlz::Error> {
     let data = b"content of any size ".repeat(10_000);
     let packed = frame::compress(&data, None, &FrameOptions::new())?;
-    // The last argument is the most output you accept: larger frames return an error.
+    // The last argument is the most output you accept: larger content is an error.
     let back = frame::decompress(&packed, None, 1 << 20)?;
     assert_eq!(back, data);
     Ok(())

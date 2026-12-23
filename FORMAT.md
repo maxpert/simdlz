@@ -416,13 +416,13 @@ does not wait for a block that it will reject. The first rule that is broken giv
   memory from `content_size` alone. The coded blocks of §1 decode to less than 32 times their length, so the content is
   less than 32 times as long as the frame. This is not a rule for frames: later kinds of blocks may be shorter.
 
-**What is noticed.** With checks, damaged, missing, repeated or moved records are missed once in 2^32 times. Without
-them, much damage is missed: in a raw block, all of it. A truncated frame is always noticed, because it has no last
-record. A damaged header passes `header_check` once in 256 times. Then the first check of a record fails, if there are
-checks.
+**What is noticed.** With checks, damaged, missing, repeated or moved records are missed once in 2^32 times. **Without
+checks, damage may go unnoticed:** in a raw block all of it, and in a coded one much of it. A truncated frame is always
+noticed, because it has no last record. A damaged header passes `header_check` once in 256 times. Then the first check
+of a record fails, if there are checks.
 
-**What is not noticed.** The checks cover the stored bytes. They do not find an error of the encoder or decoder. XXH3 is
-not a cryptographic hash: anyone can make a frame with valid checks.
+**What is not noticed.** The checks cover the stored bytes. They do not find an error of the encoder or decoder. **They
+are no protection against an attacker:** XXH3 is not a cryptographic hash. Anyone can make a frame with valid checks.
 
 ### 2.7 Worked example
 

@@ -18,15 +18,20 @@ read data written by another.
 - Saving and loading of dictionaries that are prepared for compression.
 - SIMD code for NEON, SSE4.2 and AVX2, selected at run time, with a portable fallback. The output is the same on every
   CPU.
-- Frames, with the `frame` feature: a container for data of any length, with an optional checksum.
+- Frames, with the `frame` feature: a container for data of any length, with an optional check of each block. Joined
+  frames are read as one.
 
 ### Changed
 
 - **Blocks have a new layout, and earlier ones can no longer be read.** Every token is now one operation of a fixed
   form, so the decoder does the same for each and does not branch on lengths. A block that does not compress is stored
   as it is, without a header, so `max_compressed_len(n)` is `n`, and `compressed_buffer_len(n)` is `n + 16`.
-- Frames have version 2. They contain the new blocks and store the length of each as one less than it is. Version 1 can
-  no longer be read.
+- **Frames have a new layout, version 2, and earlier ones can no longer be read.** It can be written and read as a
+  stream, although the crate has no functions for that yet. The content size is optional. Instead of one checksum of the
+  content there is a check of each block as it is stored, so damage is found before a block is decompressed.
+- `frame::decompress` also reads joined frames, with one limit for all of them. It never reserves more than 32 times the
+  length of the input because of a content size that the frame claims.
+- A frame that is cut short gives the new error `Truncated`. `ChecksumMismatch` and `LimitExceeded` have new texts.
 - `Decompressor::decompress_block_append` decodes directly into the spare capacity of the `Vec`. The decoder may copy
   bytes there that nothing has written, but they never influence the result.
 - Decompression into a slice of the exact size goes through a buffer of the `Decompressor` for blocks of up to 4 KiB.
