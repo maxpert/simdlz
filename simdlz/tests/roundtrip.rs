@@ -701,3 +701,36 @@ fn literal_run_lengths_around_chunk_edges() {
         }
     }
 }
+
+/// A block whose last match starts less than 16 bytes before its end: there the literals before the
+/// match cannot be copied in steps of 16 bytes, which would read past the end of the input. The
+/// output is the same either way; without `--release`, the encoder checks where the steps stop.
+#[test]
+fn literals_before_a_match_near_the_end() {
+    let dict = gen("random", 8, 100);
+    let ed = EncoderDict::new(&dict).unwrap();
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        let mut d = Decoders::new(isa);
+        for ll in 16..=48 {
+            // Shorter ones save nothing.
+            for ml in 10..=15 {
+                let lits = gen("random", ll as u64, ll);
+                for (from, dict, ed) in [(&lits, &[][..], None), (&dict, &dict[..], Some(&ed))] {
+                    let src = [&lits[..], &from[..ml]].concat();
+                    let ctx = format!(
+                        "{ll} literals, match of {ml}, dict {} ({isa:?})",
+                        dict.len()
+                    );
+                    let block = encode_all(&mut c, &src, ed, &ctx);
+                    let Ok(Block::Seq(p)) = parse(&block, src.len()) else {
+                        panic!("{ctx}: raw block");
+                    };
+                    assert_eq!((p.n_seq, p.n_lit as usize), (1, ll), "{ctx}");
+                    let r = d.run(&block, dict, src.len(), false, &ctx);
+                    assert_all_ok(&r, &src, &ctx);
+                }
+            }
+        }
+    }
+}

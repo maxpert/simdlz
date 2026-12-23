@@ -31,7 +31,7 @@ jobs:
       - run: cargo test -p simdlz --release --features frame
         env:
           RUSTFLAGS: --cfg simdlz_internal
-      # Without --release: two bounds are only caught with overflow checks.
+      # Without --release: some bounds are only caught with overflow checks and debug assertions.
       - if: matrix.os == 'ubuntu-24.04'
         run: cargo test -p simdlz --features frame --test roundtrip
       # 32-bit addresses.

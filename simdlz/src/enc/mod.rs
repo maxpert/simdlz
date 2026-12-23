@@ -289,6 +289,8 @@ impl Out {
         unsafe {
             let ll = p - anchor;
             if p + 16 <= len {
+                // Where the last step stops reading.
+                debug_assert!(anchor + ll.max(1).next_multiple_of(16) <= len);
                 S::copy16(self.lit, sp.add(anchor));
                 let mut k = 16;
                 while k < ll {
