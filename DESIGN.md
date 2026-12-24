@@ -41,6 +41,7 @@ Everything public is in this section. The signatures are in the API documentatio
 | `Compressor` | Compresses blocks, with or without a dictionary |
 | `Decompressor` | Decompresses blocks written without a dictionary |
 | `DictDecompressor` | Decompresses blocks written with the dictionary it is bound to |
+| `MultiDictDecompressor` | Decompresses blocks written with any dictionary, which is given with each block |
 | `EncoderDict` | Dictionary bytes with a match index, for compression |
 | `Dict` | Dictionary bytes, for decompression |
 | `train_dictionary`, `train_dictionary_with`, `train_encoder_dictionary`, `train_encoder_dictionary_with`, `TrainParams` | Dictionary training |
@@ -52,12 +53,12 @@ Everything public is in this section. The signatures are in the API documentatio
 | `MAX_BLOCK_SIZE`, `MAX_DICT_SIZE` | Limits |
 | `max_compressed_len`, `compressed_buffer_len`, `decompressed_buffer_len` | Buffer sizes |
 
-**Contexts.** The three compressor and decompressor types own their scratch memory, so repeated calls do not allocate.
+**Contexts.** The compressor and decompressor types own their scratch memory, so repeated calls do not allocate.
 Use one per thread. The functions in `block` create a context on every call, which is simpler but slower.
 
 **Two kinds of output.** `_into` methods write to a slice. `_append` methods append to a `Vec<u8>` without clearing
-it, and reserve the memory they need. `DictDecompressor::decompress_block_ref` returns a reference to the context's
-own buffer and so avoids a copy.
+it, and reserve the memory they need. The `decompress_block_ref` methods of `DictDecompressor` and
+`MultiDictDecompressor` return a reference to the context's own buffer and so avoid a copy.
 
 **The caller supplies both lengths.** A block stores neither its compressed nor its decompressed length, because
 containers usually know them already. A wrong length is not always an error: it can change how the block is read, and
@@ -138,6 +139,7 @@ other than copies. The table gives the speed of the NEON level relative to the s
 | `Dict` | Dictionary bytes | The dictionary's length |
 | `Decompressor` | One block of up to 4 KiB and working room, for destinations without that room (§11) | Empty until needed, then at most 4,288 bytes |
 | `DictDecompressor` | Dictionary bytes, one block and working room | 69,951 bytes for 4 KiB blocks and a 65,535-byte dictionary; 131,391 bytes for 64 KiB blocks |
+| `MultiDictDecompressor` | One block and working room. No dictionary | 4,448 bytes for 4 KiB blocks; 65,888 bytes for 64 KiB blocks |
 
 These are the values of `memory_bytes()` after `reserve`, and with a dictionary after the first block that uses it.
 
@@ -156,6 +158,16 @@ and not for every block. To tell a different one, the `Compressor` keeps a refer
 in memory: it is then output that came earlier, and a match is copied without asking which of the two it starts in. Each
 context therefore owns a buffer laid out as `[dictionary | block | working room]`. The copy happens in `new` and
 `rebind`, and again when a block is larger than any before it. Call `reserve` first to avoid that.
+
+**`MultiDictDecompressor` reads the dictionary where it is.** An offset that reaches before the output is turned into a
+place in the dictionary, which costs an addition, a comparison and a selection for each op, and no branch. A match that
+starts in the last 31 bytes of the dictionary can run on into the output. It is copied from a place that has the last
+32 bytes of the dictionary directly before the start of the output:
+
+- In the context's own buffer, `[last 32 bytes of the dictionary | block | working room]`, that is the buffer itself.
+- `decompress_block_append` writes into a `Vec`, where nothing can be put before the output. It keeps a second copy of
+  the first 32 bytes of the output on the stack, behind the last 32 bytes of the dictionary. That costs one more
+  comparison and selection for each op.
 
 **Alignment.** The block starts 32 bytes after a 64-byte boundary, so a 32-byte copy that begins in the last 32 bytes
 of the dictionary never crosses a cache line. On Apple M-series CPUs, copies that cross one at this point were about
@@ -324,7 +336,8 @@ uncompressed unless that costs more than 1/64 of its size: a smaller saving is n
 32 bytes from the match, or from the literals if the op has more than 16, and advances by the real lengths. The next op
 overwrites the excess. The source of the second copy is chosen without a branch. The loop does four ops for each check
 of the room that is left, and then single ops. Offsets of 12 bits are unpacked to 16 before the loop starts, so both
-widths use the same one. A dictionary makes no difference to it either (§6).
+widths use the same one. A dictionary directly before the output makes no difference to it either. For one in
+another place there are two more versions of the loop (§6).
 
 **Checks.** An offset that reaches before the output or the dictionary is found before the copy. With a dictionary of
 65,535 bytes no offset can, so the loop leaves that check out. An offset less than the length of its match only gives wrong
@@ -341,7 +354,8 @@ The room after the output depends on the call:
 | Room | Used by | Behaviour |
 |---|---|---|
 | Own buffer | `DictDecompressor` with a dictionary | Decodes behind the dictionary in the context's buffer; `decompress_block_into` then copies the result out |
-| Padded | `Decompressor::decompress_block_append`, and destinations of at least `decompressed_buffer_len` | Decodes directly into the destination, which for `decompress_block_append` is the spare capacity of the `Vec`, as it is |
+| Own buffer | `MultiDictDecompressor`, except `decompress_block_append` | The same, with only the last bytes of the dictionary in the buffer (§6) |
+| Padded | `decompress_block_append` of `Decompressor` and `MultiDictDecompressor`, and destinations of a `Decompressor` of at least `decompressed_buffer_len` | Decodes directly into the destination, which for `decompress_block_append` is the spare capacity of the `Vec`, as it is |
 | Exact | Shorter destinations | Blocks of up to 4 KiB are decoded in the context's buffer and copied out. For longer ones, the same loop while there is room, then exact copies up to the end |
 
 **Uninitialised memory.** The spare capacity of a `Vec` may never have been written. A copy of 32 bytes from a match

@@ -2,13 +2,16 @@
 //! untouched `append` prefix, exact `ref` length), the sentinel harness (no decode result may
 //! depend on bytes outside `src`), every encode entry, seeds, mutants.
 //!
-//! Buffer-size API: every slice decode entry (`decompress_block_into` on both contexts,
+//! Buffer-size API: every slice decode entry (`decompress_block_into` on every context,
 //! `block::decompress_into`) runs with the three `dst` capacities of [`DstSize`] (exact,
 //! one byte short of [`simdlz::decompressed_buffer_len`], and that length), between canaries.
 
 use std::ops::Range;
 
-use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa};
+use simdlz::{
+    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa,
+    MultiDictDecompressor,
+};
 
 use super::format::{model_decode, parse, Block, MErr, NARROW_MAX};
 use super::inputs::Rng;
@@ -68,6 +71,8 @@ pub enum Entry {
     DictInto(DstSize),
     DictRef,
     WithDictInto(DstSize),
+    MultiDictInto(DstSize),
+    MultiDictRef,
 }
 
 /// The `dst` capacity a slice decode entry gets for a block of `raw_len` bytes.
@@ -224,7 +229,8 @@ pub struct Decoders {
     pub isa: Isa,
     dec: Decompressor,
     dd: DictDecompressor,
-    bound: Vec<u8>,
+    md: MultiDictDecompressor,
+    dict: Dict,
     /// The `dst` of every `&mut [u8]` entry of the last [`Decoders::run`], on `Ok` and on `Err`.
     pub dsts: Vec<(Entry, Vec<u8>)>,
 }
@@ -236,15 +242,16 @@ impl Decoders {
             isa,
             dec: Decompressor::with_isa(isa).expect("available ISA"),
             dd: DictDecompressor::with_isa(&empty, isa).expect("available ISA"),
-            bound: Vec::new(),
+            md: MultiDictDecompressor::with_isa(isa).expect("available ISA"),
+            dict: empty,
             dsts: Vec::new(),
         }
     }
 
     fn bind(&mut self, dict: &[u8]) {
-        if self.bound != dict {
-            self.dd.rebind(&Dict::new(dict).expect("valid dictionary"));
-            self.bound = dict.to_vec();
+        if self.dict.as_bytes() != dict {
+            self.dict = Dict::new(dict).expect("valid dictionary");
+            self.dd.rebind(&self.dict);
         }
     }
 
@@ -334,6 +341,23 @@ impl Decoders {
             s.to_vec()
         });
         v.push((Entry::DictRef, r));
+        let (md, d) = (&mut self.md, &self.dict);
+        for size in DST_SIZES {
+            v.push(kept(
+                Entry::MultiDictInto(size),
+                dec_into_sized(
+                    raw_len,
+                    size,
+                    &format!("{ctx} {isa:?} MultiDictDecompressor::into"),
+                    |o| md.decompress_block_into(block, raw_len, d, o),
+                ),
+            ));
+        }
+        let r = md.decompress_block_ref(block, raw_len, d).map(|s| {
+            assert_eq!(s.len(), raw_len, "{ctx} {isa:?} MultiDictDecompressor::ref");
+            s.to_vec()
+        });
+        v.push((Entry::MultiDictRef, r));
         if fresh_with_dict {
             let d = Dict::new(dict).expect("valid dictionary");
             let mut wd = Decompressor::with_isa(isa)

@@ -15,6 +15,8 @@ read data written by another.
 
 - Compression and decompression of independent blocks of up to 65,536 bytes.
 - Dictionaries of up to 65,535 bytes that many blocks can share, and training of dictionaries from samples.
+- `MultiDictDecompressor`: decompression with another dictionary for each block. It reads the dictionary where it is, so
+  a change of dictionary copies nothing.
 - Saving and loading of dictionaries that are prepared for compression.
 - SIMD code for NEON, SSE4.2 and AVX2, selected at run time, with a portable fallback. The output is the same on every
   CPU.

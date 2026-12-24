@@ -20,7 +20,7 @@ use common::inputs::{random, Rng};
 use common::vectors::random_block;
 use simdlz::{
     compressed_buffer_len, decompressed_buffer_len, max_compressed_len, Compressor, Decompressor,
-    Dict, DictDecompressor, EncoderDict, Error, Isa,
+    Dict, DictDecompressor, EncoderDict, Error, Isa, MultiDictDecompressor,
 };
 
 /// What this CPU can run; under Miri the scalar code on ARM, and the others elsewhere.
@@ -33,26 +33,33 @@ fn levels() -> Vec<Isa> {
 }
 
 /// Every context that decodes with one dictionary, on every instruction set.
-struct All(Vec<(Isa, Decompressor, DictDecompressor)>, Vec<u8>);
+struct All(
+    Vec<(Isa, Decompressor, DictDecompressor, MultiDictDecompressor)>,
+    Dict,
+);
 
 impl All {
     fn new(dict: &[u8]) -> All {
         let d = Dict::new(dict).unwrap();
         let on = |isa| {
             let plain = Decompressor::with_isa(isa).unwrap();
-            (isa, plain, DictDecompressor::with_isa(&d, isa).unwrap())
+            let bound = DictDecompressor::with_isa(&d, isa).unwrap();
+            let multi = MultiDictDecompressor::with_isa(isa).unwrap();
+            (isa, plain, bound, multi)
         };
-        All(levels().into_iter().map(on).collect(), dict.to_vec())
+        All(levels().into_iter().map(on).collect(), d.clone())
     }
 
     /// Decodes `block` at every edge, without a dictionary also into destinations that end at one.
     fn check(&mut self, block: &[u8], n: usize, want: Result<&[u8], Error>, ctx: &str) {
         for &edge in EDGES {
             let b = Guarded::new(block, edge);
-            for (isa, plain, dd) in &mut self.0 {
+            for (isa, plain, dd, multi) in &mut self.0 {
                 let ctx = format!("{ctx}, {isa:?}, {edge:?}");
                 assert_eq!(dd.decompress_block_ref(&b, n), want, "{ctx}");
-                if !self.1.is_empty() {
+                let got = multi.decompress_block_ref(&b, n, &self.1);
+                assert_eq!(got, want, "{ctx}, multi");
+                if !self.1.as_bytes().is_empty() {
                     continue;
                 }
                 for cap in [n, decompressed_buffer_len(n)] {
@@ -121,6 +128,44 @@ fn fewer_narrow_offsets_than_ops() {
                 let (p, out) = plan(&[], &ops, &[], true);
                 let ctx = format!("{n_lit} literals, {n_off} offsets, {repeats} repeats");
                 all.check(&p.assemble(), out.len(), Ok(&out), &ctx);
+            }
+        }
+    }
+}
+
+/// Matches that start at every distance from the end of the dictionary, or at its first byte. Some run
+/// on into the output. A [`MultiDictDecompressor`] reads the dictionary where it is, in an allocation
+/// of exactly its length.
+#[test]
+fn matches_at_both_ends_of_the_dictionary() {
+    let few = cfg!(miri);
+    for len in [1, 31, 32, 33, 64, 4096, 65_534, 65_535] {
+        let dictionary = random(7, len);
+        let mut all = All::new(&dictionary);
+        let mut starts: Vec<usize> = if few {
+            vec![1, 16, 31, 32, 33, 34]
+        } else {
+            (1..=70).collect()
+        };
+        starts.push(len);
+        starts.retain(|&s| s <= len && 51 + s <= 65_535);
+        for before in starts {
+            for m in [5, 17, 32] {
+                for tail in if few {
+                    vec![0, 200]
+                } else {
+                    vec![0, 20, 50, 200]
+                } {
+                    let ops = [
+                        lits(&random(1, 48)),
+                        op(b"abc", 51 + before, m),
+                        op(b"", 32, 32),
+                        op(b"", 33, 32),
+                    ];
+                    let (p, out) = plan(&dictionary, &ops, &random(2, tail), false);
+                    let ctx = format!("dictionary of {len}, {before} before its end, {m}, {tail}");
+                    all.check(&p.assemble(), out.len(), Ok(&out), &ctx);
+                }
             }
         }
     }

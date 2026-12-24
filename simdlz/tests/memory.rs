@@ -19,7 +19,8 @@ use common::golden::train64k;
 use common::inputs::{gen, KINDS};
 use common::vectors::{self, Expect};
 use simdlz::{
-    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, MAX_BLOCK_SIZE, MAX_DICT_SIZE,
+    Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, MultiDictDecompressor,
+    MAX_BLOCK_SIZE, MAX_DICT_SIZE,
 };
 
 struct Counting;
@@ -314,6 +315,44 @@ fn dict_decompressor_after_reserve_does_not_allocate() {
                 "rebind back to the reserved dictionary allocated {k} times"
             );
         }
+    }
+}
+
+/// One block and its working room, whatever the dictionaries are, and no allocation to change them.
+#[test]
+fn multi_dict_decompressor_holds_no_dictionary() {
+    let t = train64k();
+    for isa in isas() {
+        let mut m = MultiDictDecompressor::with_isa(isa).unwrap();
+        assert_eq!(m.memory_bytes(), 0);
+        for n in [4096usize, MAX_BLOCK_SIZE] {
+            let base = live() - m.memory_bytes() as i64;
+            m.reserve(n).unwrap();
+            let mem = m.memory_bytes();
+            assert_eq!(live() - base, mem as i64);
+            assert!((n..=n + 512).contains(&mem), "{mem} bytes for {n}");
+            m.reserve(n / 2).unwrap();
+            for len in [t.len(), 0, 1000, 5, t.len()] {
+                let dict = Dict::new(&t[..len]).unwrap();
+                let ed = EncoderDict::new(&t[..len]).unwrap();
+                let mut dst = vec![0u8; n];
+                for (b, e) in blocks(n, &t[..len], Some(&ed)) {
+                    let (r, k) =
+                        count(|| m.decompress_block_ref(&b, e.len(), &dict).map(|s| s == e));
+                    assert_eq!((r, k), (Ok(true), 0));
+                    let (r, k) = count(|| m.decompress_block_into(&b, e.len(), &dict, &mut dst));
+                    assert_eq!((r, k), (Ok(e.len()), 0));
+                }
+            }
+            assert_eq!(m.memory_bytes(), mem);
+        }
+        // It grows with the blocks if nothing was reserved.
+        let mut m = MultiDictDecompressor::with_isa(isa).unwrap();
+        let dict = Dict::new(&t).unwrap();
+        let (_, k) = count(|| m.decompress_block_ref(&[1; 9], 9, &dict).map(<[u8]>::len));
+        assert_eq!(k, 1);
+        let (_, k) = count(|| m.decompress_block_ref(&[1; 8], 8, &dict).map(<[u8]>::len));
+        assert_eq!(k, 0);
     }
 }
 

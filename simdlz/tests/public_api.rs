@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use simdlz::{
     block, Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, Level,
-    TrainParams,
+    MultiDictDecompressor, TrainParams,
 };
 
 // ------------------------------------------------------------------ 1. signatures
@@ -100,6 +100,23 @@ fn every_public_item_has_its_specified_signature() {
     let _: fn(&DictDecompressor) -> Isa = DictDecompressor::isa;
     let _: fn(&DictDecompressor) -> usize = DictDecompressor::memory_bytes;
 
+    let _: fn() -> MultiDictDecompressor = MultiDictDecompressor::new;
+    let _: fn(Isa) -> Result<MultiDictDecompressor, Error> = MultiDictDecompressor::with_isa;
+    let _: fn(&mut MultiDictDecompressor, usize) -> Result<(), Error> =
+        MultiDictDecompressor::reserve;
+    let _: fn(&mut MultiDictDecompressor, &[u8], usize, &Dict, &mut [u8]) -> Result<usize, Error> =
+        MultiDictDecompressor::decompress_block_into;
+    let _: for<'a, 'b, 'c> fn(
+        &'a mut MultiDictDecompressor,
+        &'b [u8],
+        usize,
+        &'c Dict,
+    ) -> Result<&'a [u8], Error> = MultiDictDecompressor::decompress_block_ref;
+    let _: fn(&mut MultiDictDecompressor, &[u8], usize, &Dict, &mut Vec<u8>) -> Result<(), Error> =
+        MultiDictDecompressor::decompress_block_append;
+    let _: fn(&MultiDictDecompressor) -> Isa = MultiDictDecompressor::isa;
+    let _: fn(&MultiDictDecompressor) -> usize = MultiDictDecompressor::memory_bytes;
+
     let _: fn(&[u8]) -> Result<Vec<u8>, Error> = block::compress;
     let _: fn(&[u8], &mut [u8]) -> Result<usize, Error> = block::compress_into;
     let _: fn(&[u8], usize) -> Result<Vec<u8>, Error> = block::decompress;
@@ -135,6 +152,7 @@ fn trait_bounds() {
     send::<Compressor>();
     send::<Decompressor>();
     send::<DictDecompressor>();
+    send::<MultiDictDecompressor>();
     send::<TrainParams>();
     assert_eq!(Level::default(), Level::Default);
     // Every context and dictionary is Debug; Dict is Clone.
@@ -143,6 +161,7 @@ fn trait_bounds() {
     debug::<Compressor>();
     debug::<Decompressor>();
     debug::<DictDecompressor>();
+    debug::<MultiDictDecompressor>();
     debug::<Dict>();
     debug::<EncoderDict>();
     debug::<TrainParams>();
@@ -162,6 +181,8 @@ fn debug_is_opaque_and_dict_clones() {
     dec.reserve(simdlz::MAX_BLOCK_SIZE).unwrap();
     let mut dd = DictDecompressor::new(&d);
     dd.reserve(simdlz::MAX_BLOCK_SIZE).unwrap();
+    let mut md = MultiDictDecompressor::new();
+    md.decompress_block_ref(&[1; 40], 40, &d).unwrap();
     let cases = [
         ("Dict", format!("{d:?}")),
         ("EncoderDict", format!("{ed:?}")),
@@ -169,6 +190,7 @@ fn debug_is_opaque_and_dict_clones() {
         ("Decompressor", format!("{dec:?}")),
         ("DictDecompressor", format!("{dd:?}")),
         ("DictDecompressor", format!("{dd:#?}")),
+        ("MultiDictDecompressor", format!("{md:?}")),
     ];
     for (name, s) in &cases {
         assert!(
@@ -411,6 +433,7 @@ const ALLOWED: &[&str] = &[
     "Compressor",
     "Decompressor",
     "DictDecompressor",
+    "MultiDictDecompressor",
     "block",
     "frame",
     // methods
@@ -458,6 +481,7 @@ const ALLOWED: &[&str] = &[
     "DecodePath",
     "decompress_block_into_traced",
     "dict_decompress_block_into_traced",
+    "decompress_in_place",
 ];
 
 #[derive(Debug, Default)]
