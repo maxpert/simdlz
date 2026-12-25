@@ -22,8 +22,8 @@
 //!   calls. Use one of each per thread.
 //! - [`EncoderDict`] and [`DictDecompressor`]: for blocks that share a dictionary.
 //! - [`MultiDictDecompressor`]: to decompress blocks when the dictionary changes often.
-//! - `simdlz::frame` (feature `frame`): for data of any length. A frame stores the lengths and, by
-//!   default, a check of each block.
+//! - `simdlz::frame` (feature `frame`): for data of any length, in memory or as a stream. A frame
+//!   stores the lengths and, by default, a check of each block.
 //!
 //! # Dictionaries
 //!
@@ -216,12 +216,19 @@ pub enum Error {
     /// A part of the frame does not match its check: it is damaged, or in the wrong place.
     #[cfg(feature = "frame")]
     ChecksumMismatch,
-    /// The content is larger than the caller's limit, or larger than can be allocated.
+    /// The content or the block size of a frame is larger than the caller's limit, or the content is
+    /// larger than can be allocated.
     #[cfg(feature = "frame")]
     LimitExceeded,
     /// The input ends before the frame does.
     #[cfg(feature = "frame")]
     Truncated,
+    /// The content of a frame is longer or shorter than the size that was declared for it.
+    #[cfg(feature = "frame")]
+    ContentSizeMismatch,
+    /// The call is not possible at this point of a stream. It changed nothing.
+    #[cfg(feature = "frame")]
+    InvalidState,
 }
 
 impl fmt::Display for Error {
@@ -250,9 +257,13 @@ impl fmt::Display for Error {
             #[cfg(feature = "frame")]
             Error::ChecksumMismatch => f.write_str("frame does not match its checksum"),
             #[cfg(feature = "frame")]
-            Error::LimitExceeded => f.write_str("frame content larger than the limit"),
+            Error::LimitExceeded => f.write_str("frame larger than the limit"),
             #[cfg(feature = "frame")]
             Error::Truncated => f.write_str("frame is cut short"),
+            #[cfg(feature = "frame")]
+            Error::ContentSizeMismatch => f.write_str("content does not have the declared size"),
+            #[cfg(feature = "frame")]
+            Error::InvalidState => f.write_str("call not possible at this point of the stream"),
         }
     }
 }
@@ -768,6 +779,42 @@ impl Decompressor {
             out.set_len(len + raw_len);
         }
         Ok(())
+    }
+    /// Whether [`Decompressor::decompress_to`] can write `block`, of `n` decompressed bytes, to `room`
+    /// bytes at full speed. If not, it needs `n` + [`APPEND_ROOM`] bytes.
+    #[cfg(feature = "frame")]
+    #[inline(always)]
+    pub(crate) fn fits(block: &[u8], n: usize, room: usize) -> bool {
+        room >= n && (room - n >= ZPAD || n > COPY_MAX || block.len() == n)
+    }
+    /// Decompresses the block `src` into `dst[..raw_len]`, always without a copy. It reads `dict` where
+    /// it is. What `dst` holds behind, and all of it after an error, is unspecified.
+    #[cfg(feature = "frame")]
+    #[inline]
+    pub(crate) fn decompress_to(
+        &self,
+        src: &[u8],
+        raw_len: usize,
+        dict: Option<&Dict>,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        check_dst(raw_len, dst)?;
+        let cap = if dst.len() - raw_len >= ZPAD {
+            raw_len + ZPAD
+        } else {
+            raw_len
+        };
+        let dst = dst.as_mut_ptr();
+        // SAFETY: the table's level is available; dst has cap >= raw_len initialised bytes; APART asks
+        // for nothing before them, and without a dictionary there is none.
+        unsafe {
+            match dict {
+                None => dec::decode(self.k, src, dst, 0, raw_len, cap),
+                Some(d) => {
+                    dec::decode_in_place::<APART>(self.k, src, dst, d.as_bytes(), raw_len, cap)
+                }
+            }
+        }
     }
     /// Turns this decompressor into one for blocks compressed with `dict`. It keeps the instruction
     /// set, and copies the dictionary.

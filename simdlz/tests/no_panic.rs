@@ -5,6 +5,8 @@
 //! - Bytes: random and hostile blocks into every decode entry on every ISA, compared with the
 //!   FORMAT.md §1 model (`Ok` exactly when the model accepts, with its bytes), and mutants of
 //!   valid blocks (hand-built, encoder blocks, random programs), and every truncation of some.
+//! - Frames (feature `frame`): valid, mutated and random ones into the streaming decoder, in random
+//!   pieces, compared with the FORMAT.md §2 model.
 //! - Read bounds: every block is decoded from between sentinel bytes, twice with two different
 //!   sentinels; no result and no `dst` (on `Ok` or `Err`) may differ between the two
 //!   (`common::api::SentinelDecoders`).
@@ -602,5 +604,104 @@ fn encoder_never_panics_on_any_input() {
                 );
             }
         }
+    }
+}
+
+/// Frames with random damage, in random pieces: the content and the error of the reference reader,
+/// and before an error only the start of that content. The first bytes are often a good header, and the
+/// damage often has checks that fit.
+#[cfg(feature = "frame")]
+#[test]
+fn damaged_frames_into_the_streaming_decoder() {
+    use common::frame::{self as model, Header, Record, TRAILER};
+    use common::stream::{decode_in_pieces, Cuts};
+    use simdlz::frame::Decoder;
+    let dict = gen("text", 5, 700);
+    let shared = Dict::new(&dict).unwrap();
+    let mut d = Decoder::new();
+    let mut errors = std::collections::BTreeSet::new();
+    let seeds = seeds(1500);
+    for &seed in &seeds {
+        let mut r = Rng::new(seed ^ 0x57E4);
+        let ctx = format!("replay with SIMDLZ_SEED={seed}");
+        let bs = 256usize << r.below(3);
+        let mut h = Header::new(bs, r.below(4) > 0);
+        let used: &[u8] = if r.below(3) == 0 { &dict } else { &[] };
+        if !used.is_empty() {
+            h = h.dict(used);
+        }
+        let (mut rs, mut size) = (Vec::new(), 0);
+        for _ in 0..r.below(4) {
+            let short = r.below(3) == 0;
+            let n = if short { r.range(64, bs) } else { bs };
+            let b = random_block(&mut r, used, n, used.is_empty()).0;
+            rs.push(if short {
+                Record::short(b, n)
+            } else {
+                Record::full(b)
+            });
+            size += n as u64;
+        }
+        rs.push(Record::end());
+        if r.below(2) == 0 {
+            h = h.size(size);
+        }
+        if r.below(4) == 0 {
+            h = h.flag(TRAILER);
+        }
+        // Damage with checks that fit.
+        let i = r.below(rs.len() as u64) as usize;
+        match r.below(12) {
+            0 => h.flags ^= 1 << r.below(8),
+            1 => h.block_log2 = r.below(20) as u8,
+            2 => h.content_size ^= 1 << r.below(64),
+            3 => rs[i].word ^= 1 << r.below(24),
+            4 => rs[i].raw_len = Some(r.range(1, 65_536)),
+            5 => rs[i].block = mutate(&mut r, &rs[i].block),
+            _ => {}
+        }
+        let mut f = model::write(&h, &rs);
+        if h.flags & TRAILER != 0 {
+            f.extend(model::trailer(&h, r.byte() as u32, &gen("random", 1, 9)));
+        }
+        match r.below(6) {
+            0 | 1 => f = mutate(&mut r, &f),
+            2 => {
+                // Random bytes behind the magic, or at once.
+                let keep = r.range(0, 8);
+                r.fill(&mut f[keep..]);
+            }
+            _ => {}
+        }
+        let given = r.below(8) > 0;
+        let max = [u64::MAX, 1 << 20, 600][r.below(3) as usize];
+        let want = model::read_frame(&f, 0, given.then_some(&dict[..]), max);
+        d.reset();
+        d.set_max_content(max);
+        if given {
+            d.set_dict(&shared).unwrap();
+        } else {
+            d = Decoder::new();
+            d.set_max_content(max);
+        }
+        let mut input = Cuts::Random(Rng::new(seed), [3, 100, 2000][r.below(3) as usize]);
+        let mut output = Cuts::Random(Rng::new(!seed), [3, 300, 3000][r.below(3) as usize]);
+        let (content, got) = no_panic(&ctx, || {
+            decode_in_pieces(&mut d, &f, &mut input, &mut output)
+        });
+        match (got, want) {
+            (Ok(end), Ok(m)) => {
+                assert_eq!(end, m.end, "{ctx}");
+                assert!(content == m.content, "{ctx}");
+            }
+            (Err(e), Err(m)) => {
+                assert_eq!(format!("{e:?}"), m.class(), "{ctx}");
+                errors.insert(m.class());
+            }
+            (got, want) => panic!("{got:?}, the reference reader {:?}: {ctx}", want.err()),
+        }
+    }
+    if seeds.len() >= 1000 {
+        assert!(errors.len() >= 10, "only these errors: {errors:?}");
     }
 }

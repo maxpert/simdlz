@@ -200,7 +200,7 @@ impl EncScratch {
 
     /// Where in `seqs` the offsets end and the tokens start: every new offset stands for a match of
     /// at least [`MM`] bytes, and one more is written before it is known to be new.
-    fn seqs_at(max: usize) -> usize {
+    const fn seqs_at(max: usize) -> usize {
         2 * (max / MM + 1)
     }
 
@@ -212,6 +212,9 @@ impl EncScratch {
             return;
         }
         self.reserve_table(table_bits(max));
+        // The old memory first: never both at once.
+        self.seqs = Vec::new();
+        self.buf = Vec::new();
         self.seqs = vec![0; Self::seqs_at(max) + max + TOKEN_ROOM];
         self.buf = vec![0; max + ENC_ROOM];
         self.max = max;
@@ -220,6 +223,7 @@ impl EncScratch {
     /// Makes the table hold at least 2^`bits` entries.
     fn reserve_table(&mut self, bits: u32) {
         if self.table.len() < 1 << bits {
+            self.table = Vec::new();
             self.table = vec![0; 1 << bits];
         }
     }
@@ -257,6 +261,22 @@ impl EncScratch {
         }
         self.window_dict = Some(Arc::clone(ix.id));
         self.window_max = self.max;
+    }
+
+    /// The most that [`EncScratch::bytes`] can be for blocks of up to `max` bytes and dictionaries of
+    /// up to `dict` bytes. No more is allocated at any time.
+    #[cfg(feature = "frame")]
+    pub(crate) const fn most_bytes(max: usize, dict: usize) -> usize {
+        let plain = Self::seqs_at(max) + max + TOKEN_ROOM + max + ENC_ROOM;
+        let mut bits = table_bits(max);
+        if dict == 0 {
+            return plain + (2 << bits);
+        }
+        if max > UNDO_MAX && bits < dict_table_bits(max) {
+            bits = dict_table_bits(max);
+        }
+        let window = dict + max.next_power_of_two();
+        plain + (2 << bits) + window + (2 << IX_SMALL_BITS) + 4 * UNDO_MAX
     }
 
     pub(crate) fn bytes(&self) -> usize {

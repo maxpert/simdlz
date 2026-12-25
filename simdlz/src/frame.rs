@@ -1,8 +1,14 @@
 //! Frames: a container for data of any length (feature `frame`).
 //!
 //! A frame splits its content into blocks. It stores their lengths, a check of each block (optional)
-//! and an identifier of the dictionary, if there is one. The layout is made for streams, but this
-//! version only has functions that compress and decompress in memory.
+//! and an identifier of the dictionary, if there is one.
+//!
+//! - [`compress`] and [`decompress`] work in memory, on the whole content at once.
+//! - [`Writer`] and [`Reader`] work on streams, such as files, pipes and sockets.
+//! - [`Encoder`] and [`Decoder`] are what is inside: they take and give slices of any size, and do no
+//!   input or output. Use them where [`std::io`] does not fit, as in asynchronous code.
+//!
+//! All of them write and read the same format.
 //!
 //! ```
 //! use simdlz::frame::{self, FrameOptions};
@@ -16,6 +22,95 @@
 //! # Ok::<(), simdlz::Error>(())
 //! ```
 //!
+//! # Streams
+//!
+//! ```
+//! use std::io::{Read, Write};
+//! use simdlz::frame::{FrameOptions, Reader, Writer};
+//!
+//! let mut writer = Writer::new(Vec::new(), &FrameOptions::new());
+//! writer.write_all(b"content of ")?;
+//! writer.write_all(b"any length")?;
+//! let packed = writer.finish()?;
+//!
+//! let mut back = String::new();
+//! Reader::new(&packed[..]).read_to_string(&mut back)?;
+//! assert_eq!(back, "content of any length");
+//! # Ok::<(), std::io::Error>(())
+//! ```
+//!
+//! Streams are for:
+//!
+//! - **data that is larger than memory**, or whose length is not known in advance;
+//! - **systems with little memory.** A stream needs a small, fixed amount, for any length of content.
+//!   You choose it with the block size:
+//!
+//!   | Block size | [`Encoder`], [`Writer`] | [`Decoder`], [`Reader`] |
+//!   |---:|---:|---:|
+//!   | 256 bytes | 4 KiB | 1 KiB |
+//!   | 4 KiB | 26 KiB | 9 KiB |
+//!   | 16 KiB | 87 KiB | 33 KiB |
+//!   | 64 KiB (default) | 298 KiB | 129 KiB |
+//!
+//!   With a dictionary, an encoder needs more: its length and 20 to 100 KiB. A decoder does not.
+//!   [`Encoder::max_memory`] and [`Decoder::max_memory`] compute it, and
+//!   [`Decoder::set_max_block_size`] sets a limit for frames from others;
+//! - **pipes and networks.** Content comes out as soon as its block is there, and a
+//!   [flush](std::io::Write::flush) sends what there is so far.
+//!
+//! Each block is checked before a stream returns it, unless the frame has no checks. But the content
+//! is complete only at the end of the frame: when [`Reader`] returns 0, or [`Decoder`] says
+//! [`Status::Done`].
+//!
+//! # Asynchronous code
+//!
+//! The crate does not depend on an asynchronous runtime. An [`Encoder`] or a [`Decoder`] never
+//! waits: the caller does that, between two calls. `Socket` stands for the type of your runtime:
+//!
+//! ```
+//! use simdlz::frame::{Decoder, Status};
+//! # use std::{future::Future, io, pin::pin, task::{Context, Poll, Waker}};
+//! # struct Socket(Vec<u8>);
+//! # impl Socket {
+//! #     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+//! #         let n = buf.len().min(self.0.len());
+//! #         buf[..n].copy_from_slice(&self.0[..n]);
+//! #         self.0.drain(..n);
+//! #         Ok(n)
+//! #     }
+//! # }
+//!
+//! async fn receive(socket: &mut Socket) -> io::Result<Vec<u8>> {
+//!     let mut decoder = Decoder::new();
+//!     decoder.set_max_content(1 << 20);
+//!     let mut input = vec![0; 16 * 1024];
+//!     let mut output = vec![0; simdlz::decompressed_buffer_len(64 * 1024)];
+//!     let (mut at, mut end) = (0, 0);
+//!     let mut content = Vec::new();
+//!     loop {
+//!         let p = decoder.decode(&input[at..end], &mut output)?;
+//!         at += p.read;
+//!         content.extend_from_slice(&output[..p.written]);
+//!         match p.status {
+//!             Status::Done => return Ok(content), // `input[at..end]` is what follows the frame.
+//!             Status::NeedInput => {
+//!                 (at, end) = (0, socket.read(&mut input).await?);
+//!                 if end == 0 {
+//!                     decoder.finish()?; // Here always an error: the frame is cut short.
+//!                 }
+//!             }
+//!             _ => {}
+//!         }
+//!     }
+//! }
+//! # let packed = simdlz::frame::compress(&[7; 100_000], None, &Default::default())?;
+//! # let mut socket = Socket(packed);
+//! # let mut future = pin!(receive(&mut socket));
+//! # let Poll::Ready(content) = future.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { unreachable!() };
+//! # assert_eq!(content?, [7; 100_000]);
+//! # Ok::<(), io::Error>(())
+//! ```
+//!
 //! # What the checks find
 //!
 //! With checks (the default), a block that is damaged, missing, repeated or in the wrong place is an
@@ -24,7 +119,7 @@
 //!
 //! - whole frames that are missing or in the wrong place where several are joined, so also a cut
 //!   exactly between two frames;
-//! - damage in the data that a trailer holds. [`decompress`] skips it.
+//! - damage in the data that a trailer holds. This crate skips it.
 //!
 //! **Without checks, damage may go unnoticed.** Blocks that do not compress are stored as they are,
 //! and no damage in them is noticed.
@@ -32,12 +127,22 @@
 //! **The checks are no protection against an attacker.** They are XXH3 hashes without a key: anyone
 //! can change a frame and make the checks fit.
 
-// The layout is in FORMAT.md, section 2. Each part has functions that take the bytes that are there and say how
-// many the part needs, so they work for input that arrives in pieces: `header_len` and
-// `Header::parse`, `head_len` and `Records::next`, `Records::verify`, `trailer_len`. None of them
-// needs more than one record in memory.
+// The layout is in FORMAT.md, section 2. This file has the parts of it and the functions that work in
+// memory; the encoder and the decoder for streams are in files of their own. Each part has functions
+// that take the bytes that are there and say how many the part needs, so they work for input that
+// arrives in pieces: `header_len` and `Header::parse`, `head_len` and `Records::read`,
+// `Records::verify`, `trailer_len`. None of them needs more than one record in memory.
 
 use xxhash_rust::xxh3::xxh3_64;
+
+mod buffer;
+mod decoder;
+mod encoder;
+mod io;
+
+pub use decoder::{Decoder, FrameInfo};
+pub use encoder::Encoder;
+pub use io::{Reader, Writer};
 
 use crate::enc::DIRECT_ROOM;
 use crate::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, APPEND_ROOM};
@@ -72,7 +177,7 @@ const TRAILER_HEAD: usize = 12;
 /// A coded block decodes to less than this many times its length.
 const MAX_EXPANSION: usize = 32;
 
-/// Options for [`compress`]: the checks and the block size.
+/// Options for [`compress`], [`Writer`] and [`Encoder`]: the checks and the block size.
 ///
 /// ```
 /// use simdlz::frame::FrameOptions;
@@ -124,6 +229,39 @@ impl Default for FrameOptions {
     fn default() -> FrameOptions {
         FrameOptions::new()
     }
+}
+
+/// What a call of an [`Encoder`] or a [`Decoder`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// How many bytes of the input it took, from the start.
+    pub read: usize,
+    /// How many bytes it wrote to the start of the output. The rest of the output is unspecified.
+    pub written: usize,
+    /// What to do next.
+    pub status: Status,
+}
+
+impl Progress {
+    fn new(read: usize, written: usize, status: Status) -> Progress {
+        Progress {
+            read,
+            written,
+            status,
+        }
+    }
+}
+
+/// What an [`Encoder`] or a [`Decoder`] needs next. A loop that follows it always gets on.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// All of the input was taken, and nothing waits to be written. Pass more input, or finish.
+    NeedInput,
+    /// Call again with room in the output, and with the input that is left.
+    NeedOutput,
+    /// The frame is complete, and all of it was delivered.
+    Done,
 }
 
 fn low32(b: &[u8]) -> u32 {
@@ -232,7 +370,7 @@ impl Header {
 enum Kind {
     /// The block has the frame's block size.
     Full,
-    /// Any block before the last record. [`compress`] writes none.
+    /// Any block before the last record. An [`Encoder`] writes it to flush, [`compress`] never.
     Short,
     /// The last block, or the end behind it.
     Last,
@@ -346,9 +484,15 @@ impl Records {
             chain: header.checks.then(|| Chain::new(h)),
         }
     }
+    /// [`Records::read`], and goes on to the next record.
+    fn next(&mut self, head: &[u8], room: usize) -> Result<Record, Error> {
+        let r = self.read(head, room)?;
+        self.content += r.raw_len as u64;
+        Ok(r)
+    }
     /// Reads `head`, of [`head_len`] bytes, and checks its lengths. `room` is how much content the
     /// caller's limit still allows.
-    fn next(&mut self, head: &[u8], room: usize) -> Result<Record, Error> {
+    fn read(&self, head: &[u8], room: usize) -> Result<Record, Error> {
         let (word, raw_len) = head.split_at(WORD);
         let (total, kind) = read_word(word)?;
         let raw_len = match (kind, total) {
@@ -368,7 +512,6 @@ impl Records {
         if raw_len > room {
             return Err(Error::LimitExceeded);
         }
-        self.content = content;
         Ok(Record {
             head: head.len(),
             total,

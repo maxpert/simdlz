@@ -4,8 +4,8 @@
 //!    signature fails to compile.
 //! 2. Source-level: the crate root must `deny(missing_docs)` and `deny(unreachable_pub)` (so every
 //!    `pub` item is reachable, i.e. public API); then every `pub` declaration in `src/` must be an
-//!    allow-listed name, `pub mod` only `block`, `frame` and `__internal`, no public fields, no
-//!    glob re-exports, `Error`/`Isa`/`Level` `#[non_exhaustive]`.
+//!    allow-listed name, `pub mod` only `block`, `frame` and `__internal`, no public fields
+//!    but those of two plain structs, no glob re-exports, `Error`/`Isa`/`Level` `#[non_exhaustive]`.
 //! 3. G2: no `std::env`, no I/O, threads or clocks, no `static mut`, no `thread_local!`, no
 //!    statics with interior mutability, no printing. G8: every `unsafe` block or impl carries a
 //!    `// SAFETY:` comment.
@@ -135,6 +135,70 @@ fn every_public_item_has_its_specified_signature() {
     }
 }
 
+#[cfg(feature = "frame")]
+#[test]
+fn every_public_item_for_streams_has_its_specified_signature() {
+    use simdlz::frame::{
+        Decoder, Encoder, FrameInfo, FrameOptions, Progress, Reader, Status, Writer,
+    };
+    use std::io;
+    type W = Vec<u8>;
+    type R = io::Empty;
+    let _: fn(&EncoderDict) -> EncoderDict = <EncoderDict as Clone>::clone;
+
+    let _: fn(&FrameOptions) -> Encoder = Encoder::new;
+    let _: fn(&FrameOptions, &EncoderDict) -> Encoder = Encoder::with_dict;
+    let _: fn(&mut Encoder, Option<u64>) -> Result<(), Error> = Encoder::set_content_size;
+    let _: fn(&mut Encoder, &[u8], &mut [u8]) -> Result<Progress, Error> = Encoder::encode;
+    let _: fn(&mut Encoder, &mut [u8]) -> Result<Progress, Error> = Encoder::flush;
+    let _: fn(&mut Encoder, &mut [u8]) -> Result<Progress, Error> = Encoder::finish;
+    let _: fn(&mut Encoder) = Encoder::reset;
+    let _: fn(&Encoder) -> usize = Encoder::memory_bytes;
+
+    let _: fn() -> Decoder = Decoder::new;
+    let _: fn(&mut Decoder, &Dict) -> Result<(), Error> = Decoder::set_dict;
+    let _: fn(&mut Decoder, u64) = Decoder::set_max_content;
+    let _: fn(&mut Decoder, usize) = Decoder::set_max_block_size;
+    const _: usize = Decoder::max_memory(4096);
+    const _: usize = Encoder::max_memory(4096, 1000);
+    let _: fn(&mut Decoder, &[u8], &mut [u8]) -> Result<Progress, Error> = Decoder::decode;
+    let _: fn(&Decoder) -> Result<(), Error> = Decoder::finish;
+    let _: fn(&Decoder) -> Option<FrameInfo> = Decoder::info;
+    let _: fn(&mut Decoder) = Decoder::reset;
+    let _: fn(&Decoder) -> usize = Decoder::memory_bytes;
+
+    let _: fn(W, &FrameOptions) -> Writer<W> = Writer::new;
+    let _: fn(W, Encoder) -> Writer<W> = Writer::with_encoder;
+    let _: fn(&mut Writer<W>) -> io::Result<()> = Writer::try_finish;
+    let _: fn(Writer<W>) -> io::Result<W> = Writer::finish;
+    let _: for<'a> fn(&'a Writer<W>) -> &'a W = Writer::get_ref;
+    let _: for<'a> fn(&'a mut Writer<W>) -> &'a mut W = Writer::get_mut;
+
+    let _: fn(R) -> Reader<R> = Reader::new;
+    let _: fn(R, Decoder) -> Reader<R> = Reader::with_decoder;
+    let _: fn(Reader<R>) -> Reader<R> = Reader::single_frame;
+    let _: fn(&mut Reader<R>) -> io::Result<FrameInfo> = Reader::info;
+    let _: for<'a> fn(&'a mut Reader<R>) -> &'a mut Decoder = Reader::decoder_mut;
+    let _: for<'a> fn(&'a Reader<R>) -> &'a R = Reader::get_ref;
+    let _: fn(Reader<R>) -> (R, Decoder) = Reader::into_parts;
+    let _: fn(Error) -> io::Error = io::Error::from;
+
+    fn value<T: std::fmt::Debug + Copy + Eq + Send + Sync + 'static>() {}
+    // The state objects can move into a task.
+    fn object<T: std::fmt::Debug + Send + 'static>() {}
+    value::<Progress>();
+    value::<Status>();
+    value::<FrameInfo>();
+    object::<Encoder>();
+    object::<Decoder>();
+    object::<Writer<W>>();
+    object::<Reader<R>>();
+    fn write<T: io::Write>() {}
+    fn read<T: io::BufRead>() {}
+    write::<Writer<W>>();
+    read::<Reader<R>>();
+}
+
 #[test]
 fn trait_bounds() {
     fn error<
@@ -241,6 +305,8 @@ fn all_errors() -> Vec<Error> {
         Error::ChecksumMismatch,
         Error::LimitExceeded,
         Error::Truncated,
+        Error::ContentSizeMismatch,
+        Error::InvalidState,
     ]);
     v
 }
@@ -469,6 +535,32 @@ const ALLOWED: &[&str] = &[
     "FrameOptions",
     "checksum",
     "block_size",
+    "Encoder",
+    "Decoder",
+    "Writer",
+    "Reader",
+    "Progress",
+    "Status",
+    "FrameInfo",
+    "set_content_size",
+    "encode",
+    "flush",
+    "finish",
+    "reset",
+    "set_dict",
+    "set_max_content",
+    "set_max_block_size",
+    "max_memory",
+    "decode",
+    "info",
+    "with_encoder",
+    "try_finish",
+    "get_ref",
+    "get_mut",
+    "with_decoder",
+    "single_frame",
+    "decoder_mut",
+    "into_parts",
     // cfg(simdlz_internal) (#[doc(hidden)], not a Cargo feature)
     "__internal",
     "KernelSet",
@@ -482,6 +574,17 @@ const ALLOWED: &[&str] = &[
     "decompress_block_into_traced",
     "dict_decompress_block_into_traced",
     "decompress_in_place",
+];
+
+/// Public fields: those of `frame::Progress` and `frame::FrameInfo`, which are plain data.
+const ALLOWED_FIELDS: &[(&str, &str)] = &[
+    ("src/frame.rs", "read"),
+    ("src/frame.rs", "written"),
+    ("src/frame.rs", "status"),
+    ("src/frame/decoder.rs", "content_size"),
+    ("src/frame/decoder.rs", "block_size"),
+    ("src/frame/decoder.rs", "dict_id"),
+    ("src/frame/decoder.rs", "checksum"),
 ];
 
 #[derive(Debug, Default)]
@@ -622,10 +725,14 @@ fn only_the_specified_items_are_public() {
         mods.is_empty(),
         "no pub module besides block and frame (DESIGN.md §2): {mods:?}"
     );
+    let fields: Vec<_> = sc
+        .fields
+        .iter()
+        .filter(|(f, n)| !ALLOWED_FIELDS.contains(&(f.as_str(), n.as_str())))
+        .collect();
     assert!(
-        sc.fields.is_empty(),
-        "public fields (DESIGN.md §2: no public fields): {:?}",
-        sc.fields
+        fields.is_empty(),
+        "public fields outside the allowed ones (DESIGN.md §2): {fields:?}"
     );
     assert!(sc.globs.is_empty(), "glob re-exports: {:?}", sc.globs);
     // The scan sees the API it is supposed to see.

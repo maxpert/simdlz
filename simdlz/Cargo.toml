@@ -42,3 +42,7 @@ features = ["frame"]
 [[test]]
 name = "frame"
 required-features = ["frame"]
+
+[[test]]
+name = "frame_stream"
+required-features = ["frame"]
