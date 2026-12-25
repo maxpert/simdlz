@@ -24,10 +24,8 @@ bytes. It targets data that is stored and read back in small pieces, where each 
 The following are out of scope for 0.1:
 
 - blocks over 65,536 bytes, and matches that cross a block boundary;
-- functions to compress or decompress a stream in pieces. The frame format is ready for them: a writer does not need the
-  content size and can flush, and a reader needs one record at a time
-  ([FORMAT.md](FORMAT.md#2-frame-v2-optional-crate-feature-frame) §2). `frame::compress` and `frame::decompress` work in
-  memory;
+- skipping to a position in a frame. The format allows it
+  ([FORMAT.md](FORMAT.md#2-frame-v2-optional-crate-feature-frame) §2), but there are no functions for it;
 - entropy coding, which makes blocks smaller but slower to decompress;
 - compatibility with the formats of LZ4, zstd, ZXC or any other library;
 - `no_std`, big-endian targets, AVX-512 and SVE.
@@ -46,7 +44,9 @@ Everything public is in this section. The signatures are in the API documentatio
 | `Dict` | Dictionary bytes, for decompression |
 | `train_dictionary`, `train_dictionary_with`, `train_encoder_dictionary`, `train_encoder_dictionary_with`, `TrainParams` | Dictionary training |
 | `block` | One-call functions without a dictionary |
-| `frame` | Container of blocks (feature `frame`) |
+| `frame` | Container of blocks (feature `frame`): `compress` and `decompress` in memory, with `FrameOptions` |
+| `frame::Encoder`, `frame::Decoder` | Write and read a frame piece by piece, from slice to slice. `Progress`, `Status` and `FrameInfo` are what they return |
+| `frame::Writer`, `frame::Reader` | The same, around a `std::io::Write` and a `std::io::Read` |
 | `Isa` | Instruction-set detection and selection |
 | `Level` | Encoder configuration. `Default` is the only variant in 0.1 |
 | `Error` | Every error the crate returns |
@@ -83,11 +83,11 @@ destination (`OutputTooSmall`). Empty input is an error for a block; a frame rep
 | # | Guarantee | Details |
 |---|---|---|
 | G1 | **No panics** | No public call panics, for any arguments and any input. Invalid sizes, parameters and data are returned as errors |
-| G2 | **No hidden state** | The crate reads no environment variables, starts no threads, does no I/O and keeps no mutable global state |
+| G2 | **No hidden state** | The crate reads no environment variables, starts no threads and keeps no mutable global state. It does no I/O, except through the reader or writer that the caller gives to `frame::Reader` or `frame::Writer` |
 | G3 | **Exact output** | Decompression yields exactly the requested number of bytes, or an error. It never writes outside the destination. Bytes of the destination past the output, and the whole destination after an error, are unspecified. The `_append` methods leave the contents of the `Vec` unchanged on error |
 | G4 | **Deterministic output** | For one version of the crate, a block depends only on the input, the dictionary (its bytes and match index) and the level. It does not depend on the CPU, the platform, the thread or earlier calls |
 | G5 | **Compatible decoding** | Every release decodes every block and frame written by an earlier release. This starts with 0.1.0 (§10) |
-| G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, with two exceptions: `_append` may grow the caller's `Vec`, and a `Compressor` allocates its window (§6) for the first block with a dictionary, or with a longer one than before |
+| G6 | **Bounded memory** | `memory_bytes()` reports the heap memory of each context and dictionary. Scratch memory grows to the largest block seen and is limited by `MAX_BLOCK_SIZE`. After `reserve(n)`, calls for blocks of up to `n` bytes do not allocate, with two exceptions: `_append` may grow the caller's `Vec`, and a `Compressor` allocates its window (§6) for the first block with a dictionary, or with a longer one than before. An `Encoder` or a `Decoder` holds at most `max_memory(block size)` bytes at any time, whatever the length of the content and whatever a frame claims |
 | G7 | **Decoding is not an integrity check** | A damaged block can decode to wrong bytes without an error. Use a frame with checks, or a checksum of your own. The checks of a frame cover each block as it is stored. Without them, damage in a frame may go unnoticed too. They are XXH3 hashes, so they are no protection against an attacker |
 | G8 | **Documented `unsafe`** | `unsafe` code is limited to the encoder, the decoder, the dictionary index, the SIMD kernels and the code that calls them. Training and the frame have none. Every `unsafe` block has a `// SAFETY:` comment |
 
@@ -136,12 +136,17 @@ other than copies. The table gives the speed of the NEON level relative to the s
 | `Compressor`, without a dictionary | Hash table of 2, 8 or 16 KiB, and buffers sized for the largest block | 18,056 bytes for 4 KiB blocks; 173,704 bytes for 64 KiB blocks |
 | `Compressor`, with a dictionary | Hash table of 2, 16 or 32 KiB, the same buffers, a window (a copy of the dictionary, and room for one block), and 20 KiB for blocks of up to 1 KiB: a table and a log | 116,359 bytes for 4 KiB blocks and a 65,535-byte dictionary; 341,639 bytes for 64 KiB blocks |
 | `EncoderDict` | Dictionary bytes, and match indexes of 16 and 32 KiB | 114,703 bytes for a 65,535-byte dictionary |
-| `Dict` | Dictionary bytes | The dictionary's length |
+| `Dict` | Dictionary bytes | The dictionary's length and two counters |
 | `Decompressor` | One block of up to 4 KiB and working room, for destinations without that room (§11) | Empty until needed, then at most 4,288 bytes |
 | `DictDecompressor` | Dictionary bytes, one block and working room | 69,951 bytes for 4 KiB blocks and a 65,535-byte dictionary; 131,391 bytes for 64 KiB blocks |
 | `MultiDictDecompressor` | One block and working room. No dictionary | 4,448 bytes for 4 KiB blocks; 65,888 bytes for 64 KiB blocks |
+| `frame::Encoder` | A `Compressor`, one block of content and one compressed record | 26,293 bytes for 4 KiB blocks; 304,821 bytes for 64 KiB blocks. With a 65,535-byte dictionary 124,596 and 472,756 bytes |
+| `frame::Decoder` | One record and one decompressed block, with working room. No dictionary | 8,396 bytes for 4 KiB blocks; 131,276 bytes for 64 KiB blocks |
 
-These are the values of `memory_bytes()` after `reserve`, and with a dictionary after the first block that uses it.
+These are the values of `memory_bytes()` after `reserve`, and with a dictionary after the first block that uses it. For
+streams they are the values of `max_memory`, which is the most that is allocated at any time: when a buffer grows, the
+old one is freed first. `Writer` and `Reader` add nothing. `EncoderDict` and `Dict` are shared by their clones, so
+streams with the same dictionary have one copy of it, besides the one in the window of each `Compressor`.
 
 **The window of a `Compressor`** (§11) is allocated for the first block with a dictionary, because `reserve` does not
 know whether there will be one. It is replaced by a larger one if a longer dictionary or a larger block needs that. The
@@ -223,7 +228,8 @@ of bounds.
 | `simdlz/src/format.rs` | Block layout: header, tokens and their tables |
 | `simdlz/src/enc/`, `simdlz/src/dec/` | Encoder and decoder |
 | `simdlz/src/simd/` | Primitives for each instruction set, detection and dispatch |
-| `simdlz/src/frame.rs` | Frame format (feature `frame`) |
+| `simdlz/src/frame.rs` | Frame format, and the functions that work in memory (feature `frame`) |
+| `simdlz/src/frame/` | Streams: `Encoder`, `Decoder`, `Writer` and `Reader` |
 | `simdlz/tests/` | Integration tests and [golden vectors](simdlz/tests/golden/README.md) |
 | `simdlz-bench/` | Benchmarks (§4) |
 | `tools/golden-gen/` | Generator for the golden vectors |

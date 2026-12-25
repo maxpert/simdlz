@@ -13,7 +13,7 @@ The format is its own: `simdlz` can't read or write LZ4 or zstd data. If size ma
 - Shared dictionaries for small blocks, with a built-in trainer
 - NEON, SSE4.2 and AVX2, selected at run time, with a portable fallback
 - The same output on every CPU
-- Optional frame format with checksums, for data of any size (`frame` feature)
+- Optional frame format with checksums, for data of any size, in memory or as a stream (`frame` feature)
 - No C code
 
 **Status:** beta. The API and the formats can change before 0.1.0, so don't use it for data you need to keep.
@@ -118,8 +118,7 @@ fn with_dictionary(samples: &[&[u8]], data: &[u8]) -> Result<(), simdlz::Error> 
 ### Frames
 
 Frames hold data of any size and store the lengths for you. By default, each block has a checksum that detects
-accidental damage, but not deliberate changes. Compression and decompression work in memory; there is no streaming API
-yet. Enable the `frame` feature:
+accidental damage, but not deliberate changes. Enable the `frame` feature:
 
 ```toml
 simdlz = { git = "https://github.com/maxpert/simdlz", features = ["frame"] }
@@ -137,6 +136,52 @@ fn main() -> Result<(), simdlz::Error> {
     Ok(())
 }
 ```
+
+### Streaming
+
+For data that is larger than memory, for systems with little memory, and for pipes and networks, write and read frames
+as a stream:
+
+```rust
+use std::fs::File;
+use std::io::{self, BufReader};
+
+use simdlz::frame::{FrameOptions, Reader, Writer};
+
+fn pack(from: &str, to: &str) -> io::Result<()> {
+    // Smaller blocks need less memory.
+    let options = FrameOptions::new().block_size(16 * 1024)?;
+    let mut writer = Writer::new(File::create(to)?, &options);
+    io::copy(&mut File::open(from)?, &mut writer)?;
+    writer.finish()?; // Without this, the frame is incomplete.
+    Ok(())
+}
+
+fn unpack(from: &str, to: &str) -> io::Result<()> {
+    let mut reader = Reader::new(BufReader::new(File::open(from)?));
+    io::copy(&mut reader, &mut File::create(to)?)?;
+    Ok(())
+}
+```
+
+The memory is small and fixed, however long the data is. You choose it with the block size:
+
+| Block size | To compress | To decompress |
+|---:|---:|---:|
+| 256 bytes | 4 KiB | 1 KiB |
+| 4 KiB | 26 KiB | 9 KiB |
+| 16 KiB | 87 KiB | 33 KiB |
+| 64 KiB (default) | 298 KiB | 129 KiB |
+
+- `Encoder::max_memory` and `Decoder::max_memory` compute these numbers for any block size, also at compile time. With a
+  dictionary, compression needs more, and the dictionary itself comes on top; streams that use the same one share it.
+- `Decoder::set_max_block_size` refuses frames that would need more memory than you allow, before allocating it.
+- Content can be read as soon as its block has arrived. `flush` sends what has been written so far.
+- `Encoder` and `Decoder` work on slices and do no I/O, for async code and other uses that `Read` and `Write` don't fit.
+  The crate depends on no async runtime; the documentation of `simdlz::frame` has an example.
+
+A frame is complete only when the reader returns 0 bytes. Until then, what you have read is checked, but more may be
+missing.
 
 ## Safety
 

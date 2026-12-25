@@ -430,6 +430,8 @@ does not wait for a block that it will reject. The first rule that is broken giv
 
 - A reader needs no look-ahead. The first 3 bytes of a record tell whether `raw_len` follows, and then where it ends.
 - The caller's limit holds for the content of all joined frames together.
+- A reader can also have a limit for its memory, and so for BS. It reports a larger BS as `LimitExceeded`, when the
+  header is valid and before it asks for a dictionary. `frame::Decoder` has such a limit, by default 65,536 bytes.
 - **A few bytes can claim a large `content_size`.** A reader MUST check the caller's limit first. It MUST NOT allocate
   memory from `content_size` alone. The coded blocks of §1 decode to less than 32 times their length, so the content is
   less than 32 times as long as the frame. This is not a rule for frames: later kinds of blocks may be shorter.

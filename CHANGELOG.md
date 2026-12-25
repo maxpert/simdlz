@@ -22,6 +22,10 @@ read data written by another.
   CPU.
 - Frames, with the `frame` feature: a container for data of any length, with an optional check of each block. Joined
   frames are read as one.
+- Streams of frames, for data larger than memory, little memory, pipes and networks: `frame::Writer` and `frame::Reader`
+  for `std::io`, and `frame::Encoder` and `frame::Decoder`, which work on slices and do no I/O. The block size decides
+  how much memory they use, `max_memory` tells how much, and `Decoder::set_max_block_size` limits it.
+- `EncoderDict` can be cloned. Clones of it and of `Dict` share their memory.
 
 ### Fixed
 
@@ -32,7 +36,7 @@ read data written by another.
 
 - The crate needs the standard library: it does not build without the default `std` feature.
 - Big-endian targets are not supported.
-- There are no functions to compress or decompress a stream.
+- A stream can only be read from the start: there is no way to skip to a position in it.
 - The speed of the AVX2 code has not been measured.
 
 [Unreleased]: https://github.com/maxpert/simdlz/commits/main
