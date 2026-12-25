@@ -232,6 +232,7 @@ impl Default for FrameOptions {
 }
 
 /// What a call of an [`Encoder`] or a [`Decoder`] did.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     /// How many bytes of the input it took, from the start.

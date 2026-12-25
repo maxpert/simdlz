@@ -9,7 +9,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Write};
 use common::frame::{self as model, Header, Record, TRAILER};
 use common::inputs::{gen, Rng};
 use common::stream::{decode_in_pieces, encode_in_pieces, Cuts};
-use simdlz::frame::{self, Decoder, Encoder, FrameOptions, Progress, Reader, Status, Writer};
+use simdlz::frame::{self, Decoder, Encoder, FrameOptions, Reader, Status, Writer};
 use simdlz::{Compressor, Dict, EncoderDict, Error};
 
 // ------------------------------------------------------------------ helpers
@@ -387,12 +387,8 @@ fn good_blocks_come_before_the_error() {
     let mut out = [0; 2000];
     let mut d = Decoder::new();
     let p = d.decode(&f, &mut out).unwrap();
-    let want = Progress {
-        read: third,
-        written: 512,
-        status: Status::NeedOutput,
-    };
-    assert_eq!(p, want);
+    let got = (p.read, p.written, p.status);
+    assert_eq!(got, (third, 512, Status::NeedOutput));
     assert!(out[..512] == raw[..512]);
     for input in [&f[third..], &[]] {
         assert_eq!(d.decode(input, &mut out), Err(Error::ChecksumMismatch));
@@ -530,6 +526,50 @@ fn an_encoder_holds_the_content_against_its_size() {
     assert_eq!((p.written, p.status), (0, Status::Done));
 }
 
+/// From the first `finish` on, whatever the room in the output, there is no more content until
+/// `reset`; and more calls of `finish` complete the frame.
+#[test]
+fn nothing_follows_the_first_call_of_finish() {
+    let src = gen("random", 6, 300);
+    for taken in [0, 100, 256, 300] {
+        let src = &src[..taken];
+        let want = expected(src, 256, true, None, false, &[]);
+        for room in [0, 1, 100, 1000] {
+            let ctx = format!("{taken} bytes, room for {room}");
+            let mut e = Encoder::new(&opts(true, 256));
+            // Without room, a full block waits in the encoder.
+            let mut at = 0;
+            let mut file: Vec<u8> = Vec::new();
+            while at < taken {
+                let mut out = [0; 50];
+                let room = if at == 0 { 0 } else { 50 };
+                let p = e.encode(&src[at..], &mut out[..room]).unwrap();
+                at += p.read;
+                file.extend(&out[..p.written]);
+            }
+            let mut out = [0; 1000];
+            let mut p = e.finish(&mut out[..room]).unwrap();
+            loop {
+                file.extend(&out[..p.written]);
+                for input in [&b"x"[..], b""] {
+                    let r = e.encode(input, &mut [0; 1000]);
+                    assert_eq!(r, Err(Error::InvalidState), "{ctx}");
+                }
+                assert_eq!(e.flush(&mut [0; 1000]), Err(Error::InvalidState), "{ctx}");
+                let r = e.set_content_size(None);
+                assert_eq!(r, Err(Error::InvalidState), "{ctx}");
+                if p.status == Status::Done {
+                    break;
+                }
+                p = e.finish(&mut out[..room.max(1)]).unwrap();
+            }
+            assert!(file == want, "{ctx}");
+            e.reset();
+            assert_eq!(e.encode(b"x", &mut out).unwrap().read, 1, "{ctx}");
+        }
+    }
+}
+
 /// Content that a flush has sent can be read before the frame goes on.
 #[test]
 fn flushed_content_can_be_read_at_once() {
@@ -563,6 +603,8 @@ struct Flaky {
     fail_at: usize,
     error: Option<ErrorKind>,
     flushed: usize,
+    /// How many calls of `flush` are interrupted first.
+    interrupt_flush: usize,
 }
 
 impl Flaky {
@@ -574,6 +616,7 @@ impl Flaky {
             fail_at,
             error,
             flushed: 0,
+            interrupt_flush: 0,
         }
     }
 }
@@ -589,6 +632,10 @@ impl Write for Flaky {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
+        if self.interrupt_flush > 0 {
+            self.interrupt_flush -= 1;
+            return Err(ErrorKind::Interrupted.into());
+        }
         self.flushed = self.data.len();
         Ok(())
     }
@@ -627,6 +674,7 @@ fn a_writer_goes_on_after_an_error_of_the_inner_writer() {
                     }
                     if part.len() == 300 {
                         while let Err(e) = w.flush() {
+                            assert_ne!(e.kind(), ErrorKind::Interrupted, "{ctx}: flush repeats it");
                             check(e);
                         }
                         assert_eq!(w.get_ref().flushed, w.get_ref().data.len(), "{ctx}");
@@ -650,6 +698,115 @@ fn a_writer_goes_on_after_an_error_of_the_inner_writer() {
             }
             assert!(fail_at > 5);
         }
+    }
+}
+
+/// Like the one of `BufWriter`, `flush` is not for the caller to repeat after a signal.
+#[test]
+fn a_flush_repeats_what_was_interrupted() {
+    let mut inner = Flaky::new(ALL, 1, Some(ErrorKind::Interrupted));
+    inner.interrupt_flush = 2;
+    let mut w = Writer::new(inner, &opts(true, 256));
+    w.write_all(b"abc").unwrap();
+    w.flush().unwrap();
+    let inner = w.get_ref();
+    assert_eq!((inner.calls, inner.interrupt_flush), (2, 0));
+    assert!(inner.flushed > 0 && inner.flushed == inner.data.len());
+    // The inner `flush` alone.
+    w.get_mut().interrupt_flush = 1;
+    w.flush().unwrap();
+    let want = expected(b"abc", 256, true, None, false, &[3]);
+    assert!(w.finish().unwrap().data == want);
+}
+
+/// `try_finish` fails at every call of the inner writer in turn. Then there is no more content, and
+/// `try_finish` or `flush` completes the frame.
+#[test]
+fn a_writer_can_finish_after_it_failed_to() {
+    let src = gen("random", 2, 256);
+    let want = expected(&src, 256, true, None, false, &[]);
+    for error in [Some(ErrorKind::WouldBlock), None] {
+        for by_flush in [false, true] {
+            let mut fail_at = 1;
+            loop {
+                let ctx = format!("{error:?} at call {fail_at}, by flush: {by_flush}");
+                let mut w = Writer::new(Flaky::new(50, fail_at, error), &opts(true, 256));
+                w.write_all(&src).unwrap();
+                assert_eq!(w.get_ref().calls, 0, "the block waits");
+                let Err(e) = w.try_finish() else {
+                    break;
+                };
+                assert_eq!(e.kind(), error.unwrap_or(ErrorKind::WriteZero), "{ctx}");
+                let e = w.write(b"x").expect_err(&ctx);
+                assert_eq!(inner(&e), Error::InvalidState, "{ctx}");
+                if by_flush {
+                    w.flush().unwrap();
+                    assert_eq!(w.get_ref().flushed, want.len(), "{ctx}");
+                } else {
+                    w.try_finish().unwrap();
+                }
+                assert!(w.get_ref().data == want, "{ctx}");
+                assert!(w.finish().unwrap().data == want, "{ctx}");
+                fail_at += 1;
+            }
+            assert!(fail_at > 5);
+        }
+    }
+}
+
+/// Reads or writes everything, and claims `more` bytes on top.
+struct Boaster<T> {
+    inner: T,
+    more: usize,
+}
+
+impl Write for Boaster<Vec<u8>> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.extend(buf);
+        Ok(buf.len().saturating_add(self.more))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Boaster<&[u8]> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(self.inner.read(buf)?.saturating_add(self.more))
+    }
+}
+
+/// An inner reader or writer that is broken is no reason to panic.
+#[test]
+fn claims_of_more_bytes_than_were_asked_for_are_cut() {
+    let src = gen("random", 2, 1000);
+    let want = expected(&src, 256, true, None, false, &[300]);
+    for more in [1, 1000, ALL] {
+        let to = Boaster {
+            inner: Vec::new(),
+            more,
+        };
+        let mut w = Writer::new(to, &opts(true, 256));
+        w.write_all(&src[..300]).unwrap();
+        w.flush().unwrap();
+        w.write_all(&src[300..]).unwrap();
+        assert!(w.finish().unwrap().inner == want, "{more}");
+
+        // A whole frame fills every read, so only the claims are wrong.
+        let from = Boaster {
+            inner: &want[..],
+            more,
+        };
+        let mut content = Vec::new();
+        let mut r = Reader::new(from).single_frame();
+        r.read_to_end(&mut content).unwrap();
+        assert!(content == src, "{more}");
+        // Behind the end, bytes are claimed that never came.
+        let from = Boaster {
+            inner: &want[..want.len() - 1],
+            more,
+        };
+        assert!(Reader::new(from).read_to_end(&mut vec![]).is_err());
     }
 }
 
@@ -678,6 +835,20 @@ fn a_writer_holds_the_content_against_its_size() {
     assert_eq!(e.kind(), ErrorKind::InvalidInput);
     assert_eq!(inner(&e), Error::ContentSizeMismatch);
     assert!(w.finish().is_err());
+    // Too short. The error stays.
+    let mut e = Encoder::new(&opts(true, 256));
+    e.set_content_size(Some(512)).unwrap();
+    let mut w = Writer::with_encoder(Vec::new(), e);
+    w.write_all(&[1; 300]).unwrap();
+    let errors = [
+        w.try_finish().unwrap_err(),
+        w.write(b"x").unwrap_err(),
+        w.flush().unwrap_err(),
+        w.try_finish().unwrap_err(),
+    ];
+    for e in errors {
+        assert_eq!(inner(&e), Error::ContentSizeMismatch);
+    }
 }
 
 // ------------------------------------------------------------------ Reader
@@ -760,6 +931,38 @@ fn a_reader_takes_exactly_its_frame() {
             }
         }
     }
+}
+
+/// The number of reads that the documentation of `Reader` gives, for frames of one block.
+#[test]
+fn a_small_frame_takes_at_most_four_reads() {
+    let (ed, dict) = dicts();
+    let mut most = 0;
+    for with_dict in [false, true] {
+        for size in [None, Some(100)] {
+            let mut e = if with_dict {
+                Encoder::with_dict(&opts(true, 256), &ed)
+            } else {
+                Encoder::new(&opts(true, 256))
+            };
+            e.set_content_size(size).unwrap();
+            let mut w = Writer::with_encoder(Vec::new(), e);
+            w.write_all(&[1; 100]).unwrap();
+            let file = w.finish().unwrap();
+            let source = Source {
+                data: &file,
+                most: ALL,
+                errors: &[],
+                calls: 0,
+                end: true,
+            };
+            let mut r = Reader::new(source);
+            r.decoder_mut().set_dict(&dict).unwrap();
+            assert_eq!(r.read_to_end(&mut Vec::new()).unwrap(), 100);
+            most = most.max(r.get_ref().calls);
+        }
+    }
+    assert_eq!(most, 4);
 }
 
 #[test]
@@ -848,6 +1051,21 @@ fn a_reader_lends_its_blocks() {
         r.consume(k);
     }
     assert!(content == src);
+}
+
+#[test]
+fn more_than_a_block_cannot_be_consumed() {
+    let src = gen("random", 3, 600);
+    let f = frame::compress(&src, None, &opts(true, 256)).unwrap();
+    for n in [257, 1000, ALL] {
+        let mut r = Reader::new(&f[..]);
+        // Nothing is there yet.
+        r.consume(n);
+        for want in [&src[..256], &src[256..512], &src[512..], &[], &[]] {
+            assert!(r.fill_buf().unwrap() == want, "{n}");
+            r.consume(n);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ without std::io

@@ -18,7 +18,7 @@
 //! numbers of literals and match bytes.
 
 use core::hint::cold_path;
-use core::ptr;
+use core::{mem, ptr};
 use std::sync::Arc;
 
 use crate::format::{
@@ -181,6 +181,9 @@ pub(crate) struct EncScratch {
     /// caller's destination is small.
     buf: Vec<u8>,
     max: usize,
+    /// How many allocations succeed before one fails.
+    #[cfg(test)]
+    allocations: usize,
 }
 
 impl EncScratch {
@@ -195,6 +198,18 @@ impl EncScratch {
             seqs: Vec::new(),
             buf: Vec::new(),
             max: 0,
+            #[cfg(test)]
+            allocations: usize::MAX,
+        }
+    }
+
+    /// Stands before each allocation. In the tests, the chosen one fails and unwinds.
+    #[inline(always)]
+    fn may_unwind(&mut self) {
+        #[cfg(test)]
+        match self.allocations {
+            0 => std::panic::resume_unwind(Box::new(())),
+            _ => self.allocations -= 1,
         }
     }
 
@@ -212,10 +227,14 @@ impl EncScratch {
             return;
         }
         self.reserve_table(table_bits(max));
+        // Room for no block until all of it is there: a failed allocation may unwind.
+        self.max = 0;
         // The old memory first: never both at once.
         self.seqs = Vec::new();
         self.buf = Vec::new();
+        self.may_unwind();
         self.seqs = vec![0; Self::seqs_at(max) + max + TOKEN_ROOM];
+        self.may_unwind();
         self.buf = vec![0; max + ENC_ROOM];
         self.max = max;
     }
@@ -223,8 +242,12 @@ impl EncScratch {
     /// Makes the table hold at least 2^`bits` entries.
     fn reserve_table(&mut self, bits: u32) {
         if self.table.len() < 1 << bits {
+            // As in `reserve`: no room while there is no table, with or without the window.
+            let room = (mem::take(&mut self.max), mem::take(&mut self.window_max));
             self.table = Vec::new();
+            self.may_unwind();
             self.table = vec![0; 1 << bits];
+            (self.max, self.window_max) = room;
         }
     }
 
@@ -242,17 +265,22 @@ impl EncScratch {
     #[inline(never)]
     fn fill_window(&mut self, ix: &IndexRef<'_>) {
         let n = ix.dict.len();
+        // No dictionary until all of it is there: a failed allocation may unwind.
+        self.window_dict = None;
         // Before the window and the table: where these end up in memory then made blocks of 4 KiB 2%
         // faster on an Apple M3, measured over 20 heap layouts.
         self.undo_table.clear();
+        self.may_unwind();
         self.undo_table.reserve_exact(ix.small.len());
         self.undo_table.extend_from_slice(ix.small);
+        self.may_unwind();
         self.undo.resize(UNDO_MAX, 0);
         // Rounded up, so that slowly growing blocks do not allocate a window each.
         let need = n + self.max.next_power_of_two();
         if self.window.len() < need {
             // The old one first: never both at once.
             self.window = Vec::new();
+            self.may_unwind();
             self.window = vec![0; need];
         }
         self.window[..n].copy_from_slice(ix.dict);
@@ -962,6 +990,8 @@ unsafe fn assemble(
 mod tests {
     use super::*;
     use crate::simd::scalar::Scalar;
+    use crate::{Compressor, EncoderDict};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
 
     /// The compare finds the same length from byte 0 and from byte 4 on, for every length and every
     /// distance to the end of the input, in memory that ends there.
@@ -1073,5 +1103,68 @@ mod tests {
         sc.window_max = 0;
         sc.load_dict(&ix);
         assert!(sc.undo_table == small && sc.window_max == 100);
+    }
+
+    /// An allocation that fails and unwinds, at each place in turn, leaves a scratch that does not
+    /// claim room it has not got, and that the next blocks can use.
+    #[test]
+    fn a_failed_allocation_leaves_a_usable_scratch() {
+        fn check(s: &EncScratch, ctx: &str) {
+            if s.max > 0 {
+                assert!(s.table.len() >= 1 << table_bits(s.max), "{ctx}");
+                let seqs = EncScratch::seqs_at(s.max) + s.max + TOKEN_ROOM;
+                assert!(s.seqs.len() >= seqs, "{ctx}");
+                assert!(s.buf.len() >= s.max + ENC_ROOM, "{ctx}");
+            }
+            if s.window_dict.is_some() && s.window_max > 0 {
+                assert!(s.window.len() > s.window_max, "{ctx}");
+                assert_eq!(s.undo_table.len(), 1 << IX_SMALL_BITS, "{ctx}");
+                assert_eq!(s.undo.len(), UNDO_MAX, "{ctx}");
+                if s.window_max > UNDO_MAX {
+                    let entries = 1 << dict_table_bits(s.window_max);
+                    assert!(s.table.len() >= entries, "{ctx}");
+                }
+            }
+        }
+        let pack = |c: &mut Compressor, src: &[u8], dict: Option<&EncoderDict>| {
+            let mut out = Vec::new();
+            c.compress_block_append(src, dict, &mut out).unwrap();
+            out
+        };
+        let short = EncoderDict::new(&mixture(3, 500)).unwrap();
+        let long = EncoderDict::new(&mixture(4, 9000)).unwrap();
+        let (small, middle, large) = (mixture(5, 300), mixture(6, 3000), mixture(7, 20_000));
+        for first in [None, Some(&short)] {
+            let mut fail_at = 0;
+            loop {
+                let ctx = format!("allocation {fail_at}, first {}", first.is_some());
+                let mut c = Compressor::new();
+                pack(&mut c, &middle, first);
+                c.s.allocations = fail_at;
+                let grow = AssertUnwindSafe(|| pack(&mut c, &large, Some(&long)));
+                let done = catch_unwind(grow).is_ok();
+                c.s.allocations = usize::MAX;
+                check(&c.s, &ctx);
+                for (src, dict) in [
+                    (&small, first),
+                    (&middle, first),
+                    (&middle, Some(&long)),
+                    (&small, None),
+                    (&large, Some(&long)),
+                    (&large, None),
+                ] {
+                    let got = pack(&mut c, src, dict);
+                    check(&c.s, &ctx);
+                    assert!(got == pack(&mut Compressor::new(), src, dict), "{ctx}");
+                }
+                if done {
+                    break;
+                }
+                fail_at += 1;
+            }
+            // The tokens, the literals, the two for short blocks, the window and a larger table; and
+            // the table for blocks without a dictionary, unless a dictionary had it grown before.
+            assert_eq!(fail_at, if first.is_some() { 6 } else { 7 });
+        }
     }
 }

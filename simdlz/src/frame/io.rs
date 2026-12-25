@@ -5,13 +5,23 @@ use super::{Decoder, Encoder, FrameInfo, FrameOptions, Status};
 use crate::Error;
 
 impl From<Error> for io::Error {
-    /// The kind is `UnexpectedEof` for [`Error::Truncated`], `InvalidInput` for a call that was wrong
-    /// or a dictionary that does not fit, and otherwise `InvalidData`. The [`Error`] is the inner
-    /// error.
+    /// The [`Error`] is the inner error: get it with `e.get_ref()` and
+    /// `downcast_ref::<simdlz::Error>()`. The kind is:
+    ///
+    /// - `UnexpectedEof` for [`Error::Truncated`];
+    /// - `InvalidInput` for errors that only a wrong call can cause: [`Error::InvalidParams`],
+    ///   [`Error::InvalidState`], [`Error::ContentSizeMismatch`], [`Error::EmptyInput`],
+    ///   [`Error::OutputTooSmall`] and [`Error::IsaUnavailable`];
+    /// - `InvalidInput` also for [`Error::DictRequired`] and [`Error::DictMismatch`];
+    /// - `InvalidData` for all others. Damaged data can cause each of them.
     fn from(e: Error) -> io::Error {
         let kind = match e {
             Error::Truncated => ErrorKind::UnexpectedEof,
-            Error::InvalidState
+            Error::InvalidParams
+            | Error::InvalidState
+            | Error::EmptyInput
+            | Error::OutputTooSmall
+            | Error::IsaUnavailable(_)
             | Error::ContentSizeMismatch
             | Error::DictRequired
             | Error::DictMismatch => ErrorKind::InvalidInput,
@@ -50,9 +60,9 @@ impl From<Error> for io::Error {
 ///   and flushes `inner`. Short blocks compress less well, so flush only where a reader waits.
 /// - If `inner` fails, the writer keeps what was not written. Repeat the call to go on: no byte is
 ///   lost or written twice. `write` passes on [`ErrorKind::Interrupted`], as usual, and then has
-///   taken nothing.
-/// - Dropping the writer writes nothing. To finish there could hide an error, or make half a content
-///   look complete.
+///   taken nothing. The other calls repeat what was interrupted.
+/// - Dropping the writer writes nothing. To finish there could hide an error, or make incomplete
+///   content look complete.
 #[must_use = "a frame is not complete without `finish`"]
 pub struct Writer<W: Write> {
     inner: W,
@@ -68,22 +78,19 @@ impl<W: Write> Writer<W> {
     pub fn with_encoder(inner: W, encoder: Encoder) -> Writer<W> {
         Writer { inner, encoder }
     }
-    /// Ends the frame like [`Writer::finish`], but can be repeated after an error, and does nothing
-    /// once it was successful. Then writing more is an error.
+    /// Ends the frame like [`Writer::finish`], but can be repeated after an error of `inner`, and
+    /// does nothing once it was successful. From the first call on, writing more is an error, also if
+    /// that call failed.
     ///
     /// # Errors
     ///
     /// As [`Writer::finish`].
     pub fn try_finish(&mut self) -> io::Result<()> {
-        loop {
-            match self.send() {
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                r => r?,
-            }
-            if self.encoder.finish(&mut [])?.status == Status::Done {
-                return Ok(());
-            }
+        // First, so that the encoder knows of the end whatever `inner` does.
+        while self.encoder.finish(&mut [])?.status != Status::Done {
+            uninterrupted(|| self.send())?;
         }
+        Ok(())
     }
     /// Ends the frame: writes the content that is left and the end mark, and returns `inner`. Does
     /// not flush `inner`.
@@ -126,13 +133,26 @@ impl<W: Write> Write for Writer<W> {
         // Without output, the encoder keeps the block that this call completes.
         Ok(self.encoder.encode(buf, &mut [])?.read)
     }
-    /// Sends all content so far and flushes the inner writer. The frame goes on.
+    /// Sends all content so far and flushes the inner writer. The frame goes on, unless
+    /// [`Writer::try_finish`] was called: then this sends the rest of the frame.
     fn flush(&mut self) -> io::Result<()> {
-        loop {
-            self.send()?;
-            if self.encoder.ended() || self.encoder.flush(&mut [])?.status == Status::NeedInput {
-                return self.inner.flush();
+        if self.encoder.finishing() {
+            self.try_finish()?;
+        } else {
+            while self.encoder.flush(&mut [])?.status == Status::NeedOutput {
+                uninterrupted(|| self.send())?;
             }
+        }
+        uninterrupted(|| self.inner.flush())
+    }
+}
+
+/// Repeats `call` for as long as it is interrupted.
+fn uninterrupted(mut call: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            r => return r,
         }
     }
 }

@@ -311,6 +311,37 @@ fn all_errors() -> Vec<Error> {
     v
 }
 
+/// The kinds that the documentation of the conversion gives.
+#[cfg(feature = "frame")]
+#[test]
+fn errors_have_the_documented_io_kind() {
+    use std::io::{self, ErrorKind};
+    for e in all_errors() {
+        let want = match e {
+            Error::Truncated => ErrorKind::UnexpectedEof,
+            // Only a wrong call causes these.
+            Error::InvalidParams
+            | Error::InvalidState
+            | Error::ContentSizeMismatch
+            | Error::EmptyInput
+            | Error::OutputTooSmall
+            | Error::IsaUnavailable(_) => ErrorKind::InvalidInput,
+            Error::DictRequired | Error::DictMismatch => ErrorKind::InvalidInput,
+            _ => ErrorKind::InvalidData,
+        };
+        let io = io::Error::from(e);
+        assert_eq!(io.kind(), want, "{e:?}");
+        let inner = io.get_ref().and_then(|x| x.downcast_ref::<Error>());
+        assert_eq!(inner, Some(&e));
+    }
+    // As with `?` in a function that returns an `io::Result`.
+    let e = simdlz::frame::FrameOptions::new().block_size(1000);
+    assert_eq!(
+        io::Error::from(e.unwrap_err()).kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
 #[test]
 fn errors_display_distinct_messages() {
     let msgs: Vec<String> = all_errors().iter().map(|e| e.to_string()).collect();

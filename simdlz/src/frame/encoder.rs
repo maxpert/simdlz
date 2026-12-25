@@ -72,6 +72,8 @@ pub struct Encoder {
     block: Buffer,
     /// How much content was taken.
     taken: u64,
+    /// `finish` was called: no more content.
+    finishing: bool,
     /// The last record was written, perhaps not yet passed on.
     ended: bool,
     error: Option<Error>,
@@ -164,6 +166,7 @@ impl Encoder {
             },
             block: Buffer::new(),
             taken: 0,
+            finishing: false,
             ended: false,
             error: None,
         }
@@ -226,7 +229,8 @@ impl Encoder {
     /// # Errors
     ///
     /// - [`Error::ContentSizeMismatch`] if the content is longer than the declared size.
-    /// - [`Error::InvalidState`] after [`Encoder::finish`].
+    /// - [`Error::InvalidState`] after the first call of [`Encoder::finish`], until
+    ///   [`Encoder::reset`].
     pub fn encode(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         self.check_open()?;
         if let Some(size) = self.records.content_size {
@@ -279,7 +283,8 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidState`] after [`Encoder::finish`].
+    /// [`Error::InvalidState`] after the first call of [`Encoder::finish`], until
+    /// [`Encoder::reset`].
     pub fn flush(&mut self, output: &mut [u8]) -> Result<Progress, Error> {
         self.check_open()?;
         let mut written = 0;
@@ -302,7 +307,8 @@ impl Encoder {
     /// Ends the frame: writes what is left to `output`.
     ///
     /// Repeat it until the status is [`Status::Done`]. Without that, the frame is not complete, and a
-    /// reader reports it as [`Error::Truncated`].
+    /// reader reports it as [`Error::Truncated`]. From the first call on, the frame takes no more
+    /// content.
     ///
     /// # Errors
     ///
@@ -311,6 +317,7 @@ impl Encoder {
         if let Some(e) = self.error {
             return Err(e);
         }
+        self.finishing = true;
         if self.records.content_size.is_some_and(|n| n != self.taken) {
             return Err(self.fail(Error::ContentSizeMismatch));
         }
@@ -335,6 +342,7 @@ impl Encoder {
         self.records.out.clear();
         self.block.clear();
         self.taken = 0;
+        self.finishing = false;
         self.ended = false;
         self.error = None;
     }
@@ -346,7 +354,7 @@ impl Encoder {
     fn check_open(&self) -> Result<(), Error> {
         match self.error {
             Some(e) => Err(e),
-            None if self.ended => Err(Error::InvalidState),
+            None if self.finishing => Err(Error::InvalidState),
             None => Ok(()),
         }
     }
@@ -364,8 +372,8 @@ impl Encoder {
     pub(super) fn waiting(&mut self) -> &mut Buffer {
         &mut self.records.out
     }
-    pub(super) fn ended(&self) -> bool {
-        self.ended
+    pub(super) fn finishing(&self) -> bool {
+        self.finishing
     }
 }
 
