@@ -13,10 +13,11 @@ use crate::{Error, MAX_DICT_SIZE};
 /// A dictionary for decompression, used by [`DictDecompressor`](crate::DictDecompressor) and
 /// [`MultiDictDecompressor`](crate::MultiDictDecompressor).
 ///
-/// It holds a copy of the bytes, never changes, and can be shared between threads.
+/// It holds a copy of the bytes, never changes, and can be shared between threads. A clone shares the
+/// bytes, so it costs next to nothing.
 #[derive(Clone)]
 pub struct Dict {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
 }
 
 impl Dict {
@@ -31,16 +32,17 @@ impl Dict {
             return Err(Error::DictTooLarge);
         }
         Ok(Dict {
-            bytes: bytes.to_vec(),
+            bytes: bytes.into(),
         })
     }
     /// Returns the bytes of the dictionary.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
-    /// Returns the heap memory in use, in bytes.
+    /// Returns the heap memory in use, in bytes. Clones share it.
     pub fn memory_bytes(&self) -> usize {
-        self.bytes.capacity()
+        // The bytes and the two counters of an `Arc`.
+        self.bytes.len() + 2 * size_of::<usize>()
     }
 
     /// Reads the dictionary from the output of [`EncoderDict::to_bytes`].
@@ -95,7 +97,8 @@ fn checksum_ok(blob: &[u8]) -> bool {
 /// A dictionary for compression, used by [`Compressor`](crate::Compressor).
 ///
 /// It holds the bytes of the dictionary and two indexes to find matches in them, for short and for
-/// long blocks. It never changes and can be shared between threads, by reference or in an `Arc`.
+/// long blocks. It never changes and can be shared between threads. A clone shares the memory, so it
+/// costs next to nothing.
 ///
 /// Make one with [`EncoderDict::new`] from existing bytes, or with
 /// [`train_encoder_dictionary`](crate::train_encoder_dictionary) from samples.
@@ -114,7 +117,13 @@ fn checksum_ok(blob: &[u8]) -> bool {
 /// # assert_eq!(decompressor.decompress_block_ref(&block, data.len())?, data);
 /// # Ok::<(), simdlz::Error>(())
 /// ```
+#[derive(Clone)]
 pub struct EncoderDict {
+    shared: Arc<Prepared>,
+}
+
+/// What the clones of an [`EncoderDict`] share.
+struct Prepared {
     bytes: Vec<u8>,
     /// 2^`IX_SMALL_BITS` and 2^`IX_LARGE_BITS` slots: 0 (empty), or a position in `bytes` with 6
     /// bytes behind it. The encoder relies on that ([`IndexRef`]), so every constructor ensures it.
@@ -125,6 +134,11 @@ pub struct EncoderDict {
 }
 
 impl EncoderDict {
+    fn share(prepared: Prepared) -> EncoderDict {
+        EncoderDict {
+            shared: Arc::new(prepared),
+        }
+    }
     /// Prepares `bytes` for compression. Any bytes are valid, and they may be empty.
     ///
     /// If you have the samples that the dictionary was trained on,
@@ -139,25 +153,25 @@ impl EncoderDict {
             return Err(Error::DictTooLarge);
         }
         let d = padded(bytes);
-        Ok(EncoderDict {
+        Ok(EncoderDict::share(Prepared {
             bytes: bytes.to_vec(),
             small: freq3(&d, bytes.len(), IX_SMALL_BITS),
             large: freq3(&d, bytes.len(), IX_LARGE_BITS),
             id: Arc::new(()),
-        })
+        }))
     }
 
     /// Returns the bytes of the dictionary. Keep them, and pass them to [`Dict::new`] to
     /// decompress.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.shared.bytes
     }
 
-    /// Returns the heap memory in use, in bytes: the dictionary and its indexes.
+    /// Returns the heap memory in use, in bytes: the dictionary and its indexes. Clones share it.
     pub fn memory_bytes(&self) -> usize {
         // The identity is the two counters of an `Arc`.
-        self.bytes.capacity()
-            + (self.small.capacity() + self.large.capacity()) * 2
+        self.shared.bytes.capacity()
+            + (self.shared.small.capacity() + self.shared.large.capacity()) * 2
             + 2 * size_of::<usize>()
     }
 
@@ -183,12 +197,12 @@ impl EncoderDict {
     /// # Ok::<(), simdlz::Error>(())
     /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(BLOB_FIXED + self.bytes.len() + BLOB_SLOTS * 2 + 8);
+        let mut b = Vec::with_capacity(BLOB_FIXED + self.shared.bytes.len() + BLOB_SLOTS * 2 + 8);
         b.extend_from_slice(&BLOB_MAGIC);
         b.extend_from_slice(&[BLOB_VERSION, BLOB_INDEX_CONFIG, IX_LARGE_BITS as u8, 0]);
-        b.extend_from_slice(&(self.bytes.len() as u32).to_le_bytes());
-        b.extend_from_slice(&self.bytes);
-        for &pos in self.large.iter().chain(&self.small) {
+        b.extend_from_slice(&(self.shared.bytes.len() as u32).to_le_bytes());
+        b.extend_from_slice(&self.shared.bytes);
+        for &pos in self.shared.large.iter().chain(&self.shared.small) {
             b.extend_from_slice(&pos.to_le_bytes());
         }
         let h = xxh3_64(&b);
@@ -236,21 +250,21 @@ impl EncoderDict {
         let (bytes, slots) = body[BLOB_FIXED..].split_at(n);
         let (large, small) = slots.split_at(2 << IX_LARGE_BITS);
         let d = padded(bytes);
-        Ok(EncoderDict {
+        Ok(EncoderDict::share(Prepared {
             bytes: bytes.to_vec(),
             small: load_index(&d, n, small, IX_SMALL_BITS)?,
             large: load_index(&d, n, large, IX_LARGE_BITS)?,
             id: Arc::new(()),
-        })
+        }))
     }
 
     /// The dictionary as the encoder reads it. It must not be empty.
     pub(crate) fn index(&self) -> IndexRef<'_> {
         IndexRef {
-            dict: &self.bytes,
-            small: &self.small,
-            large: &self.large,
-            id: &self.id,
+            dict: &self.shared.bytes,
+            small: &self.shared.small,
+            large: &self.shared.large,
+            id: &self.shared.id,
         }
     }
 
@@ -259,19 +273,19 @@ impl EncoderDict {
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }
-        Ok(EncoderDict {
+        Ok(EncoderDict::share(Prepared {
             bytes: bytes.to_vec(),
             small: replay(bytes, prefix, IX_SMALL_BITS),
             large: replay(bytes, prefix, IX_LARGE_BITS),
             id: Arc::new(()),
-        })
+        }))
     }
 }
 
 impl fmt::Debug for EncoderDict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EncoderDict")
-            .field("len", &self.bytes.len())
+            .field("len", &self.shared.bytes.len())
             .field("memory_bytes", &self.memory_bytes())
             .finish_non_exhaustive()
     }
