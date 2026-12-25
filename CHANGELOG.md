@@ -25,6 +25,9 @@ read data written by another.
 - Streams of frames, for data larger than memory, little memory, pipes and networks: `frame::Writer` and `frame::Reader`
   for `std::io`, and `frame::Encoder` and `frame::Decoder`, which work on slices and do no I/O. The block size decides
   how much memory they use, `max_memory` tells how much, and `Decoder::set_max_block_size` limits it.
+  `Decoder::set_max_content` limits the length of the content.
+- Errors for streams: `Error::ContentSizeMismatch` and `Error::InvalidState`. `Error::LimitExceeded` is also returned
+  for blocks over the limit. With the `frame` feature, `Error` converts to `std::io::Error`.
 - `EncoderDict` can be cloned. Clones of it and of `Dict` share their memory.
 
 ### Fixed

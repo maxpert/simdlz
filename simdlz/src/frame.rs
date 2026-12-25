@@ -39,11 +39,11 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! Streams are for:
+//! Streams work with limited memory. They are for:
 //!
 //! - **data that is larger than memory**, or whose length is not known in advance;
-//! - **systems with little memory.** A stream needs a small, fixed amount, for any length of content.
-//!   You choose it with the block size:
+//! - **systems with little memory, or many connections at once.** A stream needs a small, fixed
+//!   amount, for any length of content. You choose it with the block size:
 //!
 //!   | Block size | [`Encoder`], [`Writer`] | [`Decoder`], [`Reader`] |
 //!   |---:|---:|---:|
@@ -52,15 +52,46 @@
 //!   | 16 KiB | 87 KiB | 33 KiB |
 //!   | 64 KiB (default) | 298 KiB | 129 KiB |
 //!
-//!   With a dictionary, an encoder needs more: its length and 20 to 100 KiB. A decoder does not.
-//!   [`Encoder::max_memory`] and [`Decoder::max_memory`] compute it, and
-//!   [`Decoder::set_max_block_size`] sets a limit for frames from others;
+//!   With a dictionary, an encoder needs more: the length of the dictionary and 20 to 100 KiB. A
+//!   decoder does not. [`Encoder::max_memory`] and [`Decoder::max_memory`] compute it;
 //! - **pipes and networks.** Content comes out as soon as its block is there, and a
 //!   [flush](std::io::Write::flush) sends what there is so far.
 //!
 //! Each block is checked before a stream returns it, unless the frame has no checks. But the content
 //! is complete only at the end of the frame: when [`Reader`] returns 0, or [`Decoder`] says
 //! [`Status::Done`].
+//!
+//! For input that you do not trust, set two limits: [`Decoder::set_max_block_size`] for the memory,
+//! and [`Decoder::set_max_content`] for the length of the content, which has no limit by default.
+//! [`Reader::with_decoder`] takes a decoder with these limits.
+//!
+//! # Dictionaries
+//!
+//! [`compress`] and [`decompress`] take a dictionary as their second argument. For a stream, give it
+//! to the [`Encoder`] or the [`Decoder`]:
+//!
+//! ```
+//! use std::io::{Read, Write};
+//! use simdlz::frame::{Decoder, Encoder, FrameOptions, Reader, Writer};
+//! use simdlz::{Dict, EncoderDict};
+//!
+//! let encoder_dict = EncoderDict::new(b"the quick brown fox")?;
+//! let encoder = Encoder::with_dict(&FrameOptions::new(), &encoder_dict);
+//! let mut writer = Writer::with_encoder(Vec::new(), encoder);
+//! writer.write_all(b"a quick brown fox")?;
+//! let packed = writer.finish()?;
+//!
+//! let mut decoder = Decoder::new();
+//! decoder.set_dict(&Dict::new(b"the quick brown fox")?)?;
+//! let mut back = String::new();
+//! Reader::with_decoder(&packed[..], decoder).read_to_string(&mut back)?;
+//! assert_eq!(back, "a quick brown fox");
+//! # Ok::<(), std::io::Error>(())
+//! ```
+//!
+//! The frame stores an identifier of the dictionary, not the dictionary. Without the dictionary, or
+//! with another one, reading is an error. [`Reader::info`] tells which one a frame needs. Streams
+//! that use the same dictionary share its memory.
 //!
 //! # Asynchronous code
 //!
@@ -253,7 +284,8 @@ impl Progress {
     }
 }
 
-/// What an [`Encoder`] or a [`Decoder`] needs next. A loop that follows it always gets on.
+/// What an [`Encoder`] or a [`Decoder`] needs next. A loop that does what it says
+/// always makes progress.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {

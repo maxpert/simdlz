@@ -164,6 +164,11 @@ pub const fn decompressed_buffer_len(raw_len: usize) -> usize {
     raw_len.saturating_add(ZPAD)
 }
 
+/// The examples of the README, as tests.
+#[cfg(all(doctest, feature = "frame"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 // ------------------------------------------------------------------ errors
 
 /// The errors of this crate.

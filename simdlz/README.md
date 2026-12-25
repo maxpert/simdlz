@@ -129,6 +129,7 @@ use simdlz::frame::{self, FrameOptions};
 
 fn main() -> Result<(), simdlz::Error> {
     let data = b"content of any size ".repeat(10_000);
+    // `None`: no dictionary.
     let packed = frame::compress(&data, None, &FrameOptions::new())?;
     // The last argument is the most output you accept: larger content is an error.
     let back = frame::decompress(&packed, None, 1 << 20)?;
@@ -139,8 +140,8 @@ fn main() -> Result<(), simdlz::Error> {
 
 ### Streaming
 
-For data that is larger than memory, for systems with little memory, and for pipes and networks, write and read frames
-as a stream:
+Streams are for limited memory. Use one when the data is larger than memory, on devices with little memory, when you
+serve many connections at once, or when the length is not known in advance:
 
 ```rust
 use std::fs::File;
@@ -173,15 +174,56 @@ The memory is small and fixed, however long the data is. You choose it with the 
 | 16 KiB | 87 KiB | 33 KiB |
 | 64 KiB (default) | 298 KiB | 129 KiB |
 
-- `Encoder::max_memory` and `Decoder::max_memory` compute these numbers for any block size, also at compile time. With a
-  dictionary, compression needs more, and the dictionary itself comes on top; streams that use the same one share it.
-- `Decoder::set_max_block_size` refuses frames that would need more memory than you allow, before allocating it.
-- Content can be read as soon as its block has arrived. `flush` sends what has been written so far.
+- `Encoder::max_memory` and `Decoder::max_memory` compute these numbers for any block size, also at compile time.
+- With a dictionary, compression needs more: the length of the dictionary and 20 to 100 KiB. Decompression does not. The
+  dictionary itself comes on top. Clones of a `Dict` or an `EncoderDict` share their memory, so many streams can use
+  the same one.
+- Content can be read as soon as its block has arrived.
+- On a connection, call `flush` after a message to send it at once. The reader gets the bytes, but not where the message
+  ends: send its length too. Or make each message a frame of its own and read it with `Reader::single_frame`, which does
+  not wait for more.
 - `Encoder` and `Decoder` work on slices and do no I/O, for async code and other uses that `Read` and `Write` don't fit.
   The crate depends on no async runtime; the documentation of `simdlz::frame` has an example.
 
-A frame is complete only when the reader returns 0 bytes. Until then, what you have read is checked, but more may be
-missing.
+The content is complete only when the reader returns 0 bytes; `io::copy` and `read_to_end` wait for that. If the data is
+damaged or cut short, you get the good blocks first and then an error. The blocks you got were checked, unless the frame
+was written without checksums, but the rest is missing. So if `unpack` fails, delete the output file.
+
+For input that you don't trust, set two limits: one for memory, one for the length of the content. By default, the
+content has no limit.
+
+```rust
+use simdlz::frame::{Decoder, Reader};
+
+fn limited<R: std::io::Read>(input: R) -> Reader<R> {
+    let mut decoder = Decoder::new();
+    decoder.set_max_block_size(16 * 1024); // At most 33 KiB of memory. Larger blocks are an error.
+    decoder.set_max_content(100 << 20); // At most 100 MiB of content.
+    Reader::with_decoder(input, decoder)
+}
+```
+
+To use a dictionary, give it to the `Encoder` and the `Decoder`:
+
+```rust
+use std::io::{self, Read, Write};
+
+use simdlz::frame::{Decoder, Encoder, FrameOptions, Reader, Writer};
+use simdlz::{Dict, EncoderDict};
+
+fn writer<W: Write>(to: W, dict: &EncoderDict) -> Writer<W> {
+    Writer::with_encoder(to, Encoder::with_dict(&FrameOptions::new(), dict))
+}
+
+fn reader<R: Read>(from: R, dict: &Dict) -> io::Result<Reader<R>> {
+    let mut decoder = Decoder::new();
+    decoder.set_dict(dict)?;
+    Ok(Reader::with_decoder(from, decoder))
+}
+```
+
+The frame stores an identifier of the dictionary, not the dictionary. Without the dictionary, or with another one,
+reading is an error.
 
 ## Safety
 

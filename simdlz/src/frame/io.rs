@@ -57,7 +57,9 @@ impl From<Error> for io::Error {
 /// - Content is collected until a block is full, so many small writes are fine. `inner` gets one
 ///   write for each block and needs no buffer, unless the blocks are small.
 /// - [`flush`](Write::flush) sends all content so far, in a block of its own if it does not fill one,
-///   and flushes `inner`. Short blocks compress less well, so flush only where a reader waits.
+///   and flushes `inner`. Short blocks compress less well, so flush only where a reader waits. The
+///   reader gets the bytes, but not where a message ends: send its length too, or make each message a
+///   frame of its own, as [`Reader`](Reader#messages) shows.
 /// - If `inner` fails, the writer keeps what was not written. Repeat the call to go on: no byte is
 ///   lost or written twice. `write` passes on [`ErrorKind::Interrupted`], as usual, and then has
 ///   taken nothing. The other calls repeat what was interrupted.
@@ -185,7 +187,7 @@ impl<W: Write> fmt::Debug for Writer<W> {
 ///   error. After each frame, `read` waits for `inner`, because another frame may follow. If `inner`
 ///   stays open, such as a socket, use [`Reader::single_frame`].
 /// - It never asks `inner` for bytes behind the end of a frame, except to see whether another
-///   follows. It asks once for each block, and two or three times for a small frame. If the frames or
+///   follows. It asks once for each block, and up to four times for a small frame. If the frames or
 ///   blocks are small, put a [`BufReader`](std::io::BufReader) around a file.
 /// - Errors of `inner` are passed on, [`ErrorKind::Interrupted`] and [`ErrorKind::WouldBlock`] too.
 ///   Repeat the call to go on.
@@ -201,7 +203,7 @@ impl<W: Write> fmt::Debug for Writer<W> {
 ///
 /// ```
 /// use std::io::{self, Read, Write};
-/// use simdlz::frame::{FrameOptions, Reader, Writer};
+/// use simdlz::frame::{Decoder, FrameOptions, Reader, Writer};
 ///
 /// fn send(socket: &mut impl Write, message: &[u8]) -> io::Result<()> {
 ///     let mut writer = Writer::new(socket, &FrameOptions::new());
@@ -209,9 +211,11 @@ impl<W: Write> fmt::Debug for Writer<W> {
 ///     writer.finish()?.flush()
 /// }
 /// fn receive(socket: &mut impl Read) -> io::Result<Vec<u8>> {
+///     let mut decoder = Decoder::new();
+///     decoder.set_max_content(1 << 20); // The largest message to accept.
 ///     let mut message = Vec::new();
 ///     // Reads exactly this frame, and does not wait for more.
-///     Reader::new(socket).single_frame().read_to_end(&mut message)?;
+///     Reader::with_decoder(socket, decoder).single_frame().read_to_end(&mut message)?;
 ///     Ok(message)
 /// }
 /// # let mut wire = Vec::new();

@@ -58,8 +58,9 @@ use crate::{Decompressor, Dict, Error, APPEND_ROOM, MAX_BLOCK_SIZE};
 /// # Copies
 ///
 /// A block is decompressed straight from `input` to `output` if `input` has the whole block and
-/// `output` has room for it, best of [`decompressed_buffer_len`](crate::decompressed_buffer_len) of the
-/// block size. Otherwise it is copied once on that side.
+/// `output` has room for it. An `output` of
+/// [`decompressed_buffer_len`](crate::decompressed_buffer_len) of the block size is always enough.
+/// Otherwise the block is copied once on that side.
 ///
 /// # Memory
 ///
@@ -200,9 +201,12 @@ impl Decoder {
     }
     /// Sets the largest content of a frame to accept, in bytes. The default is no limit.
     ///
-    /// This is not about the memory of the decoder, which does not depend on the content. Set it if
-    /// you keep the content: a short frame can decompress to a large one. A declared size over the limit is an error before any
-    /// content, and otherwise the first block that would pass the limit is.
+    /// This does not change the memory of the decoder. Set it for input that you do not trust: a short
+    /// frame can decompress to a very large content.
+    ///
+    /// Content over the limit is [`Error::LimitExceeded`]. If the frame declares a size over the limit,
+    /// the error comes before any content. Otherwise it comes at the first block that would pass the
+    /// limit.
     pub fn set_max_content(&mut self, max: u64) {
         self.max_content = max;
     }

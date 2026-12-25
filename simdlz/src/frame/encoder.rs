@@ -211,7 +211,7 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidState`] if the frame has input already.
+    /// [`Error::InvalidState`] if the frame has input already, or [`Encoder::finish`] was called.
     pub fn set_content_size(&mut self, size: Option<u64>) -> Result<(), Error> {
         if self.records.begun || self.taken > 0 || self.error.is_some() {
             return Err(Error::InvalidState);
