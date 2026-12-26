@@ -15,7 +15,7 @@
 mod common;
 
 use common::api::{isas, mutate};
-use common::format::{fits, lits, op, plan, seq, token, Op, Shape};
+use common::format::{fits, lits, model_decode, one, plan, seq, MErr, Op};
 use common::inputs::{random, Rng};
 use simdlz::{
     decompressed_buffer_len, Compressor, Dict, DictDecompressor, EncoderDict, Error,
@@ -56,19 +56,6 @@ fn check(
     }
 }
 
-/// Literals and a match, in one op if there is a token for that.
-fn sequence(l: &[u8], off: usize, ml: usize) -> Vec<Op> {
-    let shape = Shape {
-        ll: l.len(),
-        ml,
-        rep: false,
-    };
-    match token(shape) {
-        Some(_) => vec![op(l, off, ml)],
-        None => seq(l, off, ml),
-    }
-}
-
 /// `count` ops. Most matches start near the end of the dictionary, and most ops are short, so that
 /// many of them come before the output has 32 bytes.
 fn ops_near_the_seam(r: &mut Rng, dn: usize, count: usize) -> Vec<Op> {
@@ -76,16 +63,18 @@ fn ops_near_the_seam(r: &mut Rng, dn: usize, count: usize) -> Vec<Op> {
     let mut ops = Vec::new();
     for _ in 0..count {
         let l = random(done as u64, r.range(0, 3));
-        let ml = [5, 6, 8, 16, 17, 31, 32][r.below(7) as usize];
+        let ml = [5, 6, 8, 16, 17, 31, 32, 33, 64][r.below(9) as usize];
         let most = (done + l.len() + dn).min(65_535);
         let off = match r.below(8) {
             0 => r.range(1, most.max(1)),
             1 => most,
             _ => done + l.len() + r.range(0, 40),
         };
-        if (ml..=most).contains(&off) {
+        // A match that starts in the dictionary ends there.
+        let before = off.saturating_sub(done + l.len());
+        if (ml.min(32)..=most).contains(&off) && (before == 0 || before >= ml) {
             done += l.len() + ml;
-            ops.extend(sequence(&l, off, ml));
+            ops.extend(one(&l, off, ml));
         } else {
             done += 16;
             ops.push(lits(&random(done as u64, 16)));
@@ -120,7 +109,7 @@ fn damaged(r: &mut Rng, block: &[u8]) -> Vec<u8> {
 
 #[test]
 fn matches_near_the_end_of_the_dictionary() {
-    let mut crossed_early = 0;
+    let mut early = 0;
     for dn in DICT_LENS {
         let dict = random(5, dn);
         let d = Dict::new(&dict).unwrap();
@@ -128,13 +117,13 @@ fn matches_near_the_end_of_the_dictionary() {
             let mut m = MultiDictDecompressor::with_isa(isa).unwrap();
             let mut bound = DictDecompressor::with_isa(&d, isa).unwrap();
             // Every distance and length, for a match at each place in the first bytes of the output.
-            for before in (1..=36).filter(|&b| b <= dn) {
+            for before in (5..=70).filter(|&b| b <= dn) {
                 for done in [0, 1, 3, 16, 31, 32, 33, 48] {
-                    for ml in [5, 16, 17, 31, 32] {
-                        if before + done < ml || before + done > 65_535 {
+                    for ml in [5, 16, 17, 31, 32, 33, 64] {
+                        if before < ml || before + done > 65_535 {
                             continue;
                         }
-                        let first = sequence(&random(8, done), done + before, ml);
+                        let first = one(&random(8, done), done + before, ml);
                         for tail in [0, 300] {
                             let next = seq(b"x", done + ml, 5);
                             let ops = [&first[..], &next, &seq(b"", 7, 6)].concat();
@@ -143,7 +132,7 @@ fn matches_near_the_end_of_the_dictionary() {
                             let b = p.assemble();
                             if fits(&b, out.len()) {
                                 check(&mut m, &b, out.len(), &d, Ok(&out), &ctx);
-                                crossed_early += (before < ml && done < 32) as usize;
+                                early += (before < 32 && done < 32) as usize;
                             }
                         }
                     }
@@ -156,6 +145,10 @@ fn matches_near_the_end_of_the_dictionary() {
                 check(&mut m, &b, out.len(), &d, Ok(&out), &ctx);
                 for _ in 0..5 {
                     let b = damaged(&mut r, &b);
+                    if model_decode(&b, &dict, out.len()) == Err(MErr::Crossing) {
+                        // Any bytes will do.
+                        continue;
+                    }
                     let want = bound.decompress_block_ref(&b, out.len());
                     check(&mut m, &b, out.len(), &d, want, &ctx);
                 }
@@ -163,7 +156,7 @@ fn matches_near_the_end_of_the_dictionary() {
             assert_eq!(m.memory_bytes(), 0, "no memory of its own");
         }
     }
-    assert!(crossed_early > 1000, "{crossed_early}");
+    assert!(early > 1000, "{early}");
 }
 
 /// Blocks from the compressor, with another dictionary each time, to one `Vec`.
@@ -231,6 +224,8 @@ mod internal {
                     _ => damaged(&mut r, &block),
                 };
                 let n = out.len();
+                // Any bytes will do for a match over the end of the dictionary.
+                let any = model_decode(&b, &dict, n) == Err(MErr::Crossing);
                 let room = [0, 1, 15, 31, 47, 48, 100, 191, 192][r.below(9) as usize];
                 for k in kernel_sets() {
                     let mut bound = dict_decompressor(&d, k).unwrap();
@@ -245,7 +240,7 @@ mod internal {
                         let got = decompress_into(k, &dict, &b, n, &mut dst);
                         assert_eq!(got, want.map(|_| ()), "{ctx}");
                         if let Ok(w) = want {
-                            assert!(dst[..n] == *w, "{ctx}: other bytes");
+                            assert!(any || dst[..n] == *w, "{ctx}: other bytes");
                         }
                     }
                 }

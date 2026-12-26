@@ -21,10 +21,10 @@
 mod common;
 
 use common::api::{
-    append_checked, dec_into_sized, encode_all, into_checked, isas, mutate, placed, seeds,
-    SentinelDecoders, DST_SIZES,
+    append_checked, assert_all_ok, assert_matches_model, dec_into_sized, encode_all, into_checked,
+    isas, mutate, placed, seeds, Decoders, SentinelDecoders, DST_SIZES,
 };
-use common::format::model_decode;
+use common::format::{model_decode, split_parts, PART};
 use common::hostile;
 use common::inputs::{gen, Rng, KINDS};
 use common::vectors::{self, dict_bytes, Expect};
@@ -74,10 +74,15 @@ fn into_entries_decode_exactly_raw_len() {
         for (k, (b, dict, e)) in cases.iter().enumerate() {
             let n = e.len();
             dd.rebind(&Dict::new(dict).unwrap());
+            let most = if dict.is_empty() {
+                MAX_BLOCK_SIZE
+            } else {
+                PART
+            };
             let ctx = format!("case {k} ({isa:?}, {n} B)");
             for m in [n, n + 1, n.saturating_sub(1), n + 64, n.saturating_sub(64)] {
                 // As many bytes as the block has: then it is a valid raw block.
-                if m == 0 || m > MAX_BLOCK_SIZE + 1 || (m != n && m == b.len()) {
+                if m == 0 || m > most + 1 || (m != n && m == b.len()) {
                     continue;
                 }
                 for size in DST_SIZES {
@@ -88,7 +93,10 @@ fn into_entries_decode_exactly_raw_len() {
                         |d| dd.decompress_block_into(b, m, d),
                     );
                     let r = r.0.map(|()| r.1[..m].to_vec());
-                    if m == n {
+                    if m > PART {
+                        // No block with a dictionary is that long.
+                        assert_eq!(r, Err(Error::InputTooLarge), "{ctx} {size:?}");
+                    } else if m == n {
                         assert_eq!(r.as_deref(), Ok(&e[..]), "{ctx} {size:?}");
                     } else {
                         assert!(
@@ -138,7 +146,7 @@ fn into_entries_never_write_outside_dst_on_mutants() {
         let (b, dict, e) = &cases[k];
         let m = mutate(&mut r, b);
         let n = if r.below(4) == 0 {
-            r.range(1, MAX_BLOCK_SIZE)
+            r.range(1, PART)
         } else {
             e.len()
         };
@@ -272,6 +280,9 @@ fn ref_lends_exactly_raw_len_until_the_next_call() {
     for isa in isas() {
         let mut dd = DictDecompressor::with_isa(&Dict::new(&[]).unwrap(), isa).unwrap();
         for (k, (b, dict, e)) in cases.iter().enumerate() {
+            if e.len() > PART {
+                continue;
+            }
             dd.rebind(&Dict::new(dict).unwrap());
             let s = dd
                 .decompress_block_ref(b, e.len())
@@ -327,12 +338,21 @@ fn compress_entries_respect_dst() {
 /// `max_compressed_len` is usable in constants (it stays a `const fn`).
 const MCL_4096: usize = simdlz::max_compressed_len(4096);
 
-/// `max_compressed_len(n)` is the true bound: the `n` bytes of a raw block.
+/// `max_compressed_len(n)` is the true bound: the `n` bytes of a raw block, or of raw parts with 3 bytes
+/// in front of each.
 #[test]
 fn max_compressed_len_is_the_true_bound() {
     assert_eq!(MCL_4096, 4096, "max_compressed_len(4096) in a const");
-    for n in (0..=MAX_BLOCK_SIZE + 16).chain([usize::MAX - 1, usize::MAX]) {
+    for n in 0..=PART {
         assert_eq!(simdlz::max_compressed_len(n), n);
+    }
+    for parts in 2..=16 {
+        for n in [(parts - 1) * PART + 1, parts * PART - 1, parts * PART] {
+            assert_eq!(simdlz::max_compressed_len(n), n + 3 * parts);
+        }
+    }
+    for n in [usize::MAX - 1, usize::MAX] {
+        assert_eq!(simdlz::max_compressed_len(n), usize::MAX);
     }
 }
 
@@ -341,11 +361,18 @@ fn max_compressed_len_is_the_true_bound() {
 fn r4_sizes() -> Vec<usize> {
     let mut v: Vec<usize> = (1..=1100).collect();
     let mut n = 1100;
-    while n < MAX_BLOCK_SIZE {
+    while n < PART {
         n += 997;
-        v.push(n.min(MAX_BLOCK_SIZE));
+        v.push(n.min(PART));
     }
-    v.extend((MAX_BLOCK_SIZE - 40)..=MAX_BLOCK_SIZE);
+    v.extend((PART - 40)..=PART);
+    v.extend([
+        PART + 1,
+        2 * PART - 1,
+        2 * PART,
+        2 * PART + 1,
+        MAX_BLOCK_SIZE,
+    ]);
     for k in [2048usize, 4096, 8192, 16_384, 32_768] {
         v.extend([k - 1, k, k + 1]);
     }
@@ -371,7 +398,7 @@ fn compress_into_a_dst_of_max_compressed_len_always_succeeds() {
                 }
                 let src = gen(kind, n as u64, n);
                 for dict in [None, Some(&ed)] {
-                    if dict.is_some() && n <= 1100 && i % 8 != 0 {
+                    if dict.is_some() && (n > PART || n <= 1100 && i % 8 != 0) {
                         continue;
                     }
                     let m = simdlz::max_compressed_len(n);
@@ -384,12 +411,90 @@ fn compress_into_a_dst_of_max_compressed_len_always_succeeds() {
                     .unwrap_or_else(|e| {
                         panic!("{ctx}: compress_block_into with dst = max_compressed_len: {e:?}")
                     });
-                    assert!(k <= n, "{ctx}: block of {k} bytes");
+                    assert!(k <= m && (kind != "random" || k == m), "{ctx}: {k} bytes");
                     let mut big = Vec::new();
                     c.compress_block_append(&src, dict, &mut big).unwrap();
                     assert!(got[..k] == big[..], "{ctx}: bytes differ from a roomy dst");
                 }
             }
+        }
+    }
+}
+
+/// Inputs of more than one part whose block is exactly as long as they are, with that block: what the
+/// last part saves is what the lengths in front of the parts take. Up to 65,536 bytes, a block of that
+/// length is the content itself; a longer one never is.
+fn long_blocks_as_long_as_their_content() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let noise = gen("random", 7, 15 * PART + 300);
+    let (mut c, mut block, mut found) = (Compressor::new(), Vec::new(), Vec::new());
+    for parts in [1, 2, 3, 15] {
+        for tail in [30, 100, 300] {
+            for zeros in 8..100 {
+                let mut src = noise[..parts * PART + tail].to_vec();
+                src.resize(src.len() + zeros, 0);
+                block.clear();
+                c.compress_block_append(&src, None, &mut block).unwrap();
+                if block.len() == src.len() {
+                    found.push((src, block.clone()));
+                }
+            }
+        }
+    }
+    assert!(!found.is_empty(), "no block is as long as its content");
+    found
+}
+
+#[test]
+fn long_blocks_as_long_as_their_content_decode() {
+    let found = long_blocks_as_long_as_their_content();
+    for isa in isas() {
+        let mut all = Decoders::new(isa);
+        let mut dec = Decompressor::with_isa(isa).unwrap();
+        for (src, block) in &found {
+            let n = src.len();
+            let ctx = format!("{n} B ({isa:?})");
+            assert_all_ok(&all.run(block, &[], n, false, &ctx), src, &ctx);
+            // Into room that is there already, and was never initialised.
+            let mut out = Vec::with_capacity(simdlz::decompressed_buffer_len(n));
+            let at = out.as_ptr();
+            dec.decompress_block_append(block, n, &mut out).unwrap();
+            assert!(out == *src && out.as_ptr() == at, "{ctx}");
+        }
+    }
+}
+
+/// A damaged long block of `raw_len` bytes is not taken for the content: every way to decompress it
+/// gives the same error.
+#[test]
+fn damaged_long_blocks_as_long_as_their_content_are_errors() {
+    let mut damaged = Vec::new();
+    for (src, block) in long_blocks_as_long_as_their_content() {
+        let (last, _) = *split_parts(&block, src.len()).unwrap().last().unwrap();
+        let last = block.len() - last.len();
+        // The length of the first part and of the last one, one less and one more.
+        for at in [0, last - 3] {
+            let len = u32::from_le_bytes([block[at], block[at + 1], block[at + 2], 0]);
+            for len in [len - 1, len + 1] {
+                let mut b = block.clone();
+                b[at..at + 3].copy_from_slice(&len.to_le_bytes()[..3]);
+                damaged.push(("length of a part", b));
+            }
+        }
+        let mut b = block.clone();
+        b[last..last + 2].fill(0);
+        damaged.push(("no ops in the last part", b));
+        damaged.push(("zeros", vec![0; src.len()]));
+        damaged.push(("the content", src));
+    }
+    for isa in isas() {
+        let mut all = Decoders::new(isa);
+        for (what, b) in &damaged {
+            let ctx = format!("{what}, {} B ({isa:?})", b.len());
+            let model = model_decode(b, &[], b.len());
+            assert!(model.is_err(), "{ctx}: not damaged");
+            let r = all.run(b, &[], b.len(), false, &ctx);
+            assert_matches_model(&r, &model, &ctx);
+            assert!(r.iter().all(|(_, x)| *x == r[0].1), "{ctx}: other errors");
         }
     }
 }

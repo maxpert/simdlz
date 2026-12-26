@@ -14,11 +14,11 @@
 mod common;
 
 use common::api::{isas, mutate, seeds};
-use common::format::{lits, model_decode, op, parse, plan, shapes, Block};
+use common::format::{lits, model_decode, one, op, ops_of, parse, plan, Block, MErr};
 use common::inputs::{gen, random, Rng};
 use simdlz::{
     decompressed_buffer_len, Compressor, Dict, DictDecompressor, EncoderDict, Error,
-    MultiDictDecompressor, MAX_BLOCK_SIZE,
+    MultiDictDecompressor, MAX_BLOCK_SIZE_WITH_DICT,
 };
 
 const DICT_LENS: [usize; 9] = [0, 1, 31, 32, 33, 64, 4096, 65_534, 65_535];
@@ -44,7 +44,7 @@ impl Source {
     }
 
     /// `n` bytes like the dictionary. In some places they are the last bytes of the dictionary and
-    /// then the first ones of the value, so that a match runs from one into the other.
+    /// then the first ones of the value, so that a match ends at the end of the dictionary.
     fn value(&self, r: &mut Rng, n: usize) -> Vec<u8> {
         let from = self.dn + r.below((80_000 - n) as u64) as usize;
         let mut v = self.text[from..from + n].to_vec();
@@ -66,21 +66,25 @@ impl Source {
     }
 }
 
-/// How many matches of a valid block run from the dictionary into the output.
-fn crossing(block: &[u8], n: usize) -> usize {
+/// How many matches of a valid block run from the dictionary into the output, and how many end with the
+/// dictionary.
+fn at_the_seam(block: &[u8], n: usize) -> [usize; 2] {
     let Ok(Block::Coded(p)) = parse(block, n) else {
-        return 0;
+        return [0; 2];
     };
-    let (shapes, mut offs) = (shapes(), p.offs.iter());
-    let (mut done, mut last, mut found) = (0, 0, 0);
-    for t in p.toks {
-        let s = shapes[t as usize];
+    let mut offs = p.offs.iter();
+    let (mut done, mut last, mut found) = (0, 0, [0; 2]);
+    for s in ops_of(&p.toks).into_iter().flatten() {
         done += s.ll;
         if s.takes_offset() {
             last = *offs.next().unwrap() as usize;
         }
-        found += (s.ml > 0 && last > done && last - done < s.ml) as usize;
-        done += s.ml;
+        let m = s.ml;
+        if m > 0 && last > done {
+            found[0] += (last - done < m) as usize;
+            found[1] += (last - done == m) as usize;
+        }
+        done += m;
     }
     found
 }
@@ -126,7 +130,7 @@ fn same_results_as_the_bound_decompressor() {
         .map(|i| (i, MultiDictDecompressor::with_isa(i).unwrap()))
         .collect();
     let mut c = Compressor::new();
-    let (mut valid, mut damaged_ok, mut crossed) = (0, 0, 0);
+    let (mut valid, mut damaged_ok, mut ended) = (0, 0, 0);
     let mut errors = Vec::new();
     for seed in seeds(400) {
         let mut r = Rng::new(seed ^ 0x3D1C);
@@ -143,7 +147,12 @@ fn same_results_as_the_bound_decompressor() {
         };
         let v = s.value(&mut r, n);
         let block = s.block(&mut c, &v);
-        crossed += crossing(&block, n);
+        let [over, at] = at_the_seam(&block, n);
+        assert_eq!(
+            over, 0,
+            "seed {seed}: a match over the end of the dictionary"
+        );
+        ended += at;
         for case in 0..if n > 9000 { 8 } else { 40 } {
             let (b, n) = match case {
                 0 => (block.clone(), n),
@@ -177,7 +186,7 @@ fn same_results_as_the_bound_decompressor() {
     if std::env::var("SIMDLZ_SEED").is_err() && std::env::var("SIMDLZ_SEEDS").is_err() {
         assert_eq!(valid, 400);
         assert!(damaged_ok > 500, "{damaged_ok} damaged blocks were valid");
-        assert!(crossed > 100, "{crossed} matches crossed the end");
+        assert!(ended > 100, "{ended} matches ended with the dictionary");
         for e in [Error::Corrupt, Error::BadOffset, Error::LengthMismatch] {
             assert!(errors.contains(&e), "no block gave {e:?}");
         }
@@ -189,18 +198,18 @@ fn same_results_as_the_bound_decompressor() {
 /// it; the second ends with it, so that it is one of the last ops, which are copied exactly.
 fn blocks_at_the_seam(dict: &[u8], before: usize, m: usize) -> [(Vec<u8>, Vec<u8>); 2] {
     let head = [lits(&random(3, 48)), op(b"", 32, 32)];
-    let seam = |done: usize| op(b"abc", done + 3 + before, m);
+    let seam = |done: usize| one(b"abc", done + 3 + before, m);
     let more = [op(b"", 40, 32), op(b"", 41, 32), op(b"", 42, 32)];
-    let first = [&head[..], &[seam(80)], &more].concat();
-    let last = [&head[..], &more, &[seam(176)]].concat();
+    let first = [&head[..], &seam(80), &more].concat();
+    let last = [&head[..], &more, &seam(176)].concat();
     [(first, 300), (last, 0)].map(|(ops, tail)| {
         let (p, out) = plan(dict, &ops, &random(4, tail), false);
         (p.assemble(), out)
     })
 }
 
-/// Match lengths that a token has together with 3 literals.
-const LENGTHS: [usize; 6] = [5, 16, 17, 20, 31, 32];
+/// Match lengths: with a token for 3 literals as well, and long ones.
+const LENGTHS: [usize; 8] = [5, 16, 17, 20, 31, 32, 33, 64];
 
 #[test]
 fn matches_at_every_distance_from_the_end_of_the_dictionary() {
@@ -211,7 +220,7 @@ fn matches_at_every_distance_from_the_end_of_the_dictionary() {
             let mut multi = MultiDictDecompressor::with_isa(isa).unwrap();
             for before in 1..=70 {
                 for m in LENGTHS {
-                    if before > dn || 179 + before > 65_535 {
+                    if m > before || before > dn || 179 + before > 65_535 {
                         continue;
                     }
                     for (i, (b, out)) in blocks_at_the_seam(&dict, before, m).iter().enumerate() {
@@ -220,6 +229,53 @@ fn matches_at_every_distance_from_the_end_of_the_dictionary() {
                             Ok(&out[..]),
                             "{isa:?}, dictionary of {dn}, {before} before its end, {m} B, block {i}"
                         );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A damaged block whose match runs over the end of the dictionary, after a block and a dictionary full
+/// of a marker. The format leaves open which bytes such a match gives. This guards against content of
+/// an earlier block showing up in them: they are the same as from decompressors that saw no other block.
+#[test]
+fn a_match_over_the_end_of_the_dictionary_shows_no_earlier_block() {
+    let marker = [0xEE; 4096];
+    let marker_dict = Dict::new(&marker).unwrap();
+    for dn in [70, 4096, 65_000] {
+        let dict = random(5, dn);
+        let d = Dict::new(&dict).unwrap();
+        for isa in isas() {
+            let mut reused = MultiDictDecompressor::with_isa(isa).unwrap();
+            for before in 1..=63 {
+                for m in LENGTHS.into_iter().filter(|&m| m > before) {
+                    // Also as the first match, with the smallest offset that is allowed: it takes all
+                    // of the output so far.
+                    let k = m.min(32).saturating_sub(before);
+                    let mut ops = one(&random(6, k), k + before, m);
+                    ops.extend([op(b"", 40, 32), op(b"", 41, 32)]);
+                    let [a, b] = blocks_at_the_seam(&dict, before, m);
+                    let early = [300, 0].map(|tail| {
+                        let (p, out) = plan(&dict, &ops, &random(4, tail), false);
+                        (p.assemble(), out)
+                    });
+                    for (i, (b, out)) in [a, b].iter().chain(&early).enumerate() {
+                        let n = out.len();
+                        let ctx = format!(
+                            "{isa:?}, dictionary of {dn}, {before} before its end, {m} B, block {i}"
+                        );
+                        assert_eq!(model_decode(b, &dict, n), Err(MErr::Crossing), "{ctx}");
+                        // A raw block: the marker is now all over the memory that the next one uses.
+                        assert!(n + 1000 < marker.len());
+                        let r = reused.decompress_block_ref(&marker, marker.len(), &marker_dict);
+                        assert_eq!(r, Ok(&marker[..]));
+                        let got = reused.decompress_block_ref(b, n, &d);
+                        assert!(got.is_ok(), "{ctx}: {got:?}");
+                        let mut fresh = MultiDictDecompressor::with_isa(isa).unwrap();
+                        assert_eq!(got, fresh.decompress_block_ref(b, n, &d), "{ctx}");
+                        let mut bound = DictDecompressor::with_isa(&d, isa).unwrap();
+                        assert_eq!(got, bound.decompress_block_ref(b, n), "{ctx}");
                     }
                 }
             }
@@ -309,7 +365,7 @@ fn arguments_and_destinations() {
             }
         }
         assert_eq!(
-            m.reserve(MAX_BLOCK_SIZE + 1).err(),
+            m.reserve(MAX_BLOCK_SIZE_WITH_DICT + 1).err(),
             Some(Error::InputTooLarge)
         );
     }
@@ -337,7 +393,9 @@ fn same_results_as_the_model() {
             let b = mutate(&mut r, &b);
             let got = multi.decompress_block_ref(&b, n, &d);
             let want = model_decode(&b, &dict, n);
-            assert_eq!(got.ok(), want.as_deref().ok(), "{dn}, seed {seed}");
+            if want != Err(MErr::Crossing) {
+                assert_eq!(got.ok(), want.as_deref().ok(), "{dn}, seed {seed}");
+            }
         }
     }
 }
@@ -378,9 +436,9 @@ mod internal {
         for dn in DICT_LENS {
             let dict = random(5, dn);
             for k in kernel_sets() {
-                for before in [1, 4, 16, 30, 31, 32, 33, 34, 63, 64, 65] {
+                for before in [5, 16, 17, 30, 31, 32, 33, 34, 63, 64, 65] {
                     for m in LENGTHS {
-                        if before > dn || 179 + before > 65_535 {
+                        if m > before || before > dn || 179 + before > 65_535 {
                             continue;
                         }
                         for (b, out) in blocks_at_the_seam(&dict, before, m) {

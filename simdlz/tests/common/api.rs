@@ -13,7 +13,7 @@ use simdlz::{
     MultiDictDecompressor,
 };
 
-use super::format::{model_decode, parse, Block, MErr, NARROW_MAX};
+use super::format::{model_decode, parse, split_parts, Block, MErr, NARROW_MAX, PART};
 use super::inputs::Rng;
 
 pub const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
@@ -57,6 +57,7 @@ pub fn merr(e: MErr) -> Error {
         MErr::Corrupt => Error::Corrupt,
         MErr::BadOffset => Error::BadOffset,
         MErr::LengthMismatch => Error::LengthMismatch,
+        MErr::Crossing => panic!("a decoder need not find this"),
     }
 }
 
@@ -172,7 +173,7 @@ pub fn into_kept(
     f: impl FnOnce(&mut [u8]) -> Result<(), Error>,
 ) -> (Result<(), Error>, Vec<u8>) {
     assert!(
-        raw_len <= 1 << 18,
+        raw_len <= 3 << 20,
         "test helper: dst of {raw_len} bytes too large for a canary buffer"
     );
     let mut buf = vec![CANARY_BYTE; raw_len + 2 * CANARY];
@@ -317,6 +318,11 @@ impl Decoders {
                     ));
                 }
             }
+        }
+        if dict.is_empty() && raw_len > PART {
+            // Longer blocks have no dictionary, and the decoders with one refuse them.
+            self.dsts = dsts;
+            return v;
         }
         self.bind(dict);
         let dd = &mut self.dd;
@@ -501,7 +507,8 @@ pub fn assert_all_ok(r: &Results, expected: &[u8], ctx: &str) {
     }
 }
 
-/// Every result agrees with the model: `Ok` with its bytes exactly when the model accepts.
+/// Every result agrees with the model: `Ok` with its bytes exactly when the model accepts. If only a
+/// match runs over the end of the dictionary, any bytes will do.
 pub fn assert_matches_model(r: &Results, model: &Result<Vec<u8>, MErr>, ctx: &str) {
     for (e, x) in r {
         match (x, model) {
@@ -509,6 +516,8 @@ pub fn assert_matches_model(r: &Results, model: &Result<Vec<u8>, MErr>, ctx: &st
                 a == b,
                 "{ctx} {e:?}: Ok but bytes differ from the FORMAT model"
             ),
+            (Ok(_), Err(MErr::Crossing)) => {}
+            (Err(_), Err(MErr::Crossing)) => panic!("{ctx} {e:?}: not like the other decoders"),
             (Err(_), Err(_)) => {}
             (Ok(_), Err(m)) => panic!("{ctx} {e:?}: accepted a block FORMAT.md rejects ({m:?})"),
             (Err(err), Ok(_)) => {
@@ -531,8 +540,15 @@ pub fn check_encoded(block: &[u8], src: &[u8], dict: &[u8], ctx: &str) {
         ),
         Err(e) => panic!("{ctx}: the encoder wrote a block FORMAT.md rejects ({e:?})"),
     }
-    if let Ok(Block::Coded(p)) = parse(block, src.len()) {
-        let (n, len) = (block.len(), src.len());
+    let parts = match src.len() > PART {
+        true => split_parts(block, src.len()).unwrap(),
+        false => vec![(block, src.len())],
+    };
+    for (i, (part, len)) in parts.into_iter().enumerate() {
+        let Ok(Block::Coded(p)) = parse(part, len) else {
+            continue;
+        };
+        let n = part.len();
         assert!(
             len - n > len / 64,
             "{ctx}: a coded block of {n} bytes for {len} input bytes"
@@ -540,7 +556,7 @@ pub fn check_encoded(block: &[u8], src: &[u8], dict: &[u8], ctx: &str) {
         assert!(p.n_ops > 0, "{ctx}: no ops");
         assert_eq!(
             p.narrow,
-            dict.is_empty() && len <= NARROW_MAX,
+            dict.is_empty() && len <= NARROW_MAX && i == 0,
             "{ctx}: narrow, with {len} input bytes and a dictionary of {}",
             dict.len()
         );
@@ -567,7 +583,7 @@ pub fn encode_all(
     })
     .unwrap_or_else(|e| panic!("{ctx} {isa:?} compress_block_into: {e:?}"));
     assert!(
-        n >= 1 && n <= src.len(),
+        n >= 1 && n <= cap,
         "{ctx}: block of {n} bytes for {} input bytes",
         src.len()
     );

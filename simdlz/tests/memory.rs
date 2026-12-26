@@ -21,7 +21,7 @@ use common::inputs::{gen, KINDS};
 use common::vectors::{self, Expect};
 use simdlz::{
     Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, MultiDictDecompressor,
-    MAX_BLOCK_SIZE, MAX_DICT_SIZE,
+    MAX_BLOCK_SIZE, MAX_BLOCK_SIZE_WITH_DICT, MAX_DICT_SIZE,
 };
 
 struct Counting;
@@ -101,8 +101,8 @@ fn blocks(max: usize, dict: &[u8], ed: Option<&EncoderDict>) -> Vec<(Vec<u8>, Ve
     let mut v = Vec::new();
     let mut c = Compressor::new();
     for kind in KINDS {
-        for n in [1usize, 33, 4096, 30_000, 65_536] {
-            if n <= max {
+        for n in [1usize, 33, 4096, 30_000, 65_536, 65_537, MAX_BLOCK_SIZE] {
+            if n <= max && (dict.is_empty() || n <= MAX_BLOCK_SIZE_WITH_DICT) {
                 let src = gen(kind, 61, n);
                 v.push((encode_all(&mut c, &src, ed, "blocks()"), src));
             }
@@ -138,6 +138,9 @@ fn compressor_after_reserve_does_not_allocate() {
                 for m in [1usize, 33, n / 4 + 1, n / 2, n] {
                     let src = gen(kind, 71, m);
                     for dict in [None, Some(&ed)] {
+                        if dict.is_some() && m > MAX_BLOCK_SIZE_WITH_DICT {
+                            continue;
+                        }
                         let (r, k) = count(|| c.compress_block_into(&src, dict, &mut dst));
                         let len = r.unwrap();
                         assert_eq!(k, 0, "{kind}-{m} ({isa:?}, reserve {n}): compress_block_into allocated {k} times (G6)");
@@ -161,17 +164,42 @@ fn compressor_after_reserve_does_not_allocate() {
     }
 }
 
-/// Memory for a dictionary: none until a block uses one, then the table and the window (the
-/// dictionary and room for the largest block) at once, and again only for a longer dictionary or
-/// larger blocks.
+/// A larger block than reserved does not make the memory for small destinations too small for the blocks
+/// that are reserved. Only a larger one for such a destination needs more.
 #[test]
-fn window_is_allocated_when_first_needed() {
+fn a_larger_block_does_not_undo_what_is_reserved() {
+    let src = gen("random", 5, 4096);
+    let mut dst = [0; 4096];
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        c.reserve(100).unwrap();
+        c.compress_block_append(&src, None, &mut Vec::new())
+            .unwrap();
+        let mem = c.memory_bytes();
+        for n in [100, 1, 100] {
+            let (r, k) = count(|| c.compress_block_into(&src[..n], None, &mut dst[..n]));
+            assert_eq!((r, k), (Ok(n), 0), "{isa:?}");
+        }
+        assert_eq!(c.memory_bytes(), mem, "{isa:?}");
+        // At once for the largest block so far.
+        for (n, want) in [(101, 1), (4096, 0)] {
+            let (r, k) = count(|| c.compress_block_into(&src[..n], None, &mut dst[..n]));
+            assert_eq!((r, k), (Ok(n), want), "{isa:?}");
+        }
+        assert_eq!(c.memory_bytes(), mem + 4096 - 100, "{isa:?}");
+    }
+}
+
+/// Memory for a dictionary: none until a block uses one, then larger tables, whatever the dictionary is.
+#[test]
+fn memory_for_a_dictionary_is_allocated_when_first_needed() {
+    const MOST: usize = MAX_BLOCK_SIZE_WITH_DICT;
     let t = train64k();
     let ed = EncoderDict::new(&t).unwrap();
     let short = EncoderDict::new(&t[..1000]).unwrap();
     let empty = EncoderDict::new(&[]).unwrap();
-    let src = gen("json", 91, MAX_BLOCK_SIZE);
-    let mut dst = vec![0u8; simdlz::compressed_buffer_len(MAX_BLOCK_SIZE)];
+    let src = gen("json", 91, MOST);
+    let mut dst = vec![0u8; simdlz::compressed_buffer_len(MOST)];
     let mut c = Compressor::new();
     c.reserve(4096).unwrap();
     let mem = c.memory_bytes();
@@ -182,22 +210,23 @@ fn window_is_allocated_when_first_needed() {
     };
     assert_eq!(run(&mut c, 4096, None), (0, mem));
     assert_eq!(run(&mut c, 4096, Some(&empty)), (0, mem));
-    // The window, a table that grows from 8 to 16 KiB, and for blocks of up to 1 KiB another table
-    // of 16 KiB and the 4 KiB that they need to restore it.
-    let small = mem + 1000 + 4096 + 8192 + 16_384 + 4096;
-    assert_eq!(run(&mut c, 100, Some(&short)), (4, small));
-    assert_eq!(run(&mut c, 4096, Some(&short)), (0, small));
-    let large = small - 1000 + t.len();
-    assert_eq!(run(&mut c, 4096, Some(&ed)), (1, large));
+    // A table that grows from 8 to 16 KiB.
+    let first = mem + 8192;
+    assert_eq!(run(&mut c, 1025, Some(&short)), (1, first));
+    // For blocks of up to 1 KiB another table of 16 KiB and the 4 KiB that they need to restore it.
+    let small = first + 16_384 + 4096;
+    assert_eq!(run(&mut c, 1024, Some(&short)), (2, small));
     // No allocation to change between dictionaries or to go on without one.
     for d in [Some(&short), Some(&ed), None, Some(&empty), Some(&short)] {
-        assert_eq!(run(&mut c, 4096, d), (0, large));
+        for n in [4096, 1024] {
+            assert_eq!(run(&mut c, n, d), (0, small));
+        }
     }
-    // Larger blocks: first the buffers for any block, then the window and the table.
-    let (_, plain) = run(&mut c, MAX_BLOCK_SIZE, None);
-    let (k, full) = run(&mut c, MAX_BLOCK_SIZE, Some(&ed));
-    assert_eq!((k, full), (2, plain + 65_536 - 4096 + 16_384));
-    for n in [1, 4096, 16_383, 16_384, MAX_BLOCK_SIZE] {
+    // Larger blocks: first the room for the tokens of any block, then the table.
+    let (_, plain) = run(&mut c, MOST, None);
+    let (k, full) = run(&mut c, MOST, Some(&ed));
+    assert_eq!((k, full), (1, plain + 16_384));
+    for n in [1, 4096, 16_383, 16_384, MOST] {
         for d in [None, Some(&ed), Some(&short)] {
             assert_eq!(run(&mut c, n, d), (0, full), "{n} B");
         }
@@ -211,7 +240,7 @@ fn small_blocks_need_one_table_with_a_dictionary() {
     let mut dst = vec![0u8; simdlz::compressed_buffer_len(1024)];
     let mut c = Compressor::new();
     c.reserve(1024).unwrap();
-    let mem = c.memory_bytes() + MAX_DICT_SIZE + 1024 + 16_384 + 4096;
+    let mem = c.memory_bytes() + 16_384 + 4096;
     for n in [1, 1024] {
         let src = gen("json", 94, n);
         c.compress_block_into(&src, Some(&ed), &mut dst).unwrap();
@@ -219,9 +248,9 @@ fn small_blocks_need_one_table_with_a_dictionary() {
     }
 }
 
-/// Slowly growing blocks with a dictionary do not allocate a window each.
+/// A compressor has no copy of the dictionary, however the blocks grow.
 #[test]
-fn window_grows_in_steps() {
+fn compressor_holds_no_dictionary() {
     let ed = EncoderDict::new(&train64k()).unwrap();
     let src = gen("json", 92, 5000);
     let mut dst = vec![0u8; simdlz::compressed_buffer_len(src.len())];
@@ -239,7 +268,7 @@ fn window_grows_in_steps() {
                 .unwrap();
         }
     });
-    assert_eq!(k, 2);
+    assert_eq!(k, 0);
 }
 
 #[test]
@@ -284,7 +313,7 @@ fn dict_decompressor_after_reserve_does_not_allocate() {
     let ed = EncoderDict::new(&t).unwrap();
     let dict = Dict::new(&t).unwrap();
     let smaller = Dict::new(&t[..30_000]).unwrap();
-    for n in [4096usize, MAX_BLOCK_SIZE] {
+    for n in [4096usize, MAX_BLOCK_SIZE_WITH_DICT] {
         let bs = blocks(n, &t, Some(&ed));
         for isa in isas() {
             let mut dd = DictDecompressor::with_isa(&dict, isa).unwrap();
@@ -331,7 +360,7 @@ fn multi_dict_decompressor_holds_no_dictionary() {
     for isa in isas() {
         let mut m = MultiDictDecompressor::with_isa(isa).unwrap();
         assert_eq!(m.memory_bytes(), 0);
-        for n in [4096usize, MAX_BLOCK_SIZE] {
+        for n in [4096usize, MAX_BLOCK_SIZE_WITH_DICT] {
             let base = live() - m.memory_bytes() as i64;
             m.reserve(n).unwrap();
             let mem = m.memory_bytes();
@@ -437,8 +466,9 @@ fn memory_bytes_covers_the_heap_held() {
 #[test]
 fn memory_is_bounded_as_designed() {
     let t = train64k();
-    // DESIGN.md §6: the bytes, 2^13 + 2^14 slots of 2 B and the identity (two words).
-    const INDEXES: usize = (8192 + 16_384) * 2 + 2 * size_of::<usize>();
+    // DESIGN.md §6: the bytes, 2^13 + 2^14 slots of 2 B, the identity (two words), and 32 B behind
+    // the bytes, so that a compare need not look where they end.
+    const INDEXES: usize = (8192 + 16_384) * 2 + 2 * size_of::<usize>() + 32;
     let ed = EncoderDict::new(&t).unwrap();
     assert_eq!(ed.memory_bytes(), MAX_DICT_SIZE + INDEXES);
     let reloaded = EncoderDict::from_bytes(&ed.to_bytes()).unwrap();
@@ -454,28 +484,48 @@ fn memory_is_bounded_as_designed() {
         "Dict: {}",
         d.memory_bytes()
     );
-    // Compressor: 4 bytes for each byte of the largest block, 16 KiB for a table and 1 KiB for the
-    // rest; a dictionary of 65,535 B adds its copy next to a block, and a table for blocks of up to
-    // 1 KiB. No growth after the first block of a kind.
+    // Compressor: a table and room for tokens; a dictionary makes the table larger. No growth after the
+    // first block of a kind.
     for (n, plain, with_dict) in [
-        (4096usize, 34_000usize, 34_000 + 90_000usize),
-        (MAX_BLOCK_SIZE, 280_000, 280_000 + 200_000),
+        (4096usize, 9744usize, 17_936usize),
+        (MAX_BLOCK_SIZE_WITH_DICT, 40_976, 57_360),
     ] {
         let src = gen("json", 93, n);
         let mut dst = vec![0u8; simdlz::compressed_buffer_len(n)];
         let mut c = Compressor::new();
+        c.compress_block_into(&src, None, &mut dst).unwrap();
+        assert_eq!(c.memory_bytes(), plain, "{n} B blocks");
+        // And one block for destinations without working room.
         c.reserve(n).unwrap();
         let reserved = c.memory_bytes();
-        assert!(reserved <= plain, "{n} B blocks: {reserved}");
+        assert_eq!(reserved, plain + n + 16, "{n} B blocks");
         c.compress_block_into(&src, None, &mut dst).unwrap();
         assert_eq!(c.memory_bytes(), reserved, "{n} B blocks");
         c.compress_block_into(&src, Some(&ed), &mut dst).unwrap();
         let held = c.memory_bytes();
-        assert!(held <= with_dict, "{n} B blocks, dictionary: {held}");
+        assert_eq!(held, with_dict + n + 16, "{n} B blocks, dictionary");
         c.compress_block_into(&src, None, &mut dst).unwrap();
         c.compress_block_into(&src, Some(&ed), &mut dst).unwrap();
         assert_eq!(c.memory_bytes(), held, "{n} B blocks, dictionary");
     }
+    // A longer block takes what one of 65,536 bytes does.
+    let src = gen("json", 93, MAX_BLOCK_SIZE);
+    let mut c = Compressor::new();
+    let mut dst = vec![0u8; simdlz::compressed_buffer_len(src.len())];
+    let (r, most) = peak(|| c.compress_block_into(&src, None, &mut dst));
+    assert_eq!((c.memory_bytes(), most), (40_976, 40_976));
+    let n = r.unwrap();
+    c.compress_block_into(&src, None, &mut dst[..n]).unwrap();
+    assert_eq!(c.memory_bytes(), 40_976 + 65_552);
+    c.reserve(MAX_BLOCK_SIZE).unwrap();
+    assert_eq!(c.memory_bytes(), 40_976 + 65_552);
+    let mut dec = Decompressor::new();
+    let mut back = vec![0; src.len()];
+    let (_, k) = count(|| {
+        dec.decompress_block_into(&dst[..n], src.len(), &mut back)
+            .unwrap()
+    });
+    assert!(k == 0 && back == src);
     // Decompressor: at most a buffer for one block.
     assert!(
         Decompressor::new().memory_bytes() <= 1024,
@@ -497,15 +547,15 @@ fn memory_is_bounded_as_designed() {
         "DictDecompressor at 4 KiB: {}",
         dd.memory_bytes()
     );
-    // Scratch is bounded by MAX_BLOCK_SIZE whatever the history.
+    // Scratch is bounded by MAX_BLOCK_SIZE_WITH_DICT whatever the history.
     let mut dd = DictDecompressor::new(&d);
     for kind in KINDS {
-        let src = gen(kind, 81, MAX_BLOCK_SIZE);
+        let src = gen(kind, 81, MAX_BLOCK_SIZE_WITH_DICT);
         let b = encode_all(&mut Compressor::new(), &src, Some(&ed), "bound");
         dd.decompress_block_ref(&b, src.len()).unwrap();
     }
     assert!(
-        dd.memory_bytes() <= t.len() + 2 * MAX_BLOCK_SIZE + 16 * 1024,
+        dd.memory_bytes() <= t.len() + 2 * MAX_BLOCK_SIZE_WITH_DICT + 16 * 1024,
         "DictDecompressor at 64 KiB: {}",
         dd.memory_bytes()
     );
@@ -525,8 +575,8 @@ fn count_big<T>(at: usize, f: impl FnOnce() -> T) -> (T, u64) {
 /// `frame::decompress` allocates its output once. Content sizes that are a multiple of the
 /// block size and ones with a short last block, with and without a dictionary and a checksum: at
 /// most one allocation (or reallocation) of `content_size` bytes or more, i.e. the output is not
-/// reallocated on its last block. Every other allocation of the call (the block decoder's
-/// scratch, at most 64 KiB + working room) is smaller than the content sizes used here.
+/// reallocated on its last block. If the frame stores the size, there is no other allocation: the
+/// blocks go straight to the output, and the dictionary is read where it is.
 #[cfg(feature = "frame")]
 #[test]
 fn frame_decode_allocates_the_output_once() {
@@ -554,6 +604,11 @@ fn frame_decode_allocates_the_output_once() {
                     big <= 1,
                     "{ctx}: {big} allocations of >= {n} bytes: the output was reallocated"
                 );
+                let dict = dict.then_some(&d);
+                let (_, most) = peak(|| frame::decompress(&f, dict, n).unwrap());
+                let (_, all) = count(|| frame::decompress(&f, dict, n).unwrap());
+                let room = simdlz::decompressed_buffer_len(n);
+                assert_eq!((all, most), (1, room), "{ctx}: allocations and bytes");
             }
         }
     }
@@ -571,11 +626,11 @@ fn frames_do_not_allocate_what_they_only_claim() {
     let d = Dict::new(&t).unwrap();
     let block = Record::full(encode_all(
         &mut Compressor::new(),
-        &vec![0; MAX_BLOCK_SIZE],
+        &vec![0; MAX_BLOCK_SIZE_WITH_DICT],
         None,
         "zeros",
     ));
-    let big = Header::new(MAX_BLOCK_SIZE, true);
+    let big = Header::new(MAX_BLOCK_SIZE_WITH_DICT, true);
 
     // Over the limit: nothing is allocated.
     for (h, dict) in [(big.clone(), None), (big.clone().dict(&t), Some(&d))] {
@@ -591,14 +646,16 @@ fn frames_do_not_allocate_what_they_only_claim() {
     let mut rs = vec![block; 100];
     rs.push(Record::end());
     let f = model::write(&big, &rs);
-    let (r, n) = count_big(MIB, || frame::decompress(&f, None, 2 * MAX_BLOCK_SIZE));
+    let (r, n) = count_big(MIB, || {
+        frame::decompress(&f, None, 2 * MAX_BLOCK_SIZE_WITH_DICT)
+    });
     assert_eq!(r, Err(Error::LimitExceeded), "100 blocks, limit 2");
     assert_eq!(n, 0, "100 blocks, limit 2: allocations of 1 MiB or more");
 
     // Within the limit: a few bytes that claim a lot, and end.
     for claim in [1 << 30, 1 << 40, i64::MAX as u64, u64::MAX] {
         for checks in [false, true] {
-            let h = Header::new(MAX_BLOCK_SIZE, checks).size(claim);
+            let h = Header::new(MAX_BLOCK_SIZE_WITH_DICT, checks).size(claim);
             for f in [h.bytes(), model::write(&h, &rs[..1])] {
                 let (r, n) = count_big(MIB, || frame::decompress(&f, None, usize::MAX));
                 // More than any allocation can hold may be refused for that.
@@ -702,7 +759,6 @@ fn a_claimed_size_reserves_at_most_what_the_input_can_hold() {
 }
 
 /// The most heap that `f` held at any time, above what was held before.
-#[cfg(feature = "frame")]
 fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let base = live();
     PEAK.with(|p| p.set(base));
@@ -763,9 +819,12 @@ fn streams_use_the_memory_that_they_announce() {
     use simdlz::frame::{Decoder, Encoder, FrameOptions};
     let t = train64k();
     let (ed, dict) = (EncoderDict::new(&t).unwrap(), Dict::new(&t).unwrap());
-    for bs in [256, 1024, 2048, 4096, 16_384, 65_536] {
+    for bs in [256, 1024, 2048, 4096, 16_384, 65_536, 1 << 18, 1 << 20] {
         let o = FrameOptions::new().block_size(bs).unwrap();
         for with_dict in [false, true] {
+            if with_dict && bs > 65_536 {
+                continue;
+            }
             let dict_len = if with_dict { t.len() } else { 0 };
             let (em, dm) = (Encoder::max_memory(bs, dict_len), Decoder::max_memory(bs));
             println!("blocks of {bs}, dictionary {with_dict}: encoder {em}, decoder {dm}");
@@ -777,7 +836,7 @@ fn streams_use_the_memory_that_they_announce() {
                         let mut d = Decoder::new();
                         let e = if with_dict {
                             d.set_dict(&dict).unwrap();
-                            Encoder::with_dict(&o, &ed)
+                            Encoder::with_dict(&o, &ed).unwrap()
                         } else {
                             Encoder::new(&o)
                         };
@@ -788,10 +847,15 @@ fn streams_use_the_memory_that_they_announce() {
                     let (_, most) = peak(|| stream_through(&mut e, &mut d, &src, blocks, 777));
                     assert!(most <= em + dm, "{ctx}: {most} B, announced {}", em + dm);
                     assert_eq!(e.memory_bytes() + d.memory_bytes(), most, "{ctx}");
+                    // Not used here with a dictionary: a table and a log for blocks of up to 1 KiB.
+                    let more = if with_dict { 20 * 1024 } else { 0 };
                     // Blocks that fit in the caller's output need less.
                     if bs >= 2048 {
                         let short = em - e.memory_bytes();
-                        assert!(short < 16, "{ctx}: encoder {short} B less");
+                        assert!(
+                            (more..more + 16).contains(&short),
+                            "{ctx}: encoder {short} B less"
+                        );
                         let short = dm - d.memory_bytes();
                         assert!(
                             kind != "random" || short < 16,
@@ -800,16 +864,303 @@ fn streams_use_the_memory_that_they_announce() {
                     }
                     e.reset();
                     d.reset();
+                    let little = &src[..bs.min(1000)];
+                    let (_, most) = peak(|| stream_through(&mut e, &mut d, little, 1, 777));
+                    let held = e.memory_bytes();
+                    assert!(held + d.memory_bytes() <= em + dm, "{ctx}: {most} B more");
+                    assert!(
+                        bs < 2048 || em - held < 16,
+                        "{ctx}: a short block, {held} B"
+                    );
+                    e.reset();
+                    d.reset();
                     let (_, n) = count(|| stream_through(&mut e, &mut d, &src, 3, 1001));
                     assert_eq!(n, 0, "{ctx}: allocations for another frame");
                 }
             }
         }
     }
+    // As documented.
+    for (bs, dict_len, bytes) in [
+        (256, 0, 2717),
+        (4096, 0, 17_981),
+        (65_536, 0, 172_093),
+        (1 << 18, 0, 237_629),
+        (1 << 20, 0, 237_629),
+        (4096, 65_535, 46_653),
+        (65_536, 65_535, 208_957),
+    ] {
+        assert_eq!(Encoder::max_memory(bs, dict_len), bytes);
+    }
+    for (bs, bytes) in [
+        (4096, 8428),
+        (65_536, 131_308),
+        (1 << 18, 196_844),
+        (1 << 20, 196_844),
+    ] {
+        assert_eq!(Decoder::max_memory(bs), bytes);
+    }
     // Over the largest sizes nothing changes.
-    let most = Encoder::max_memory(65_536, 65_535);
+    let most = Encoder::max_memory(1 << 20, 65_535);
     assert_eq!(Encoder::max_memory(usize::MAX, usize::MAX), most);
-    assert_eq!(Decoder::max_memory(usize::MAX), Decoder::max_memory(65_536));
+    assert_eq!(
+        Decoder::max_memory(usize::MAX),
+        Decoder::max_memory(1 << 20)
+    );
+}
+
+/// A `Reader` asks for some bytes behind a record. That needs no more than it announces, also behind the longest
+/// record there is, if a trailer follows.
+#[cfg(feature = "frame")]
+#[test]
+fn a_reader_with_a_trailer_stays_within_the_announced_memory() {
+    use simdlz::frame::{self, Decoder, FrameOptions, Reader};
+    use std::io::Read;
+    for bs in [256, 4096, 65_536, 1 << 18, 1 << 20] {
+        for parts in [1, 2] {
+            for index in [false, true] {
+                let src = gen("random", 7, parts * bs.min(65_536));
+                let o = FrameOptions::new().block_size(bs).unwrap().index(index);
+                let f = frame::compress(&src, None, &o).unwrap();
+                let mut buf = [0; 100];
+                let (n, most) = peak(|| {
+                    let mut r = Reader::new(&f[..]);
+                    let mut all = 0;
+                    loop {
+                        match r.read(&mut buf).unwrap() {
+                            0 => return all,
+                            n => all += n,
+                        }
+                    }
+                });
+                assert_eq!(n, src.len());
+                let max = Decoder::max_memory(bs);
+                let ctx = format!("{parts} parts, blocks of {bs}, index {index}");
+                assert!(most <= max, "{ctx}: {most} B, announced {max}");
+            }
+        }
+    }
+}
+
+/// Content of a few bytes does not need the memory for a long block. When more comes, the memory grows, and what
+/// is there stays, also what was flushed. The old and the new memory are never there at once.
+#[cfg(feature = "frame")]
+#[test]
+fn a_short_first_piece_takes_little_memory() {
+    use simdlz::frame::{self, Encoder, FrameOptions, Status};
+    let src = gen("text", 7, 200_000);
+    let noise = gen("random", 7, 65_536);
+    let mut out = vec![0; 300_000];
+    for bs in [256, 8192, 65_536, 1 << 20] {
+        let o = FrameOptions::new().block_size(bs).unwrap();
+        for first in [7, 3000, 4096, 4097] {
+            // With a frame before it that leaves all other memory in use.
+            for before in [false, true] {
+                let ctx = format!("{first} B, blocks of {bs}, {before}");
+                let (n, most) = peak(|| {
+                    let mut e = Encoder::new(&o);
+                    if before {
+                        // Not to `out`, so that the encoder needs memory for it.
+                        let p = e.encode(&noise[..bs.min(65_536)], &mut []).unwrap();
+                        assert_eq!(p.status, Status::NeedOutput, "{ctx}");
+                        e.reset();
+                    }
+                    let held = e.memory_bytes();
+                    let mut n = 0;
+                    let mut put = |e: &mut Encoder, part: &[u8], flush| {
+                        let p = e.encode(part, &mut out[n..]).unwrap();
+                        assert_eq!(p.status, Status::NeedInput);
+                        n += p.written;
+                        if flush {
+                            n += e.flush(&mut out[n..]).unwrap().written;
+                        }
+                        n
+                    };
+                    put(&mut e, &src[..first], false);
+                    if first <= 4096 && bs > 4096 {
+                        let more = e.memory_bytes() - held;
+                        assert!(more <= 4096, "{ctx}: {more} B");
+                    }
+                    put(&mut e, &[], true);
+                    let mut at = first;
+                    for (i, len) in [1, 500, 1000, 3000, 9000, 70_000].into_iter().enumerate() {
+                        put(&mut e, &src[at..at + len], i % 2 == 0);
+                        at += len;
+                    }
+                    let n = put(&mut e, &src[at..], false);
+                    n + e.finish(&mut out[n..]).unwrap().written
+                });
+                let max = Encoder::max_memory(bs, 0);
+                assert!(most <= max, "{ctx}: {most} B, announced {max}");
+                let back = frame::decompress(&out[..n], None, src.len()).unwrap();
+                assert!(back == src, "{ctx}");
+            }
+        }
+    }
+}
+
+/// The index of a stream takes `INDEX_MEMORY` more, for any length of content, also while it is written.
+/// `compress` allocates its output once, and the table.
+#[cfg(feature = "frame")]
+#[test]
+fn an_index_uses_the_memory_that_it_announces() {
+    use simdlz::frame::{self, Encoder, FrameOptions, Status};
+    let mut out = vec![0; 40_000];
+    for (bs, blocks) in [(256, 2), (256, 100_000), (65_536, 6000), (1 << 20, 40)] {
+        let o = FrameOptions::new().block_size(bs).unwrap().index(true);
+        let src = vec![7; bs];
+        for room in [100, 40_000] {
+            let mut e = Encoder::new(&o);
+            let mut write = |e: &mut Encoder, blocks: usize| {
+                let mut size = 0;
+                for _ in 0..blocks {
+                    let mut part = &src[..];
+                    loop {
+                        let p = e.encode(part, &mut out[..room]).unwrap();
+                        part = &part[p.read..];
+                        size += p.written;
+                        if p.status == Status::NeedInput {
+                            break;
+                        }
+                    }
+                }
+                loop {
+                    let p = e.finish(&mut out[..room]).unwrap();
+                    size += p.written;
+                    if p.status == Status::Done {
+                        return size;
+                    }
+                }
+            };
+            let (_, most) = peak(|| write(&mut e, blocks));
+            let max = Encoder::max_memory(bs, 0) + Encoder::INDEX_MEMORY;
+            let ctx = format!("{blocks} blocks of {bs}, room for {room}: {most} B");
+            assert!(most <= max, "{ctx}, announced {max}");
+            assert_eq!(e.memory_bytes(), most, "{ctx}");
+            e.reset();
+            let (_, n) = count(|| write(&mut e, 3));
+            assert_eq!(n, 0, "{ctx}: allocations for another frame");
+        }
+    }
+    let src = gen("random", 1, 1 << 20);
+    let o = FrameOptions::new().index(true);
+    let (f, n) = count_big(1 << 20, || frame::compress(&src, None, &o).unwrap());
+    assert_eq!(n, 1, "allocations of 1 MiB or more");
+    drop(f);
+}
+
+/// What `Seekable` and `Cursor` say about their memory, and what they need while opening.
+#[cfg(feature = "frame")]
+#[test]
+fn reading_at_any_position_uses_the_memory_that_it_announces() {
+    use simdlz::frame::{self, FrameOptions, ReadAt, SeekOptions, Seekable};
+    use std::io;
+    struct NotInMemory<'a>(&'a [u8]);
+    impl ReadAt for NotInMemory<'_> {
+        fn size(&self) -> io::Result<u64> {
+            self.0.size()
+        }
+        fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
+            self.0.read_at(buf, at)
+        }
+    }
+    let src = gen("random", 5, 3 << 20);
+    for bs in [256, 4096, 65_536, 1 << 20] {
+        // Two parts of a block, and one record.
+        let (held, record) = (bs.min(2 * 65_536), bs.min(65_536));
+        let o = FrameOptions::new().block_size(bs).unwrap().index(true);
+        let one = frame::compress(&src, None, &o).unwrap();
+        let many = frame::compress(&src[..300], None, &o).unwrap().repeat(9000);
+        for (f, frames) in [(&one, 1), (&many, 9000)] {
+            for max_points in [16, 10_000, 1 << 18] {
+                let so = SeekOptions::new().max_points(max_points);
+                for scan in [false, true] {
+                    let ctx = format!("blocks of {bs}, {frames} frames, {max_points}, scan {scan}");
+                    let (s, most) = peak(|| match scan {
+                        false => Seekable::open(NotInMemory(f), &so),
+                        true => Seekable::scan(NotInMemory(f), &so),
+                    });
+                    // One window, and the points of one index.
+                    let bound = |points: usize| 3 * (24 * points + 64 * frames) + 40_000;
+                    let Ok(s) = s else {
+                        assert!(frames > max_points / 2, "{ctx}");
+                        assert!(most <= bound(max_points) + 1000, "{ctx}: {most} B");
+                        continue;
+                    };
+                    let blocks = s.content_len() as usize / bs + frames;
+                    let points = if scan {
+                        blocks
+                    } else {
+                        blocks.min(48) + frames
+                    };
+                    let max = bound(points.min(max_points)) + 1000;
+                    assert!(most <= max, "{ctx}: {most} B, expected {max}");
+                    assert!(s.memory_bytes() <= max, "{ctx}");
+
+                    let mut buf = vec![0; 100_000];
+                    let (c, most) = peak(|| {
+                        let mut c = s.cursor();
+                        for i in 0..200 {
+                            let at = i * 7919 * 131 % s.content_len();
+                            c.read_at(&mut buf[..100], at).unwrap();
+                            c.read_at(&mut buf, at).unwrap();
+                        }
+                        c
+                    });
+                    assert_eq!(c.memory_bytes(), most, "{ctx}");
+                    let max = (held + 224) + (record + 13).max(32 * 1024);
+                    assert!(most <= max, "{ctx}: {most} B in a cursor, expected {max}");
+                }
+            }
+        }
+        // In memory, only the block, or two parts of it.
+        let s = Seekable::open(&one[..], &SeekOptions::new()).unwrap();
+        let (_, most) = peak(|| s.cursor().read_at(&mut [0; 10], 100).unwrap());
+        assert!(most <= held + 224, "{most} B");
+    }
+}
+
+/// An index that claims many points or a long frame costs no more than the bytes that are there.
+#[cfg(feature = "frame")]
+#[test]
+fn opening_allocates_nothing_for_claims() {
+    use common::frame::{self as model, Header, Index, Record, TRAILER};
+    use simdlz::frame::{SeekOptions, Seekable};
+    let h = Header::new(256, true).flag(TRAILER);
+    let f = model::write(&h, &[Record::last(vec![7; 9], 9)]);
+    let last = u32::from_le_bytes(f[f.len() - 4..].try_into().unwrap());
+    for (content, stored, others) in [
+        (u64::MAX, f.len() as u64, 0),
+        (1 << 40, f.len() as u64, 0),
+        (9, u64::MAX, 0),
+        (9, u64::MAX - 100, 200),
+        (9, f.len() as u64, u64::MAX),
+        (9, 0, f.len() as u64),
+    ] {
+        let index = Index {
+            points: vec![],
+            content,
+            stored,
+            others,
+        };
+        let f = [&f[..], &index.trailer(&h, 8, last)].concat();
+        let (r, most) = peak(|| Seekable::open(&f[..], &SeekOptions::new()));
+        assert!(most < 1000, "{content}, {stored}, {others}: {most} B");
+        if let Ok(s) = r {
+            // Only a wrong length of the content cannot be seen so far.
+            assert_eq!((s.content_len(), stored), (content, f.len() as u64 - 52));
+            let mut one = [0];
+            assert!(s.cursor().read_at(&mut one, 0).is_err());
+        }
+    }
+    // The footer claims 65,536 points, and as many bytes as the file has.
+    let mut f = vec![0; 1 << 20];
+    let at = f.len() - 40;
+    f[at..at + 4].copy_from_slice(&(65_536u32).to_le_bytes());
+    f[at + 28..at + 32].copy_from_slice(&(1u32 << 19).to_le_bytes());
+    f[at + 36..].copy_from_slice(b"SDLX");
+    let (r, most) = peak(|| Seekable::open(&f[..], &SeekOptions::new()).is_err());
+    assert!(r && most < 1000, "{most} B");
 }
 
 /// The same bound for streams whose blocks grow slowly, through flushes, and for the wrappers, whose
@@ -828,15 +1179,18 @@ fn growing_blocks_stay_within_the_announced_memory() {
     }
     let t = train64k();
     let (ed, dict) = (EncoderDict::new(&t).unwrap(), Dict::new(&t).unwrap());
-    for bs in [4096, 65_536] {
+    for bs in [256, 1024, 4096, 65_536, 1 << 18] {
         let src = gen("mixed", 5, bs);
         for with_dict in [false, true] {
+            if with_dict && bs > 65_536 {
+                continue;
+            }
             let o = FrameOptions::new().block_size(bs).unwrap();
             let mut file = Vec::with_capacity(20 * bs);
             let mut e = Encoder::new(&o);
             let mut d = Decoder::new();
             if with_dict {
-                e = Encoder::with_dict(&o, &ed);
+                e = Encoder::with_dict(&o, &ed).unwrap();
                 d.set_dict(&dict).unwrap();
             }
             let (_, most) = peak(|| {
@@ -868,6 +1222,121 @@ fn growing_blocks_stay_within_the_announced_memory() {
     }
 }
 
+/// Data of an application takes no more memory than its limits, for writing and for reading, and none if
+/// nobody uses it.
+#[cfg(feature = "frame")]
+#[test]
+fn user_data_uses_the_memory_that_it_announces() {
+    use simdlz::frame::{Decoder, Encoder, FrameOptions, SeekOptions, Seekable, Status, UserData};
+    let bs = 4096;
+    let (tag, limit) = (0x1_0000, 100_000);
+    let mut out = vec![0; 300_000];
+    for (entries, len) in [(1, 99_984), (700, 100), (5000, 0)] {
+        let o = FrameOptions::new().block_size(bs).unwrap();
+        let o = o.user_data(limit);
+        let data = vec![7; len];
+        let mut e = Encoder::new(&o);
+        let (n, most) = peak(|| {
+            for _ in 0..entries {
+                e.add_user_data(tag, &data).unwrap();
+            }
+            let p = e.finish(&mut out).unwrap();
+            assert_eq!(p.status, Status::Done);
+            p.written
+        });
+        let max = Encoder::max_memory(bs, 0) + limit;
+        assert!(most <= max, "{entries} of {len}: {most} B, announced {max}");
+        assert_eq!(e.memory_bytes(), most);
+        let read = |d: &mut Decoder| {
+            let mut buf = [0; 100];
+            for part in out[..n].chunks(1000) {
+                let mut part = part;
+                while !part.is_empty() {
+                    part = &part[d.decode(part, &mut buf).unwrap().read..];
+                }
+            }
+        };
+        let mut d = Decoder::new();
+        let (_, most) = peak(|| read(&mut d));
+        assert!(most <= 32, "{most} B for data that is skipped");
+        let room = entries * (len + 132);
+        let mut d = Decoder::new();
+        let (_, most) = peak(|| {
+            d.keep_user_data(&[tag], room);
+            read(&mut d);
+        });
+        // A few bytes for the first entry and the list of tags.
+        assert!(
+            most <= room + 200,
+            "{entries} of {len}: {most} B, announced {room}"
+        );
+        assert!(d.memory_bytes() <= most);
+        let taken = std::iter::from_fn(|| d.take_user_data()).count();
+        assert_eq!(taken, entries);
+        let s = Seekable::scan(&out[..n], &SeekOptions::new()).unwrap();
+        let (got, most) = peak(|| s.user_data(tag, room).unwrap());
+        assert_eq!(got.len(), entries);
+        // The list grows to twice its size, with the old one still there.
+        let list = 3 * entries * size_of::<UserData>();
+        assert!(
+            most <= entries * (len + 4) + list + 200,
+            "{entries} of {len}: {most} B"
+        );
+    }
+}
+
+/// To go on after damage takes no more memory than reading.
+#[cfg(feature = "frame")]
+#[test]
+fn going_on_after_damage_needs_no_memory_of_its_own() {
+    use simdlz::frame::{FrameOptions, ReadAt, SeekOptions, Seekable};
+    use std::io::{self, Read};
+    struct Far<'a>(&'a [u8]);
+    impl ReadAt for Far<'_> {
+        fn size(&self) -> io::Result<u64> {
+            self.0.size()
+        }
+        fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
+            self.0.read_at(buf, at)
+        }
+    }
+    fn check<S: ReadAt>(source: S, max: usize, damaged: usize) {
+        let s = Seekable::open(source, &SeekOptions::new()).unwrap();
+        let (mut c, mut buf) = (s.cursor(), vec![0; 1000]);
+        let (gaps, most) = peak(|| {
+            let mut gaps = 0;
+            loop {
+                match c.read(&mut buf) {
+                    Ok(0) => return gaps,
+                    Ok(_) => {}
+                    Err(_) => gaps += c.skip_damage().unwrap().is_some() as usize,
+                }
+            }
+        });
+        assert!(
+            // The error values take a few bytes too.
+            gaps >= damaged && most <= max + 200,
+            "{gaps} gaps, {most} B, expected {max}"
+        );
+        assert_eq!(c.memory_bytes(), max);
+    }
+    for bs in [256, 65_536, 1 << 20] {
+        let (held, record) = (bs.min(2 * 65_536), bs.min(65_536));
+        let src = gen("random", 6, 3 << 20);
+        let o = FrameOptions::new().block_size(bs).unwrap().index(true);
+        let mut f = simdlz::frame::compress(&src, None, &o).unwrap();
+        let n = f.len();
+        for at in 1..10 {
+            f[at * n / 10..][..(at * bs / 3).min(200_000)].fill(4);
+        }
+        // Damage costs the rest of its block, and of the largest ones there are only three.
+        let damaged = if bs > 65_536 { 2 } else { 8 };
+        check(&f[..], held + 224, damaged);
+        let far = held + 224 + (record + 13).max(32 * 1024);
+        check(Far(&f), far, damaged);
+    }
+}
+
 /// A frame with larger blocks than the caller allows is refused at its header, with no memory.
 #[cfg(feature = "frame")]
 #[test]
@@ -882,10 +1351,15 @@ fn larger_blocks_than_allowed_allocate_nothing() {
         (4096, 4096, true),
         (8192, 4096, false),
         (256, 0, false),
+        (1 << 20, 65_536, false),
+        (1 << 20, 1 << 20, true),
     ] {
         let o = FrameOptions::new().block_size(bs).unwrap();
         // It is the limit that decides, also if a dictionary is missing.
         for dict in [None, Some(&ed)] {
+            if dict.is_some() && bs > 65_536 {
+                continue;
+            }
             let f = frame::compress(b"content", dict, &o).unwrap();
             let mut d = Decoder::new();
             d.set_max_block_size(max);
@@ -911,7 +1385,7 @@ fn streams_do_not_allocate_what_a_frame_only_claims() {
     use common::frame::{self as model, Header, Record, LAST, TRAILER};
     use simdlz::frame::{Decoder, Reader, Status};
     use std::io::Read;
-    let h = Header::new(MAX_BLOCK_SIZE, true);
+    let h = Header::new(MAX_BLOCK_SIZE_WITH_DICT, true);
     let trailer = |n| {
         let h = Header::new(256, true).flag(TRAILER);
         let end = model::write(&h, &[Record::end()]);
@@ -938,4 +1412,98 @@ fn streams_do_not_allocate_what_a_frame_only_claims() {
         assert_eq!(e, std::io::ErrorKind::UnexpectedEof, "case {i}");
         assert!(most <= bound + 100, "case {i}: {most} B in the reader");
     }
+}
+
+/// With `recommended_output_size` for each block, an encoder allocates no memory for output: for the first
+/// record with the longest header, for later ones, for those that `flush` writes, and for an index and data
+/// of the application. With one byte less, the longest first record needs a buffer, of exactly this size.
+#[cfg(feature = "frame")]
+#[test]
+fn the_recommended_output_size_needs_no_output_buffer() {
+    use simdlz::frame::{Encoder, FrameOptions, Status};
+    let ed = EncoderDict::new(&train64k()[..5000]).unwrap();
+    let mut out = vec![0; 1 << 20];
+    // Everything that the encoder allocates, and the frame. `call` is how much content each call gets, and
+    // `room` how much output for each block of it. `flush`: after each call.
+    let mut write = |bs: usize, dict, flush, src: &[u8], size: bool, call, room: usize| {
+        let o = FrameOptions::new().block_size(bs).unwrap().index(true);
+        let o = o.user_data(3000);
+        let mut frame = Vec::with_capacity(1 << 20);
+        let (e, most) = peak(|| {
+            let mut e = if dict {
+                Encoder::with_dict(&o, &ed).unwrap()
+            } else {
+                Encoder::new(&o)
+            };
+            e.set_content_size(size.then_some(src.len() as u64))
+                .unwrap();
+            for mut part in src.chunks(call) {
+                loop {
+                    let room = room.saturating_mul(part.len().div_ceil(bs).max(1));
+                    let p = e.encode(part, &mut out[..room.min(1 << 20)]).unwrap();
+                    frame.extend_from_slice(&out[..p.written]);
+                    part = &part[p.read..];
+                    if p.status == Status::NeedInput {
+                        break;
+                    }
+                }
+                if flush {
+                    loop {
+                        let p = e.flush(&mut out[..room.min(1 << 20)]).unwrap();
+                        frame.extend_from_slice(&out[..p.written]);
+                        if p.status == Status::NeedInput {
+                            break;
+                        }
+                    }
+                }
+            }
+            e.add_user_data(0, &[7; 2900]).unwrap();
+            loop {
+                let p = e.finish(&mut out[..room.min(1 << 20)]).unwrap();
+                frame.extend_from_slice(&out[..p.written]);
+                if p.status == Status::Done {
+                    return e;
+                }
+            }
+        });
+        assert_eq!(e.memory_bytes(), most);
+        (most, frame)
+    };
+    for bs in [256, 4096, 65_536] {
+        let room = Encoder::recommended_output_size(bs);
+        let src = gen("random", 5, 5 * bs + 10);
+        for (dict, flush) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (n, size, call) in [
+                (bs, true, bs),
+                (bs, false, bs),
+                (5 * bs, true, bs),
+                (5 * bs + 10, false, bs),
+                (5 * bs + 10, false, bs - 1),
+                (5 * bs + 10, true, 3 * bs - 1),
+                (0, false, bs),
+            ] {
+                let ctx = format!("{n} bytes, blocks of {bs}, {call} at a time");
+                let ctx = format!("{ctx}, dictionary {dict}, flush {flush}");
+                let (least, want) = write(bs, dict, flush, &src[..n], size, call, usize::MAX);
+                let (most, frame) = write(bs, dict, flush, &src[..n], size, call, room);
+                assert_eq!(most, least, "{ctx}");
+                assert!(frame == want, "{ctx}");
+            }
+            // The header has a size, and with a dictionary its identifier, which takes 4 bytes.
+            let less = room - 1 - if dict { 0 } else { 4 };
+            // The record from `flush` is not the last one, so its head is shorter and needs less room.
+            let less = if flush { bs } else { less };
+            let (least, want) = write(bs, dict, flush, &src[..bs], true, bs, room);
+            let (most, frame) = write(bs, dict, flush, &src[..bs], true, bs, less);
+            let ctx = format!("blocks of {bs}, dictionary {dict}, flush {flush}");
+            if flush {
+                assert!(most > least, "{ctx}");
+            } else {
+                assert_eq!(most, least + less + 1, "{ctx}");
+            }
+            assert!(frame == want);
+        }
+    }
+    let most = Encoder::recommended_output_size(65_536);
+    assert_eq!(Encoder::recommended_output_size(usize::MAX), most);
 }

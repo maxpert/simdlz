@@ -12,11 +12,13 @@
 
 mod common;
 
-use common::api::{isas, merr, mutate, seeds};
-use common::format::{lits, model_decode, op, plan, rep, Parts, NARROW_MAX};
+use common::api::{isas, mutate, seeds};
+use common::format::{
+    lits, model_decode, one, op, plan, rep, split_parts, MErr, Parts, NARROW_MAX, PART,
+};
 use common::guarded::{Edge, Guarded, EDGES};
 use common::hostile::overrun;
-use common::inputs::{random, Rng};
+use common::inputs::{gen, random, Rng};
 use common::vectors::random_block;
 use simdlz::{
     compressed_buffer_len, decompressed_buffer_len, max_compressed_len, Compressor, Decompressor,
@@ -56,9 +58,11 @@ impl All {
             let b = Guarded::new(block, edge);
             for (isa, plain, dd, multi) in &mut self.0 {
                 let ctx = format!("{ctx}, {isa:?}, {edge:?}");
-                assert_eq!(dd.decompress_block_ref(&b, n), want, "{ctx}");
-                let got = multi.decompress_block_ref(&b, n, &self.1);
-                assert_eq!(got, want, "{ctx}, multi");
+                if n <= PART {
+                    assert_eq!(dd.decompress_block_ref(&b, n), want, "{ctx}");
+                    let got = multi.decompress_block_ref(&b, n, &self.1);
+                    assert_eq!(got, want, "{ctx}, multi");
+                }
                 if !self.1.as_bytes().is_empty() {
                     continue;
                 }
@@ -133,8 +137,8 @@ fn fewer_narrow_offsets_than_ops() {
     }
 }
 
-/// Matches that start at every distance from the end of the dictionary, or at its first byte. Some run
-/// on into the output. A [`MultiDictDecompressor`] reads the dictionary where it is, in an allocation
+/// Matches that start at every distance from the end of the dictionary, or at its first byte. Some end
+/// with it. A [`MultiDictDecompressor`] reads the dictionary where it is, in an allocation
 /// of exactly its length.
 #[test]
 fn matches_at_both_ends_of_the_dictionary() {
@@ -150,18 +154,18 @@ fn matches_at_both_ends_of_the_dictionary() {
         starts.push(len);
         starts.retain(|&s| s <= len && 51 + s <= 65_535);
         for before in starts {
-            for m in [5, 17, 32] {
+            for m in [5, 17, 32, 33, 64, 100, before] {
+                if m > before || m < 5 || before > 288 && m == before {
+                    continue;
+                }
                 for tail in if few {
                     vec![0, 200]
                 } else {
                     vec![0, 20, 50, 200]
                 } {
-                    let ops = [
-                        lits(&random(1, 48)),
-                        op(b"abc", 51 + before, m),
-                        op(b"", 32, 32),
-                        op(b"", 33, 32),
-                    ];
+                    let mut ops = vec![lits(&random(1, 48))];
+                    ops.extend(one(b"abc", 51 + before, m));
+                    ops.extend([op(b"", 32, 32), op(b"", 33, 32)]);
                     let (p, out) = plan(&dictionary, &ops, &random(2, tail), false);
                     let ctx = format!("dictionary of {len}, {before} before its end, {m}, {tail}");
                     all.check(&p.assemble(), out.len(), Ok(&out), &ctx);
@@ -191,10 +195,15 @@ fn random_blocks() {
         };
         let ctx = format!("seed {seed}; replay with SIMDLZ_SEED={seed}");
         // The model may name another error where a block breaks more than one rule.
-        let model = model_decode(&block, dict, n).map_err(merr);
+        let model = model_decode(&block, dict, n);
+        // These contexts give the same bytes for a match over the end of the dictionary, too.
+        let crossing = model == Err(MErr::Crossing);
         let mut d = DictDecompressor::new(&Dict::new(dict).unwrap());
         let first = d.decompress_block_ref(&block, n).map(<[u8]>::to_vec);
-        assert_eq!(first.as_ref().ok(), model.as_ref().ok(), "{ctx}");
+        assert!(
+            crossing || first.as_ref().ok() == model.as_ref().ok(),
+            "{ctx}"
+        );
         let want = first.as_ref().map(|v| &v[..]).map_err(|e| *e);
         contexts[with].check(&block, n, want, &ctx);
     }
@@ -257,6 +266,59 @@ fn compress_a_match_at_the_end_of_the_input() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Blocks of more than one part, whose last part is short or ends with its last match, from an input and
+/// into destinations that end where they must: also the ones without room for the block, or for the
+/// length of a part.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn long_blocks() {
+    let mut all = All::new(&[]);
+    for (n, end) in [
+        (1, 0),
+        (2, 0),
+        (15, 0),
+        (300, 0),
+        (300, 40),
+        (5000, 200),
+        (PART, 9),
+    ] {
+        // The first part has matches or is raw.
+        for kind in ["json", "random"] {
+            let mut data = gen(kind, 3, PART + n - end);
+            data.extend_from_within(PART - 70..PART - 70 + end);
+            let (mut first, len) = (None, data.len());
+            for &edge in EDGES {
+                let src = Guarded::new(&data, edge);
+                for isa in levels() {
+                    let ctx = format!("{kind}, last part of {n}, {isa:?}, {edge:?}");
+                    let mut c = Compressor::with_isa(isa).unwrap();
+                    for cap in [max_compressed_len(len), compressed_buffer_len(len)] {
+                        let mut dst = Guarded::new(&vec![0; cap], Edge::Behind);
+                        let k = c.compress_block_into(&src, None, &mut dst).unwrap();
+                        let block = first.get_or_insert_with(|| dst[..k].to_vec());
+                        assert!(block[..] == dst[..k], "{ctx}: another block");
+                    }
+                    let block = first.as_ref().unwrap();
+                    let k = block.len();
+                    let mut dst = Guarded::new(&vec![0; k], Edge::Behind);
+                    assert_eq!(c.compress_block_into(&src, None, &mut dst), Ok(k), "{ctx}");
+                    assert!(block[..] == dst[..], "{ctx}: another block");
+                    let head = split_parts(block, len).unwrap()[0].0.len() + 3;
+                    for cap in [0, 2, 3, head - 1, head, head + 2, head + 3, k - 1] {
+                        let mut dst = Guarded::new(&vec![0; cap], Edge::Behind);
+                        let r = c.compress_block_into(&src, None, &mut dst);
+                        assert_eq!(r, Err(Error::OutputTooSmall), "{ctx}, {cap} of {k}");
+                    }
+                }
+            }
+            let block = first.unwrap();
+            let got = model_decode(&block, &[], len);
+            assert!(got.as_ref() == Ok(&data), "{kind}, {n}");
+            all.check(&block, len, Ok(&data), &format!("{kind}, last part of {n}"));
         }
     }
 }

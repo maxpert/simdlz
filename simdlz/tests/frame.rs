@@ -1,4 +1,4 @@
-//! Frame v2 (FORMAT.md §2, feature `frame`): the one-shot functions against the reference reader
+//! Frame v3 (FORMAT.md §2, feature `frame`): the one-shot functions against the reference reader
 //! and writer of `common/frame.rs`, one invalid frame per rule, damage of all kinds, and the golden
 //! set F1. What the functions allocate is in `memory.rs`.
 //!
@@ -8,15 +8,16 @@
 
 mod common;
 
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use common::api::{class, mutate, seeds};
-use common::format::{lits, op, plan, rep};
-use common::frame::{self as model, Header, Record, LAST, SHORT, TOTAL, TRAILER};
+use common::format::{lits, op, plan};
+use common::frame::{self as model, Header, Record, LAST, MORE, SHORT, TOTAL, TRAILER};
 use common::golden::{self, xxh3};
 use common::inputs::{gen, Rng};
 use common::vectors::random_block;
-use simdlz::frame::{self, FrameOptions};
+use simdlz::frame::{self, Encoder, FrameOptions, ParCompress, ThreadedWriter, Writer};
 use simdlz::{Compressor, Dict, EncoderDict, Error};
 
 // ------------------------------------------------------------------ helpers
@@ -113,48 +114,50 @@ fn expect(f: &[u8], dict: Option<&D>, max: usize, want: Result<&[u8], &str>, ctx
 
 // ------------------------------------------------------------------ valid frames
 
-fn from_hex(s: &str) -> Vec<u8> {
-    s.split_whitespace()
-        .map(|b| u8::from_str_radix(b, 16).unwrap())
-        .collect()
-}
-
-/// The three frames that FORMAT.md §2.7 spells out.
+/// The frames that FORMAT.md §2.7 spells out. The one with an index is also in `frame_seek`.
 #[test]
 fn the_examples_of_the_specification() {
-    let empty = from_hex("53 44 4C 5A 02 02 0C CA 00 00 02 FA D3 14 64");
-    assert_eq!(
-        frame::compress(&[], None, &opts(true, 4096)),
-        Ok(empty.clone())
-    );
-    expect(&empty, None, 0, Ok(&[]), "empty");
+    let examples = model::examples();
+    let [empty, two, own, index, joined] = &examples[..] else {
+        panic!("{} examples", examples.len());
+    };
+    let crate_writes = |parts: &[&[u8]], o: &FrameOptions, data: Option<&[u8]>| {
+        let mut w = Writer::new(Vec::new(), o);
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                w.flush().unwrap();
+            }
+            w.write_all(part).unwrap();
+        }
+        if let Some(data) = data {
+            w.add_user_data(0, data).unwrap();
+        }
+        w.finish().unwrap()
+    };
+    assert_eq!(&crate_writes(&[], &opts(true, 4096), None), empty);
+    expect(empty, None, 0, Ok(&[]), "empty");
 
     let content = [&b"abcdefgh".repeat(32)[..], b"123"].concat();
-    let mut ops = vec![op(b"abcdefgh", 8, 8), op(b"", 16, 16), op(b"", 32, 32)];
-    ops.extend(vec![rep(32, 32); 6]);
-    let (block, _) = plan(&[], &ops, &[], true);
-    let h = Header::new(256, true);
-    let rs = [
-        Record::full(block.assemble()),
-        Record::last(b"123".to_vec(), 3),
-    ];
-    let f = model::write(&h, &rs);
-    let want = from_hex(
-        "53 44 4C 5A 02 02 08 1F 18 00 00 09 80 61 62 63 64 65 66 67 68 00 02 \
-         10 80 00 95 0B 1B E6 E6 E6 E6 E6 E6 17 61 76 F0 03 00 02 02 00 31 32 33 21 5C 4B 8C",
-    );
-    assert_eq!(f, want);
-    expect(&f, None, 259, Ok(&content), "two records");
+    assert_eq!(&crate_writes(&[&content], &opts(true, 256), None), two);
+    expect(two, None, 259, Ok(&content), "two blocks");
+    expect(index, None, 259, Ok(&content), "an index");
 
-    let h = Header::new(256, true).flag(TRAILER);
-    let rs = [Record::short(b"abc".to_vec(), 3), Record::end()];
-    let f = [model::write(&h, &rs), model::trailer(&h, 0, b"hi")].concat();
-    let want = from_hex(
-        "53 44 4C 5A 02 0A 08 CC 03 00 04 02 00 61 62 63 2A 27 C5 E2 00 00 02 27 02 CF 5F \
-         00 00 00 00 02 00 00 00 8C EB 1D 7A 68 69",
+    let o = opts(true, 256).user_data(200);
+    assert_eq!(&crate_writes(&[b"abc", b""], &o, Some(b"hi")), own);
+    expect(own, None, 3, Ok(b"abc"), "a flush and a trailer");
+    let m = model::read_frame(own, 0, None, 3).unwrap();
+    let (tag, opaque) = m.trailers[0].clone();
+    assert_eq!(
+        model::own_data(m.h, tag, &own[opaque]),
+        Some(Ok(&b"hi"[..]))
     );
-    assert_eq!(f, want);
-    expect(&f, None, 3, Ok(b"abc"), "a flush and a trailer");
+
+    let lines = [
+        &b"The first message of this stream\n"[..],
+        b"The second message of this stream\n",
+    ];
+    assert_eq!(&crate_writes(&lines, &opts(true, 256), None), joined);
+    expect(joined, None, 67, Ok(&lines.concat()), "a joined record");
 }
 
 /// `compress` writes exactly the frame that §2.8 says: the content size only above one block, and
@@ -308,7 +311,7 @@ fn trailers_are_verified_and_skipped() {
         let with = |t: &[u8]| [&body, t].concat();
         for n in [0usize, 1, 5000] {
             // Private, reserved and free tags: none is known, so all are skipped.
-            for tag in [0, 1, 0xFFFF, 0x1_0000, u32::MAX] {
+            for tag in [0, 1, 0xFFFF, 0x1_0000, u32::MAX >> 1] {
                 let mut f = with(&model::trailer(&h, tag, &gen("random", 3, n)));
                 let ctx = format!("trailer {tag:#x} of {n} bytes, checks {checks}");
                 expect(&f, None, 600, Ok(&src), &ctx);
@@ -317,6 +320,22 @@ fn trailers_are_verified_and_skipped() {
                 expect(&f, None, 604, Ok(&[&src[..], b"next"].concat()), &ctx);
             }
         }
+        // Several: all but the last one say that another follows.
+        let (one, two) = (
+            model::trailer(&h, MORE, b"private"),
+            model::trailer(&h, MORE | 0x1_0000, b""),
+        );
+        let last = model::trailer(&h, 1, b"index");
+        let three = [&one[..], &two, &last].concat();
+        let mut f = with(&three);
+        let ctx = format!("three trailers, checks {checks}");
+        expect(&f, None, 600, Ok(&src), &ctx);
+        f.extend(stream(b"next", 256, checks, None));
+        expect(&f, None, 604, Ok(&[&src[..], b"next"].concat()), &ctx);
+        let cut = with(&three[..one.len() + two.len()]);
+        expect(&cut, None, 600, Err("Truncated"), "the last one is missing");
+        let f = with(&[&last[..], &one].concat());
+        expect(&f, None, 600, Err("BadMagic"), "one that was not announced");
         for i in 0..12 {
             let mut t = model::trailer(&h, 7, b"opaque");
             t[i] ^= 0x10;
@@ -424,7 +443,7 @@ fn one_reject_per_rule() {
         f[i] ^= 0x20;
         no(&f, "BadMagic", &format!("byte {i} of the magic"));
     }
-    for v in [0u8, 1, 3, 255] {
+    for v in [0u8, 1, 2, 4, 255] {
         let h = Header {
             version: v,
             ..h.clone()
@@ -440,7 +459,7 @@ fn one_reject_per_rule() {
     let mut f = good.clone();
     f[7] ^= 1;
     no(&f, "BadHeader", "header_check");
-    for log2 in [0u8, 7, 17, 255] {
+    for log2 in [0u8, 7, 21, 255] {
         let h = Header {
             block_log2: log2,
             ..h.clone()
@@ -450,6 +469,15 @@ fn one_reject_per_rule() {
             "BadHeader",
             &format!("block_log2 {log2}"),
         );
+    }
+    for log2 in [17, 20] {
+        let h = Header {
+            block_log2: log2,
+            ..h.clone().dict(&d.bytes)
+        };
+        let f = model::write(&h, &rs);
+        let ctx = "long blocks with a dictionary";
+        expect(&f, Some(&d), usize::MAX, Err("BadHeader"), ctx);
     }
     for bit in 4..8 {
         let h = h.clone().size(600).flag(1 << bit);
@@ -549,6 +577,49 @@ fn one_reject_per_rule() {
     let f = model::write(&big, &[Record::full(vec![7; 65_537])]);
     no(&f, "Corrupt", "total over 65,536");
 
+    // Records that go on in a block: `raw` is one that is stored as it is.
+    let raw = |n: usize| Record::short(vec![7; n], n);
+    let long = Header::new(1 << 20, true);
+    let part = || Record::full(vec![7; model::PART]);
+    let mut whole = vec![part()];
+    whole.extend((1..16).map(|_| part().joined()));
+    whole.push(raw(1).joined());
+    for (ctx, h, rs) in [
+        ("at the start", &h, vec![raw(9).joined(), Record::end()]),
+        ("behind a full block", &h, vec![raw(256), raw(1).joined()]),
+        ("past the block size", &h, vec![raw(200), raw(57).joined()]),
+        (
+            "a full one, past the block size",
+            &h,
+            vec![raw(1), Record::full(vec![7; 256]).joined()],
+        ),
+        ("an empty end", &h, vec![raw(9), Record::end().joined()]),
+        (
+            "over a multiple of 64 KiB",
+            &long,
+            vec![raw(9), part().joined()],
+        ),
+        (
+            "over the next multiple of 64 KiB",
+            &long,
+            vec![part(), raw(9).joined(), raw(65_528).joined()],
+        ),
+        ("behind 1 MiB", &long, whole),
+    ] {
+        no(&model::write(h, &rs), "Corrupt", ctx);
+    }
+    let with_dict = Header::new(256, true).dict(&d.bytes);
+    let f = model::write(&with_dict, &[raw(9), raw(9).joined(), Record::end()]);
+    expect(
+        &f,
+        Some(&d),
+        99,
+        Err("Corrupt"),
+        "going on with a dictionary",
+    );
+    let f = model::write(&h, &[raw(100), raw(156).joined(), raw(9), Record::end()]);
+    expect(&f, None, 265, Ok(&[7; 265]), "the longest that go on");
+
     // Content size.
     for (n, what) in [
         (599, "the last block passes it"),
@@ -637,7 +708,8 @@ fn samples(d: &D) -> Vec<(&'static str, Vec<u8>, Vec<u8>, bool)> {
     let h = Header::new(256, true).flag(TRAILER);
     let trailer = [
         model::write(&h, &records(&src, 256, None, true)),
-        model::trailer(&h, 0x1_0000, b"opaque"),
+        model::own_trailer(&h, MORE, b"private"),
+        model::own_trailer(&h, 0x1_0000, b"opaque"),
     ]
     .concat();
     let mut rs = records(&src[..256], 256, None, true);
@@ -716,7 +788,7 @@ fn every_flipped_bit_is_noticed() {
                 let lens = if stored { 5 } else { 3 };
                 (r.start + lens..r.end).contains(&i)
             });
-            if layout.opaque.contains(&i) {
+            if layout.trailers.iter().any(|t| t.1.contains(&i)) {
                 assert!(got.as_ref() == Ok(&content), "{ctx}: {}", brief(&got));
             } else if in_block {
                 assert_eq!(brief(&got), "Err(ChecksumMismatch)", "{ctx}");
@@ -870,7 +942,7 @@ fn random_frame(r: &mut Rng, d: &D) -> Vec<u8> {
         let i = r.below(rs.len() as u64) as usize;
         match r.below(6) {
             0 => h.flags ^= 1 << r.below(8),
-            1 => h.block_log2 = r.below(20) as u8,
+            1 => h.block_log2 = r.below(24) as u8,
             2 => h.content_size ^= 1 << r.below(64),
             3 => rs[i].word ^= 1 << r.below(24),
             4 => rs[i].raw_len = Some(r.range(1, 65_536)),
@@ -879,9 +951,14 @@ fn random_frame(r: &mut Rng, d: &D) -> Vec<u8> {
     }
     let mut f = model::write(&h, &rs);
     if h.flags & TRAILER != 0 {
-        let n = r.range(0, 20);
-        let tag = r.below(1 << 32) as u32 >> r.below(32);
-        f.extend(model::trailer(&h, tag, &gen("random", 1, n)));
+        loop {
+            let n = r.range(0, 20);
+            let tag = r.below(1 << 32) as u32 >> r.below(32);
+            f.extend(model::trailer(&h, tag, &gen("random", 1, n)));
+            if tag & MORE == 0 {
+                break;
+            }
+        }
     }
     f
 }
@@ -890,7 +967,7 @@ fn random_frame(r: &mut Rng, d: &D) -> Vec<u8> {
 
 #[test]
 fn frame_options_validate_block_size() {
-    for log2 in 8..=16 {
+    for log2 in 8..=20 {
         assert!(
             FrameOptions::new().block_size(1 << log2).is_ok(),
             "2^{log2}"
@@ -905,7 +982,7 @@ fn frame_options_validate_block_size() {
         3000,
         65_535,
         65_537,
-        131_072,
+        1 << 21,
         usize::MAX,
     ] {
         assert_eq!(
@@ -915,6 +992,54 @@ fn frame_options_validate_block_size() {
         );
     }
     let _ = FrameOptions::default();
+}
+
+/// The default block sizes, and the error for large blocks with a dictionary from everything that gets both.
+#[test]
+fn default_block_sizes_and_large_blocks_with_a_dictionary() {
+    let d = dict();
+    let src = gen("text", 1, 1000);
+    let o = FrameOptions::new();
+    let log2 = |f: &[u8]| {
+        assert_eq!(frame::decompress(f, Some(&d.dec), 1000).unwrap(), src);
+        f[6]
+    };
+    let into = |dict: Option<&EncoderDict>, o: &FrameOptions, threads| {
+        let mut out = vec![0; frame::max_frame_len(src.len(), o)];
+        let n = frame::compress_into(&src, dict, o, &mut out, threads)?;
+        Ok::<_, Error>(out[..n].to_vec())
+    };
+    let finish = |mut w: Writer<Vec<u8>>| {
+        w.write_all(&src).unwrap();
+        w.finish().unwrap()
+    };
+    let finish_threads = |mut w: ThreadedWriter<Vec<u8>>| {
+        w.write_all(&src).unwrap();
+        w.finish().unwrap()
+    };
+    let e = Some(&d.enc);
+    assert_eq!(log2(&frame::compress(&src, None, &o).unwrap()), 20);
+    assert_eq!(log2(&frame::compress(&src, e, &o).unwrap()), 16);
+    assert_eq!(log2(&into(None, &o, 2).unwrap()), 18);
+    assert_eq!(log2(&into(e, &o, 2).unwrap()), 16);
+    assert_eq!(log2(&finish(Writer::new(vec![], &o))), 20);
+    let w = Writer::with_dict(vec![], &o, &d.enc).unwrap();
+    assert_eq!(log2(&finish(w)), 16);
+    let w = ThreadedWriter::new(vec![], &o, 2);
+    assert_eq!(log2(&finish_threads(w)), 18);
+    let w = ThreadedWriter::with_dict(vec![], &o, &d.enc, 2).unwrap();
+    assert_eq!(log2(&finish_threads(w)), 16);
+
+    let o = o.block_size(1 << 17).unwrap();
+    let no = Some(Error::InvalidParams);
+    assert_eq!(frame::compress(&src, e, &o).err(), no);
+    assert_eq!(into(e, &o, 1).err(), no);
+    assert_eq!(into(e, &o, 2).err(), no);
+    assert_eq!(ParCompress::new(&src, e, &o, &mut [0; 2000], 2).err(), no);
+    assert_eq!(Encoder::with_dict(&o, &d.enc).err(), no);
+    assert_eq!(Writer::with_dict(vec![0; 0], &o, &d.enc).err(), no);
+    let w = ThreadedWriter::with_dict(vec![0; 0], &o, &d.enc, 2);
+    assert_eq!(w.err(), no);
 }
 
 /// Set F1: the crate still writes the recorded frames, and both readers read them.
@@ -950,5 +1075,6 @@ fn f1_golden_frames_encode_and_decode() {
             "{name}: frame bytes differ from the recorded ones"
         );
     }
-    assert_eq!(end, bin.len(), "frames.bin has bytes that no line names");
+    // The frames of F2 follow: see `frame_seek.rs`.
+    assert!(end < bin.len());
 }

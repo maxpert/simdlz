@@ -6,7 +6,7 @@ mod common;
 
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 
-use common::frame::{self as model, Header, Record, TRAILER};
+use common::frame::{self as model, Header, Record, JOINED, LAST, MORE, SHORT, TOTAL, TRAILER};
 use common::inputs::{gen, Rng};
 use common::stream::{decode_in_pieces, encode_in_pieces, Cuts};
 use simdlz::frame::{self, Decoder, Encoder, FrameOptions, Reader, Status, Writer};
@@ -46,6 +46,9 @@ fn expected(
     if size {
         h = h.size(content.len() as u64);
     }
+    if dict.is_none() && !flushes.is_empty() {
+        return flushed(content, bs, checks, size, flushes);
+    }
     let mut c = Compressor::new();
     let mut block = |b: &[u8]| {
         let mut v = Vec::new();
@@ -77,6 +80,39 @@ fn expected(
     model::write(&h, &rs)
 }
 
+/// The same with flushes and without a dictionary: then the blocks go on behind a flush, so their records
+/// cannot be compressed one by one here. It is the frame that an `Encoder` writes for uncut input, once the
+/// reference reader has found the content in it, and a record that ends at each flush and at each end of a
+/// block, and nowhere else.
+fn flushed(content: &[u8], bs: usize, checks: bool, size: bool, flushes: &[usize]) -> Vec<u8> {
+    let mut e = Encoder::new(&opts(checks, bs));
+    e.set_content_size(size.then_some(content.len() as u64))
+        .unwrap();
+    let all = || Cuts::Same((1 << 24) - 1);
+    let f = encode_in_pieces(&mut e, content, flushes, &mut all(), &mut all());
+    let m = model::read_frame(&f, 0, None, content.len() as u64).unwrap();
+    assert!(m.content == content && m.end == f.len());
+    let (mut at, mut ends) = (0, vec![]);
+    for r in &m.records {
+        let word = u32::from_le_bytes([f[r.start], f[r.start + 1], f[r.start + 2], 0]);
+        assert_eq!(word & JOINED != 0, at % bs != 0 && word & TOTAL != 0);
+        at += match (word & (SHORT | LAST), word & TOTAL) {
+            (0, _) => bs,
+            (_, 0) => 0,
+            _ => u16::from_le_bytes([f[r.start + 3], f[r.start + 4]]) as usize + 1,
+        };
+        ends.push(at);
+    }
+    let mut want: Vec<usize> = (bs..=content.len()).step_by(bs).collect();
+    want.extend(flushes);
+    want.push(content.len());
+    want.sort_unstable();
+    want.dedup();
+    ends.dedup();
+    assert_eq!(ends, want);
+    f
+}
+
 struct Sample {
     name: &'static str,
     frame: Vec<u8>,
@@ -104,7 +140,12 @@ fn samples() -> Vec<Sample> {
         Record::full(raw[..256].to_vec()),
         Record::last(b"end".to_vec(), 3),
     ];
-    let trailer = [model::write(&h, &rs), model::trailer(&h, 0, b"opaque")].concat();
+    let trailer = [
+        model::write(&h, &rs),
+        model::trailer(&h, MORE | 2, b""),
+        model::own_trailer(&h, 0, b"opaque"),
+    ]
+    .concat();
     let mut v = vec![
         sample(
             "empty",
@@ -149,7 +190,7 @@ fn samples() -> Vec<Sample> {
             false,
         ),
     ];
-    v[6].opaque = 6;
+    v[6].opaque = 10;
     v
 }
 
@@ -197,7 +238,7 @@ fn the_encoder_writes_the_same_frame_for_every_cut() {
                     assert!(want == frame::compress(content, dict, &o).unwrap(), "{ctx}");
                 }
                 let mut e = match dict {
-                    Some(d) => Encoder::with_dict(&o, d),
+                    Some(d) => Encoder::with_dict(&o, d).unwrap(),
                     None => Encoder::new(&o),
                 };
                 for (mut input, mut output) in cuts() {
@@ -251,7 +292,7 @@ fn streams_and_one_shot_functions_read_each_other() {
                 let dict = (i + n) % 2 == 0;
                 let ctx = format!("{kind}, {n} B, blocks of {bs}, dictionary {dict}");
                 let encoder = if dict {
-                    Encoder::with_dict(&o, &ed)
+                    Encoder::with_dict(&o, &ed).unwrap()
                 } else {
                     Encoder::new(&o)
                 };
@@ -641,8 +682,9 @@ impl Write for Flaky {
     }
 }
 
-/// `inner` fails once, at every call that it gets. The caller repeats what failed, and the frame is
-/// the same as without the error.
+/// `inner` fails once, at every call that it gets. The caller is told exactly that, by the call in which it
+/// happens or, if that has taken content, by the next one. It repeats what failed, and the frame is the same as
+/// without the error.
 #[test]
 fn a_writer_goes_on_after_an_error_of_the_inner_writer() {
     let src = gen("random", 2, 1000);
@@ -653,44 +695,70 @@ fn a_writer_goes_on_after_an_error_of_the_inner_writer() {
         Some(ErrorKind::Other),
         None,
     ];
+    let mut late_ones = 0;
     for error in kinds {
+        let interrupted = error == Some(ErrorKind::Interrupted);
         for most in [100, ALL] {
             let mut fail_at = 0;
             loop {
                 let ctx = format!("{error:?} at call {fail_at}, {most} bytes at most");
                 let mut w = Writer::new(Flaky::new(most, fail_at, error), &opts(true, 256));
-                let mut failed = 0;
-                let mut check = |e: io::Error| {
-                    assert_eq!(e.kind(), error.unwrap_or(ErrorKind::WriteZero), "{ctx}");
-                    failed += 1;
+                // An error that happened in a `write` that has taken content. How many the caller got.
+                let (mut late, mut failed) = (false, 0);
+                // Makes a call, and compares its result with what `inner` did. `write`: the call is one.
+                let mut told = |w: &mut Writer<Flaky>,
+                                write: bool,
+                                call: &mut dyn FnMut(&mut Writer<Flaky>) -> io::Result<usize>| {
+                    let before = w.get_ref().calls;
+                    let r = call(w);
+                    let calls = w.get_ref().calls;
+                    let now = before < fail_at && fail_at <= calls;
+                    match &r {
+                        Ok(n) if write => {
+                            assert!(!late && (!now || *n > 0), "{ctx}: an error is lost");
+                            late = now;
+                            late_ones += now as usize;
+                        }
+                        Ok(_) => {
+                            // Only what was interrupted is repeated.
+                            assert!(interrupted || !late && !now, "{ctx}: an error is lost");
+                            late = false;
+                        }
+                        Err(e) => {
+                            assert!(late != now, "{ctx}: an error that did not happen");
+                            assert!(!late || calls == before, "{ctx}: sent before the error");
+                            assert!(write || !interrupted, "{ctx}: the call repeats it");
+                            assert_eq!(e.kind(), error.unwrap_or(ErrorKind::WriteZero), "{ctx}");
+                            late = false;
+                            failed += 1;
+                        }
+                    }
+                    r
                 };
                 for part in [&src[..300], &src[300..]] {
                     let mut rest = part;
                     while !rest.is_empty() {
-                        match w.write(rest) {
-                            Ok(n) => rest = &rest[n..],
-                            Err(e) => check(e),
+                        if let Ok(n) = told(&mut w, true, &mut |w| w.write(rest)) {
+                            rest = &rest[n..];
                         }
                     }
                     if part.len() == 300 {
-                        while let Err(e) = w.flush() {
-                            assert_ne!(e.kind(), ErrorKind::Interrupted, "{ctx}: flush repeats it");
-                            check(e);
-                        }
+                        while told(&mut w, false, &mut |w| w.flush().map(|_| 0)).is_err() {}
                         assert_eq!(w.get_ref().flushed, w.get_ref().data.len(), "{ctx}");
                     }
                 }
-                while let Err(e) = w.try_finish() {
-                    assert_ne!(e.kind(), ErrorKind::Interrupted, "{ctx}: finish repeats it");
-                    check(e);
-                }
-                assert!(failed <= 1, "{ctx}");
+                while told(&mut w, false, &mut |w| w.try_finish().map(|_| 0)).is_err() {}
+                let calls = w.get_ref().calls;
+                let happened = (1..=calls).contains(&fail_at);
+                assert!(
+                    interrupted || failed == happened as usize,
+                    "{ctx}: {failed}"
+                );
                 // Once more does nothing, and there is no way on.
                 w.try_finish().unwrap();
                 w.flush().unwrap();
                 assert_eq!(inner(&w.write(b"x").unwrap_err()), Error::InvalidState);
                 assert!(w.get_ref().data == want, "{ctx}");
-                let calls = w.get_ref().calls;
                 if fail_at > calls {
                     break;
                 }
@@ -699,6 +767,7 @@ fn a_writer_goes_on_after_an_error_of_the_inner_writer() {
             assert!(fail_at > 5);
         }
     }
+    assert!(late_ones > 5, "{late_ones}");
 }
 
 /// Like the one of `BufWriter`, `flush` is not for the caller to repeat after a signal.
@@ -924,13 +993,28 @@ fn a_reader_takes_exactly_its_frame() {
                     let (source, _) = r.into_parts();
                     assert_eq!(source.data.len(), 0, "{ctx}");
                     if most == ALL && errors.is_empty() {
-                        // One read per block, a few for the header, and the trailer.
-                        assert!(source.calls <= s.content.len().div_ceil(256) + 6, "{ctx}");
+                        // One read per block, a few for the header, and the trailers.
+                        assert!(source.calls <= s.content.len().div_ceil(256) + 7, "{ctx}");
                     }
                 }
             }
         }
     }
+}
+
+/// `get_mut` and `into_inner` give back the source, exactly behind a single frame.
+#[test]
+fn a_reader_gives_back_its_inner_reader() {
+    let mut data = frame::compress(b"content", None, &FrameOptions::new()).unwrap();
+    data.extend(b"what follows");
+    let mut r = Reader::new(&data[..]).single_frame();
+    let mut content = Vec::new();
+    r.read_to_end(&mut content).unwrap();
+    assert_eq!(content, b"content");
+    let mut next = [0; 5];
+    r.get_mut().read_exact(&mut next).unwrap();
+    assert_eq!(&next, b"what ");
+    assert_eq!(r.into_inner(), b"follows");
 }
 
 /// The number of reads that the documentation of `Reader` gives, for frames of one block.
@@ -941,7 +1025,7 @@ fn a_small_frame_takes_at_most_four_reads() {
     for with_dict in [false, true] {
         for size in [None, Some(100)] {
             let mut e = if with_dict {
-                Encoder::with_dict(&opts(true, 256), &ed)
+                Encoder::with_dict(&opts(true, 256), &ed).unwrap()
             } else {
                 Encoder::new(&opts(true, 256))
             };
@@ -1163,5 +1247,157 @@ fn an_asynchronous_reader_can_be_built_on_the_decoder() {
         } else {
             assert_eq!(end, Err(Error::Truncated));
         }
+    }
+}
+
+/// The content of one part, decoded to where the caller wants it, is copied only if a record that goes on in
+/// its block can still come.
+#[test]
+fn content_of_one_part_is_not_kept() {
+    let content = gen("text", 5, 2 * 65_536);
+    for checks in [true, false] {
+        let options = FrameOptions::new().checksum(checks);
+        let whole = |n: usize| {
+            let mut w = Writer::new(Vec::new(), &options);
+            w.write_all(&content[..n]).unwrap();
+            w.finish().unwrap()
+        };
+        let (one, two) = (whole(65_536), whole(2 * 65_536));
+        let mut out = vec![0; 65_536];
+
+        let mut d = Decoder::new();
+        let p = d.decode(&one, &mut out).unwrap();
+        assert_eq!((p.read, p.written), (one.len(), out.len()));
+        assert!(out == content[..65_536]);
+        assert_eq!(d.memory_bytes(), 0);
+
+        // Only the word of the end is there.
+        let end = one.len() - 3 - if checks { 4 } else { 0 };
+        d.reset();
+        assert_eq!(d.decode(&one[..end + 3], &mut out).unwrap().written, 65_536);
+        assert!(d.memory_bytes() < 65_536);
+        assert_eq!(d.decode(&one[end + 3..], &mut out).unwrap().written, 0);
+        assert_eq!(d.finish(), Ok(()));
+        let mut r = Reader::new(&one[..]);
+        r.read_exact(&mut out).unwrap();
+        assert_eq!(r.read(&mut [0]).unwrap(), 0);
+        assert!(r.into_parts().1.memory_bytes() < 65_536);
+
+        // Not even that: what comes may go on in the block, and then it needs the content before it.
+        for there in 0..3 {
+            d.reset();
+            assert_eq!(
+                d.decode(&two[..end + there], &mut out).unwrap().written,
+                65_536
+            );
+            assert!(d.memory_bytes() > 2 * 65_536);
+            assert_eq!(
+                d.decode(&two[end + there..], &mut out).unwrap().written,
+                65_536
+            );
+            assert!(out == content[65_536..]);
+        }
+
+        // The caller breaks the contract: a block begins in the input that is left, but the next call gets
+        // a record that goes on in the last one. Its content is gone, so that is an error.
+        let mut d = Decoder::new();
+        let mut packed = two[..end].to_vec();
+        packed.extend_from_slice(&one[8..end]); // Behind the header.
+        let p = d.decode(&packed, &mut out).unwrap();
+        assert_eq!(
+            (p.read, p.written, p.status),
+            (end, 65_536, Status::NeedOutput)
+        );
+        assert_eq!(d.decode(&two[end..], &mut out), Err(Error::Corrupt));
+    }
+}
+
+/// Notes the length of each read that it is asked for, and gives at most `most` bytes.
+struct Asked<'a> {
+    rest: &'a [u8],
+    most: usize,
+    lengths: Vec<usize>,
+}
+
+impl Read for Asked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.lengths.push(buf.len());
+        let n = buf.len().min(self.most);
+        self.rest.read(&mut buf[..n])
+    }
+}
+
+/// A reader asks for the shortest header with the word of a record, then for exactly the rest, and then
+/// for another frame. If the word is wrong, it does not ask for more.
+#[test]
+fn a_reader_asks_for_exact_lengths() {
+    let content = b"some content, some content, some content";
+    let f = frame::compress(content, None, &FrameOptions::new()).unwrap();
+    let ask = |f: &[u8], most: usize| {
+        let mut r = Reader::new(Asked {
+            rest: f,
+            most,
+            lengths: vec![],
+        });
+        let mut out = vec![];
+        let end = r.read_to_end(&mut out).map(|_| out);
+        (end.map_err(|e| inner(&e)), r.into_inner().lengths)
+    };
+    let (out, lengths) = ask(&f, usize::MAX);
+    assert_eq!(out.unwrap(), content);
+    assert_eq!(lengths, [11, f.len() - 11, 11]);
+    // The source gives the header without all of the word: the reader asks for that and a check.
+    let (out, lengths) = ask(&f, 8);
+    assert_eq!(out.unwrap(), content);
+    assert_eq!(lengths[..2], [11, 7]);
+    for (at, want) in [
+        (0, Error::BadMagic),
+        (7, Error::BadHeader),
+        (10, Error::Corrupt),
+    ] {
+        let mut bad = f.clone();
+        bad[at] ^= 0x20;
+        assert_eq!(ask(&bad, usize::MAX), (Err(want), vec![11]), "byte {at}");
+    }
+}
+
+/// After each way in which an input can end, the next one is read as by a new reader.
+#[test]
+fn a_reader_can_be_given_another_input() {
+    let packed = |b: &[u8]| frame::compress(b, None, &FrameOptions::new()).unwrap();
+    let (one, two) = (packed(&[1; 5000]), packed(&[2; 700]));
+    let joined = [&one[..], &two].concat();
+    let mut damaged = one.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+
+    let mut r = Reader::new(&one[..]);
+    let mut out = vec![];
+    // In the middle of the content, then at its end.
+    r.read_exact(&mut [0; 100]).unwrap();
+    assert!(r.restart(&two[..]).is_empty());
+    r.read_to_end(&mut out).unwrap();
+    assert_eq!(out, [2; 700]);
+    // Behind an error, and behind an input that ended too early. An empty input is an error again.
+    for (bad, want) in [
+        (&damaged[..], Error::ChecksumMismatch),
+        (&one[..20], Error::Truncated),
+        (&[][..], Error::Truncated),
+    ] {
+        r.restart(bad);
+        assert_eq!(inner(&r.read_to_end(&mut out).unwrap_err()), want);
+        out.clear();
+        r.restart(&joined);
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, [&[1; 5000][..], &[2; 700]].concat());
+    }
+    // `single_frame` and the limits stay, and the content before does not count for them.
+    let mut decoder = Decoder::new();
+    decoder.set_max_content(5000);
+    let mut r = Reader::with_decoder(&joined[..], decoder).single_frame();
+    for _ in 0..3 {
+        out.clear();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, [1; 5000]);
+        assert_eq!(r.restart(&joined), two);
     }
 }

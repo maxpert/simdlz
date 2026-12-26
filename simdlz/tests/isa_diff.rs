@@ -100,6 +100,15 @@ fn encoder_bytes_identical_across_isas() {
             inputs.push(gen(kind, 11, n));
         }
     }
+    let long = inputs.len();
+    for kind in KINDS {
+        for n in [65_537usize, 131_072, 200_000, 1 << 20] {
+            inputs.push(gen(kind, 11, n));
+        }
+        // A part without matches before one with them.
+        inputs.push([gen("random", 12, 70_000), gen(kind, 13, 80_000)].concat());
+    }
+    let long = long..inputs.len();
     for seed in seeds(200) {
         let mut r = Rng::new(seed ^ 0x15A);
         let n = r.range(1, 65_536);
@@ -107,6 +116,9 @@ fn encoder_bytes_identical_across_isas() {
     }
     for (i, src) in inputs.iter().enumerate() {
         for (name, _, ed) in &dicts {
+            if long.contains(&i) && ed.is_some() {
+                continue;
+            }
             let want = encode(&mut scalar, src, ed.as_ref())
                 .unwrap_or_else(|e| panic!("input {i} {name}: scalar encode: {e:?}"));
             for c in others.iter_mut() {

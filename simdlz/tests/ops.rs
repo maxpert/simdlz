@@ -93,7 +93,7 @@ fn every_token_in_every_place() {
                     ops.extend(vec![filler.clone(); before]);
                     let mut last = if before == 0 { 32 } else { 21 };
                     // A match must not be longer than the offset it repeats.
-                    if s.rep && s.ml > last {
+                    if s.rep && s.ml.min(32) > last {
                         last = 32;
                         ops.push(op(b"", last, 5));
                     }
@@ -107,7 +107,8 @@ fn every_token_in_every_place() {
                     });
                     ops.extend(vec![filler.clone(); after]);
                     let (p, e) = plan(&dict, &ops, &random(2, tail), narrow);
-                    assert_eq!(p.toks[p.toks.len() - 1 - after] as usize, t);
+                    let long = (s.step > 0) as usize;
+                    assert_eq!(p.toks[p.toks.len() - 1 - long - after] as usize, t);
                     let ctx = format!("token {t} behind {before}, before {after} ops, {mode}");
                     let b = p.assemble();
                     assert!(fits(&b, e.len()), "{ctx}: test shape");

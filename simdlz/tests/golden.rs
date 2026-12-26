@@ -32,9 +32,11 @@ fn manifest_covers_every_set() {
     let count = |s: &str| m.iter().filter(|l| l.set == s).count();
     assert!(count("D1") >= 60, "D1: {}", count("D1"));
     assert!(count("D2") >= 60, "D2: {}", count("D2"));
-    assert_eq!(count("E1"), 350);
+    assert_eq!(count("E1"), 364);
     assert_eq!(count("T1"), 4);
     assert_eq!(count("F1"), 9);
+    assert_eq!(count("F2"), 6);
+    assert_eq!(count("F3"), 4);
     let e1 = golden::set("E1");
     for d in [
         "none",
@@ -45,7 +47,7 @@ fn manifest_covers_every_set() {
     ] {
         assert_eq!(
             e1.iter().filter(|l| l.dict == d).count(),
-            70,
+            if d == "none" { 84 } else { 70 },
             "E1 vectors with dictionary {d}"
         );
     }

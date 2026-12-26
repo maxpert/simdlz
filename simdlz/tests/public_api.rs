@@ -35,7 +35,9 @@ use simdlz::{
 fn every_public_item_has_its_specified_signature() {
     let _: usize = simdlz::MAX_BLOCK_SIZE;
     let _: usize = simdlz::MAX_DICT_SIZE;
-    assert_eq!(simdlz::MAX_BLOCK_SIZE, 65_536);
+    let _: usize = simdlz::MAX_BLOCK_SIZE_WITH_DICT;
+    assert_eq!(simdlz::MAX_BLOCK_SIZE, 1 << 20);
+    assert_eq!(simdlz::MAX_BLOCK_SIZE_WITH_DICT, 65_536);
     assert_eq!(simdlz::MAX_DICT_SIZE, 65_535);
     let _: fn(usize) -> usize = simdlz::max_compressed_len;
     let _: fn(usize) -> usize = simdlz::compressed_buffer_len;
@@ -129,6 +131,8 @@ fn every_public_item_has_its_specified_signature() {
         let _: fn() -> FrameOptions = <FrameOptions as Default>::default;
         let _: fn(FrameOptions, bool) -> FrameOptions = FrameOptions::checksum;
         let _: fn(FrameOptions, usize) -> Result<FrameOptions, Error> = FrameOptions::block_size;
+        let _: fn(FrameOptions, bool) -> FrameOptions = FrameOptions::index;
+        let _: fn(FrameOptions, usize) -> FrameOptions = FrameOptions::user_data;
         let _: fn(&[u8], Option<&EncoderDict>, &FrameOptions) -> Result<Vec<u8>, Error> =
             frame::compress;
         let _: fn(&[u8], Option<&Dict>, usize) -> Result<Vec<u8>, Error> = frame::decompress;
@@ -147,7 +151,7 @@ fn every_public_item_for_streams_has_its_specified_signature() {
     let _: fn(&EncoderDict) -> EncoderDict = <EncoderDict as Clone>::clone;
 
     let _: fn(&FrameOptions) -> Encoder = Encoder::new;
-    let _: fn(&FrameOptions, &EncoderDict) -> Encoder = Encoder::with_dict;
+    let _: fn(&FrameOptions, &EncoderDict) -> Result<Encoder, Error> = Encoder::with_dict;
     let _: fn(&mut Encoder, Option<u64>) -> Result<(), Error> = Encoder::set_content_size;
     let _: fn(&mut Encoder, &[u8], &mut [u8]) -> Result<Progress, Error> = Encoder::encode;
     let _: fn(&mut Encoder, &mut [u8]) -> Result<Progress, Error> = Encoder::flush;
@@ -160,7 +164,8 @@ fn every_public_item_for_streams_has_its_specified_signature() {
     let _: fn(&mut Decoder, u64) = Decoder::set_max_content;
     let _: fn(&mut Decoder, usize) = Decoder::set_max_block_size;
     const _: usize = Decoder::max_memory(4096);
-    const _: usize = Encoder::max_memory(4096, 1000);
+    const _: usize = Encoder::max_memory(4096, 1000) + Encoder::INDEX_MEMORY;
+    const _: usize = Encoder::recommended_output_size(4096);
     let _: fn(&mut Decoder, &[u8], &mut [u8]) -> Result<Progress, Error> = Decoder::decode;
     let _: fn(&Decoder) -> Result<(), Error> = Decoder::finish;
     let _: fn(&Decoder) -> Option<FrameInfo> = Decoder::info;
@@ -168,7 +173,11 @@ fn every_public_item_for_streams_has_its_specified_signature() {
     let _: fn(&Decoder) -> usize = Decoder::memory_bytes;
 
     let _: fn(W, &FrameOptions) -> Writer<W> = Writer::new;
+    let _: fn(W, &FrameOptions, &EncoderDict) -> Result<Writer<W>, Error> = Writer::with_dict;
     let _: fn(W, Encoder) -> Writer<W> = Writer::with_encoder;
+    let _: fn(&mut Writer<W>, Option<u64>) -> Result<(), Error> = Writer::set_content_size;
+    let _: fn(&mut Writer<W>) -> io::Result<()> = Writer::end_frame;
+    let _: fn(Writer<W>, u64) -> Writer<W> = Writer::split_frames;
     let _: fn(&mut Writer<W>) -> io::Result<()> = Writer::try_finish;
     let _: fn(Writer<W>) -> io::Result<W> = Writer::finish;
     let _: for<'a> fn(&'a Writer<W>) -> &'a W = Writer::get_ref;
@@ -180,6 +189,9 @@ fn every_public_item_for_streams_has_its_specified_signature() {
     let _: fn(&mut Reader<R>) -> io::Result<FrameInfo> = Reader::info;
     let _: for<'a> fn(&'a mut Reader<R>) -> &'a mut Decoder = Reader::decoder_mut;
     let _: for<'a> fn(&'a Reader<R>) -> &'a R = Reader::get_ref;
+    let _: for<'a> fn(&'a mut Reader<R>) -> &'a mut R = Reader::get_mut;
+    let _: fn(Reader<R>) -> R = Reader::into_inner;
+    let _: for<'a> fn(&'a mut Reader<R>, R) -> R = Reader::restart;
     let _: fn(Reader<R>) -> (R, Decoder) = Reader::into_parts;
     let _: fn(Error) -> io::Error = io::Error::from;
 
@@ -197,6 +209,141 @@ fn every_public_item_for_streams_has_its_specified_signature() {
     fn read<T: io::BufRead>() {}
     write::<Writer<W>>();
     read::<Reader<R>>();
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn every_public_item_for_user_data_and_damage_has_its_specified_signature() {
+    use simdlz::frame::{
+        Cursor, Decoder, Encoder, Gap, Seekable, ThreadedWriter, UserData, Writer,
+    };
+    use std::io;
+    type S = Vec<u8>;
+    let _: fn(&mut Encoder, u32, &[u8]) -> Result<(), Error> = Encoder::add_user_data;
+    let _: fn(&mut Writer<S>, u32, &[u8]) -> io::Result<()> = Writer::add_user_data;
+    let _: fn(&mut ThreadedWriter<S>, u32, &[u8]) -> io::Result<()> = ThreadedWriter::add_user_data;
+    let _: fn(&mut Decoder, &[u32], usize) = Decoder::keep_user_data;
+    let _: fn(&mut Decoder) -> Option<UserData> = Decoder::take_user_data;
+    let _: fn(&Seekable<S>, u32, usize) -> io::Result<Vec<UserData>> = Seekable::user_data;
+    let _ = |d: UserData| -> (u32, u64, Vec<u8>) { (d.tag, d.at, d.bytes) };
+
+    let _: fn(&mut Cursor<S>) -> io::Result<Option<Gap>> = Cursor::skip_damage;
+    let _ = |g: Gap| -> (u64, u64) { (g.at, g.len) };
+
+    fn value<T: std::fmt::Debug + Clone + Eq + Send + Sync + 'static>() {}
+    value::<UserData>();
+    value::<Gap>();
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn every_public_item_for_seeking_has_its_specified_signature() {
+    use simdlz::frame::{Cursor, Piece, ReadAt, SeekOptions, Seekable};
+    use std::fs::File;
+    use std::io;
+    use std::ops::Range;
+    use std::sync::Arc;
+    type S = Vec<u8>;
+    let _: fn() -> SeekOptions = SeekOptions::new;
+    let _: fn() -> SeekOptions = <SeekOptions as Default>::default;
+    let _: fn(SeekOptions, &Dict) -> SeekOptions = SeekOptions::dict;
+    let _: fn(SeekOptions, u64) -> SeekOptions = SeekOptions::max_content;
+    let _: fn(SeekOptions, usize) -> SeekOptions = SeekOptions::max_block_size;
+    let _: fn(SeekOptions, usize) -> SeekOptions = SeekOptions::max_points;
+
+    let _: fn(S, &SeekOptions) -> io::Result<Seekable<S>> = Seekable::open;
+    let _: fn(S, &SeekOptions) -> io::Result<Seekable<S>> = Seekable::scan;
+    let _: fn(&Seekable<S>) -> u64 = Seekable::content_len;
+    let _: fn(&Seekable<S>) -> usize = Seekable::memory_bytes;
+    let _: fn(&Seekable<S>) -> Cursor<S> = Seekable::cursor;
+    let _: fn(&Seekable<S>, &mut [u8], usize) -> io::Result<()> = Seekable::decompress_into;
+    fn _pieces(s: &Seekable<S>) -> impl Iterator<Item = Piece> + '_ {
+        s.pieces(1)
+    }
+
+    let _: fn(&mut Cursor<S>, &mut [u8], u64) -> io::Result<usize> = Cursor::read_at;
+    let _: fn(&mut Cursor<S>, &mut [u8], &Piece) -> io::Result<()> = Cursor::decompress_piece;
+    let _: fn(&Cursor<S>) -> usize = Cursor::memory_bytes;
+    let _: fn(&Piece) -> Range<u64> = Piece::content;
+    let _: fn(&Piece) -> usize = Piece::content_len;
+
+    fn source<T: ReadAt + ?Sized>() {}
+    source::<[u8]>();
+    source::<&[u8]>();
+    source::<Vec<u8>>();
+    source::<File>();
+    source::<&File>();
+    source::<Arc<File>>();
+    source::<Box<dyn ReadAt>>();
+    fn cursor<T: io::Read + io::BufRead + io::Seek>() {}
+    cursor::<Cursor<&File>>();
+    fn shared<T: std::fmt::Debug + Send + Sync + Clone + 'static>() {}
+    shared::<Seekable<S>>();
+    shared::<Seekable<File>>();
+    shared::<Seekable<&'static [u8]>>();
+    shared::<Piece>();
+    shared::<SeekOptions>();
+    fn object<T: std::fmt::Debug + Send + 'static>() {}
+    object::<Cursor<File>>();
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn every_public_item_for_threads_has_its_specified_signature() {
+    use simdlz::frame::{self, FrameOptions, Job, ParCompress, ThreadedWriter};
+    use std::io;
+    type W = Vec<u8>;
+    type T = ThreadedWriter<W>;
+    let _: fn(W, &FrameOptions, usize) -> T = ThreadedWriter::new;
+    let _: fn(W, &FrameOptions, &EncoderDict, usize) -> Result<T, Error> =
+        ThreadedWriter::with_dict;
+    let _: fn(&mut T, fn(Job)) -> Result<(), Error> = ThreadedWriter::set_spawner;
+    let _: fn(T, u64) -> T = ThreadedWriter::split_frames;
+    let _: fn(&mut T, Option<u64>) -> Result<(), Error> = ThreadedWriter::set_content_size;
+    let _: fn(&mut T) -> io::Result<()> = ThreadedWriter::try_finish;
+    let _: fn(T) -> io::Result<W> = ThreadedWriter::finish;
+    let _: fn(&mut T) -> io::Result<()> = ThreadedWriter::end_frame;
+    let _: for<'a> fn(&'a T) -> &'a W = ThreadedWriter::get_ref;
+    let _: for<'a> fn(&'a mut T) -> &'a mut W = ThreadedWriter::get_mut;
+    const _: usize = ThreadedWriter::max_memory(4096, 1000, 4);
+    let _: fn(Job) = Job::run;
+
+    type Into =
+        fn(&[u8], Option<&EncoderDict>, &FrameOptions, &mut [u8], usize) -> Result<usize, Error>;
+    let _: Into = frame::compress_into;
+    let _: fn(usize, &FrameOptions) -> usize = frame::max_frame_len;
+    fn _new<'a>(
+        src: &'a [u8],
+        o: &FrameOptions,
+        out: &'a mut [u8],
+    ) -> Result<ParCompress<'a>, Error> {
+        ParCompress::new(src, None, o, out, 4)
+    }
+    let _: fn(&ParCompress<'static>) = ParCompress::work;
+    let _: fn(ParCompress<'static>) -> Result<usize, Error> = ParCompress::finish;
+    const _: usize = ParCompress::max_memory(4096, 1000, 4);
+
+    fn object<T: std::fmt::Debug + Send + 'static>() {}
+    object::<T>();
+    object::<Job>();
+    fn shared<T: std::fmt::Debug + Send + Sync>() {}
+    shared::<ParCompress<'_>>();
+    // The inner writer stays on the thread of the caller.
+    fn write<T: io::Write>() {}
+    write::<ThreadedWriter<LocalWriter>>();
+}
+
+/// A writer that is not `Send`.
+#[cfg(feature = "frame")]
+struct LocalWriter(std::rc::Rc<Vec<u8>>);
+#[cfg(feature = "frame")]
+impl std::io::Write for LocalWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        Ok(b.len().min(self.0.len()))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -244,7 +391,7 @@ fn debug_is_opaque_and_dict_clones() {
     let mut dec = Decompressor::new();
     dec.reserve(simdlz::MAX_BLOCK_SIZE).unwrap();
     let mut dd = DictDecompressor::new(&d);
-    dd.reserve(simdlz::MAX_BLOCK_SIZE).unwrap();
+    dd.reserve(simdlz::MAX_BLOCK_SIZE_WITH_DICT).unwrap();
     let mut md = MultiDictDecompressor::new();
     md.decompress_block_ref(&[1; 40], 40, &d).unwrap();
     let cases = [
@@ -256,6 +403,17 @@ fn debug_is_opaque_and_dict_clones() {
         ("DictDecompressor", format!("{dd:#?}")),
         ("MultiDictDecompressor", format!("{md:?}")),
     ];
+    #[cfg(feature = "frame")]
+    let cases = {
+        use simdlz::frame::{compress, FrameOptions, SeekOptions, Seekable};
+        let f = compress(&bytes, None, &FrameOptions::new().index(true)).unwrap();
+        let s = Seekable::open(f, &SeekOptions::new()).unwrap();
+        let mut v = cases.to_vec();
+        v.push(("Seekable", format!("{s:?}")));
+        v.push(("Cursor", format!("{:?}", s.cursor())));
+        v.push(("SeekOptions", format!("{:?}", SeekOptions::new().dict(&d))));
+        v
+    };
     for (name, s) in &cases {
         assert!(
             s.contains(name),
@@ -307,6 +465,7 @@ fn all_errors() -> Vec<Error> {
         Error::Truncated,
         Error::ContentSizeMismatch,
         Error::InvalidState,
+        Error::NoIndex,
     ]);
     v
 }
@@ -513,6 +672,7 @@ fn tokens(s: &str) -> Vec<String> {
 const ALLOWED: &[&str] = &[
     // crate root (§2, §7)
     "MAX_BLOCK_SIZE",
+    "MAX_BLOCK_SIZE_WITH_DICT",
     "MAX_DICT_SIZE",
     "max_compressed_len",
     "compressed_buffer_len",
@@ -590,8 +750,46 @@ const ALLOWED: &[&str] = &[
     "get_mut",
     "with_decoder",
     "single_frame",
+    "restart",
     "decoder_mut",
+    "into_inner",
     "into_parts",
+    "recommended_output_size",
+    "index",
+    "INDEX_MEMORY",
+    "split_frames",
+    "ReadAt",
+    "SeekOptions",
+    "dict",
+    "max_content",
+    "max_points",
+    "max_block_size",
+    "Seekable",
+    "open",
+    "scan",
+    "content_len",
+    "cursor",
+    "pieces",
+    "Cursor",
+    "read_at",
+    "decompress_piece",
+    "Piece",
+    "content",
+    "ThreadedWriter",
+    "set_spawner",
+    "end_frame",
+    "Job",
+    "run",
+    "max_frame_len",
+    "ParCompress",
+    "work",
+    "user_data",
+    "add_user_data",
+    "keep_user_data",
+    "take_user_data",
+    "UserData",
+    "Gap",
+    "skip_damage",
     // cfg(simdlz_internal) (#[doc(hidden)], not a Cargo feature)
     "__internal",
     "KernelSet",
@@ -616,6 +814,11 @@ const ALLOWED_FIELDS: &[(&str, &str)] = &[
     ("src/frame/decoder.rs", "block_size"),
     ("src/frame/decoder.rs", "dict_id"),
     ("src/frame/decoder.rs", "checksum"),
+    ("src/frame/own.rs", "tag"),
+    ("src/frame/own.rs", "at"),
+    ("src/frame/own.rs", "bytes"),
+    ("src/frame/skip.rs", "at"),
+    ("src/frame/skip.rs", "len"),
 ];
 
 #[derive(Debug, Default)]
@@ -837,10 +1040,22 @@ fn no_environment_global_state_or_io() {
         "UnsafeCell",
         "Condvar",
     ];
+    // What the caller asks for: files that it has opened, and threads that end with the call or with
+    // the writer.
+    const EXCEPT: &[(&str, &str)] = &[
+        ("src/frame/source.rs", "std::fs"),
+        ("src/frame/seek.rs", "std::fs"),
+        ("src/frame/seek.rs", "std::thread"),
+        ("src/frame/parallel.rs", "std::thread"),
+        ("src/frame/threaded.rs", "std::thread"),
+    ];
     let mut bad = Vec::new();
     for (p, src) in src_files() {
         let s = strip(&src);
         for (pat, why) in BANNED {
+            if EXCEPT.iter().any(|(f, x)| p.ends_with(f) && x == pat) {
+                continue;
+            }
             if s.contains(pat) {
                 bad.push(format!("{}: `{pat}` ({why})", p.display()));
             }

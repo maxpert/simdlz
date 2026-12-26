@@ -7,7 +7,7 @@
 mod common;
 
 use common::api::{assert_all_ok, encode_all, isas, seeds, Decoders};
-use common::format::{model_decode, parse, Block};
+use common::format::{literal_ops, model_decode, ops_of, parse, split_parts, Block, PART};
 use common::golden::train64k;
 use common::inputs::{gen, training_samples, Rng, KINDS, TRAIN_SEED};
 use simdlz::{Compressor, Dict, DictDecompressor, EncoderDict, Error, Isa, MAX_BLOCK_SIZE};
@@ -91,6 +91,131 @@ fn every_kind_and_size_edge_with_dictionaries() {
                         &format!("{kind}-{n} dict {name} ({isa:?})"),
                     );
                 }
+            }
+        }
+    }
+}
+
+/// The sizes around the parts of a long block, and the longest. One byte more is an error on both sides.
+#[test]
+fn every_kind_around_the_parts() {
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        let mut d = Decoders::new(isa);
+        for kind in KINDS {
+            let all = gen(kind, 8, MAX_BLOCK_SIZE + 1);
+            for n in [
+                PART - 1,
+                PART,
+                PART + 1,
+                2 * PART,
+                MAX_BLOCK_SIZE - 1,
+                MAX_BLOCK_SIZE,
+            ] {
+                let ctx = format!("{kind}-{n} ({isa:?})");
+                round_trip(&mut c, &mut d, &all[..n], &[], None, &ctx);
+            }
+            let e = Err(Error::InputTooLarge);
+            assert_eq!(c.compress_block_append(&all, None, &mut Vec::new()), e);
+            let r = d.run(&all, &[], all.len(), false, kind);
+            assert!(r.iter().all(|(_, r)| *r == Err(Error::InputTooLarge)));
+        }
+    }
+}
+
+/// A piece of the first part that comes again in the second, 65,535 bytes later, which is as far as an
+/// offset goes, or 65,536. The first is found, over the start of the part; the second cannot be.
+#[test]
+fn a_match_as_far_back_as_there_is() {
+    // The window of the second part starts at a quarter of the first one. Only the first position of
+    // that window is so far from its last one. For the search to stop at both of them, a match ends 3
+    // bytes before each.
+    const WINDOW: usize = PART / 4;
+    for (distance, found) in [(65_535, true), (65_536, false)] {
+        // Long matches, so that few entries of the table are written and none of these is lost.
+        let mut src = gen("random", 31, 1000).repeat(96);
+        let to = WINDOW + distance;
+        assert!(to > PART);
+        let mut put = |at: usize, seed: u64, n: usize| {
+            src[at..at + n].copy_from_slice(&gen("random", seed, n));
+        };
+        for (at, first, seed) in [(WINDOW, WINDOW - 1000, 1), (to, PART - 100, 2)] {
+            put(first, seed, 50);
+            put(at - 53, seed, 50);
+            put(at - 3, seed + 2, 3);
+            put(at, 5, 40);
+        }
+        for isa in isas() {
+            let ctx = format!("{distance} ({isa:?})");
+            let mut c = Compressor::with_isa(isa).unwrap();
+            let block = encode_all(&mut c, &src, None, &ctx);
+            let r = Decoders::new(isa).run(&block, &[], src.len(), false, &ctx);
+            assert_all_ok(&r, &src, &ctx);
+            let (second, n) = split_parts(&block, src.len()).unwrap()[1];
+            let Ok(Block::Coded(p)) = parse(second, n) else {
+                panic!("{ctx}: raw");
+            };
+            assert_eq!(p.offs.contains(&65_535), found, "{ctx}: {:?}", p.offs);
+        }
+    }
+}
+
+/// Behind a part without matches, the step of the search starts large, so that data that cannot be
+/// compressed takes little time. A part that has matches is still found out, and the parts behind it are
+/// as small as ever.
+#[test]
+fn a_part_with_matches_behind_one_without() {
+    let good = gen("json", 9, 2 * PART);
+    let alone = simdlz::block::compress(&good).unwrap();
+    let alone = split_parts(&alone, 2 * PART).unwrap()[1].0.len();
+    let src = [gen("random", 9, PART), good].concat();
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        let block = encode_all(&mut c, &src, None, "weak");
+        assert_all_ok(
+            &Decoders::new(isa).run(&block, &[], src.len(), false, "weak"),
+            &src,
+            "weak",
+        );
+        let parts = split_parts(&block, src.len()).unwrap();
+        let [raw, second, third] = [0, 1, 2].map(|i| parts[i].0.len());
+        assert_eq!(raw, PART);
+        assert!(second < PART / 2, "{second}");
+        assert!(third.abs_diff(alone) < 100, "{third} {alone}");
+    }
+}
+
+/// Matches of every length up to 700 bytes, and some longer ones, at offsets from 5 on. From 97 bytes on
+/// they take a token with a length behind it, and never more tokens than a shorter match.
+#[test]
+fn long_matches() {
+    for isa in isas() {
+        let mut c = Compressor::with_isa(isa).unwrap();
+        let mut d = Decoders::new(isa);
+        let lengths = (33..=700).chain([4000, 60_000, 65_535 - 340]);
+        for m in lengths {
+            for off in [5, 31, 32, 33, 300] {
+                let mut src = gen("random", m as u64, off);
+                for _ in 0..m {
+                    src.push(src[src.len() - off]);
+                }
+                src.extend(gen("random", 1, 40));
+                let ctx = format!("{m} bytes at {off} ({isa:?})");
+                let block = encode_all(&mut c, &src, None, &ctx);
+                assert_all_ok(&d.run(&block, &[], src.len(), false, &ctx), &src, &ctx);
+                if off < 32 {
+                    continue;
+                }
+                let Ok(Block::Coded(p)) = parse(&block, src.len()) else {
+                    panic!("{ctx}: raw");
+                };
+                let long = ops_of(&p.toks)
+                    .iter()
+                    .filter(|s| s.unwrap().ml > 32)
+                    .count();
+                assert_eq!(long > 0, m >= 97, "{ctx}");
+                let literals = literal_ops(&src[..off]).len();
+                assert!(p.toks.len() <= literals + 6, "{ctx}: {:?}", p.toks);
             }
         }
     }
@@ -644,7 +769,7 @@ fn seeded_random_round_trips() {
         let n = match r.below(4) {
             0 => r.range(1, 64),
             1 => r.range(1, 4096),
-            2 => r.range(4096, MAX_BLOCK_SIZE),
+            2 => r.range(4096, PART),
             _ => [1, 31, 32, 33, 4096, 65_536][r.below(6) as usize],
         };
         let kind = KINDS[r.below(KINDS.len() as u64) as usize];

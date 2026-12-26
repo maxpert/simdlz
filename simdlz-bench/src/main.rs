@@ -1,8 +1,8 @@
 //! simdlz against LZ4 (level 1), zstd (level 1) and ZXC (level 3) on independent blocks, with a
-//! dictionary of up to 64 KiB and without one, on one thread.
+//! dictionary of up to 64 KiB and without one, on one thread. Blocks of more than 64 KiB take none.
 //!
 //! ```sh
-//! SIMDLZ_DATA=<dir> cargo run -p simdlz-bench --release -- [block-size] [passes] [mode]
+//! SIMDLZ_DATA=<dir> cargo run -p simdlz-bench --release -- [block-size] [passes] [mode] [codecs]
 //! ```
 //!
 //! BENCHMARKS.md, "Running the benchmark", describes the data and the method.
@@ -13,8 +13,6 @@ use std::hint::black_box;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
-
-use codecs::Codec;
 
 /// Bytes read from each file, and how many of them train the dictionaries.
 const PER_FILE: usize = 8 << 20;
@@ -90,9 +88,18 @@ fn run() -> Result<(), String> {
         Some("exact") => Mode::Exact,
         Some(other) => return Err(format!("mode {other:?} is not in-order, random or exact")),
     };
-    if args.len() > 3 {
-        return Err("usage: simdlz-bench [block-size] [passes] [mode]".into());
+    if args.len() > 4 {
+        return Err("usage: simdlz-bench [block-size] [passes] [mode] [codecs]".into());
     }
+    // Without a list, all of them. A name stands for the codec with a dictionary and without one.
+    let only: Vec<&str> = args
+        .get(3)
+        .map_or(Vec::new(), |list| list.split(',').collect());
+    const NAMES: [&str; 4] = ["simdlz", "lz4", "zstd", "zxc"];
+    if let Some(other) = only.iter().find(|name| !NAMES.contains(name)) {
+        return Err(format!("codec {other:?} is not simdlz, lz4, zstd or zxc"));
+    }
+    let wanted = |name: &str| only.is_empty() || only.contains(&name.trim_end_matches("+dict"));
     let block = argument(&args, 0, "block size", 4096)?;
     let passes = argument(&args, 1, "passes", 31)?;
     if block > simdlz::MAX_BLOCK_SIZE {
@@ -130,7 +137,7 @@ fn run() -> Result<(), String> {
         .iter()
         .map(|(_, data)| {
             data.iter()
-                .map(|(_, bytes)| Run::new(bytes, block, mode))
+                .map(|(_, bytes)| Run::new(bytes, block, mode, &wanted))
                 .collect()
         })
         .collect();
@@ -222,7 +229,7 @@ fn read(path: &Path, block: usize) -> Result<Vec<u8>, String> {
 /// One data set with the codecs prepared for it.
 struct Run<'a> {
     test: &'a [u8],
-    codecs: Vec<(&'static str, Box<dyn Codec>)>,
+    codecs: Vec<codecs::Named>,
     /// Per codec, the compressed blocks.
     blocks: Vec<Vec<Vec<u8>>>,
     /// The blocks in the order in which they are decompressed.
@@ -236,11 +243,14 @@ struct Run<'a> {
 
 impl<'a> Run<'a> {
     /// Trains the dictionaries and checks every block of every codec.
-    fn new(bytes: &'a [u8], block: usize, mode: Mode) -> Self {
+    fn new(bytes: &'a [u8], block: usize, mode: Mode, wanted: &dyn Fn(&str) -> bool) -> Self {
         let (training, test) = bytes.split_at(TRAINING);
         let (mut codecs, room) = match mode {
-            Mode::Exact => (codecs::exact(block), block),
-            _ => (codecs::all(training, block), codecs::output_len(block)),
+            Mode::Exact => (codecs::exact(block, wanted), block),
+            _ => (
+                codecs::all(training, block, wanted),
+                codecs::output_len(block),
+            ),
         };
         let mut buf = vec![0u8; 2 * block + 1024];
         let mut out = vec![0u8; room];

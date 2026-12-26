@@ -60,6 +60,8 @@ E1 random-1-65536 65536 freq3-train64k enc:e88f186d7eb67df3 ok:e88f186d7eb67df3
 E1 random-1-65536 65536 replay-train64k enc:e88f186d7eb67df3 ok:e88f186d7eb67df3
 E1 random-1-65536 65536 freq3-small enc:e88f186d7eb67df3 ok:e88f186d7eb67df3
 E1 random-1-65536 65536 freq3-one enc:e88f186d7eb67df3 ok:e88f186d7eb67df3
+E1 random-1-200000 200000 none enc:a0c4c1d93479c5f4 ok:9b34d40d6e6c9fd1
+E1 random-1-1048576 1048576 none enc:b0615e061f07e99e ok:8bfd7dde7d16f105
 E1 zero-1-1 1 none enc:c44bdff4074eecdb ok:c44bdff4074eecdb @26500+1
 E1 zero-1-1 1 freq3-train64k enc:c44bdff4074eecdb ok:c44bdff4074eecdb @26501+1
 E1 zero-1-1 1 replay-train64k enc:c44bdff4074eecdb ok:c44bdff4074eecdb @26502+1
@@ -75,291 +77,303 @@ E1 zero-1-5 5 freq3-train64k enc:e864e5893a273242 ok:e864e5893a273242 @26520+5
 E1 zero-1-5 5 replay-train64k enc:e864e5893a273242 ok:e864e5893a273242 @26525+5
 E1 zero-1-5 5 freq3-small enc:e864e5893a273242 ok:e864e5893a273242 @26530+5
 E1 zero-1-5 5 freq3-one enc:e864e5893a273242 ok:e864e5893a273242 @26535+5
-E1 zero-1-31 31 none enc:df00a26a670012fc ok:46968602e8f3e5e0 @26540+15
-E1 zero-1-31 31 freq3-train64k enc:0344d99cadbc12dd ok:46968602e8f3e5e0 @26555+16
-E1 zero-1-31 31 replay-train64k enc:0344d99cadbc12dd ok:46968602e8f3e5e0 @26571+16
-E1 zero-1-31 31 freq3-small enc:0344d99cadbc12dd ok:46968602e8f3e5e0 @26587+16
-E1 zero-1-31 31 freq3-one enc:0344d99cadbc12dd ok:46968602e8f3e5e0 @26603+16
-E1 zero-1-32 32 none enc:45812248732559fb ok:a057271c9071c99d @26619+15
-E1 zero-1-32 32 freq3-train64k enc:bddac0d4b938221c ok:a057271c9071c99d @26634+16
-E1 zero-1-32 32 replay-train64k enc:bddac0d4b938221c ok:a057271c9071c99d @26650+16
-E1 zero-1-32 32 freq3-small enc:bddac0d4b938221c ok:a057271c9071c99d @26666+16
-E1 zero-1-32 32 freq3-one enc:bddac0d4b938221c ok:a057271c9071c99d @26682+16
-E1 zero-1-33 33 none enc:bf3d4682162d09fa ok:b04859b19481d612 @26698+16
-E1 zero-1-33 33 freq3-train64k enc:6bf659617c5d1734 ok:b04859b19481d612 @26714+17
-E1 zero-1-33 33 replay-train64k enc:6bf659617c5d1734 ok:b04859b19481d612 @26731+17
-E1 zero-1-33 33 freq3-small enc:6bf659617c5d1734 ok:b04859b19481d612 @26748+17
-E1 zero-1-33 33 freq3-one enc:6bf659617c5d1734 ok:b04859b19481d612 @26765+17
-E1 zero-1-100 100 none enc:cbf2c105c3d49cf8 ok:801fedc74ccd608c @26782+20
-E1 zero-1-100 100 freq3-train64k enc:bf520adf30bfa1bf ok:801fedc74ccd608c @26802+21
-E1 zero-1-100 100 replay-train64k enc:bf520adf30bfa1bf ok:801fedc74ccd608c @26823+21
-E1 zero-1-100 100 freq3-small enc:bf520adf30bfa1bf ok:801fedc74ccd608c @26844+21
-E1 zero-1-100 100 freq3-one enc:bf520adf30bfa1bf ok:801fedc74ccd608c @26865+21
-E1 zero-1-1000 1000 none enc:9d5dcbeace05d6e3 ok:24c1ea6074dd588c @26886+48
-E1 zero-1-1000 1000 freq3-train64k enc:03064b385727feb3 ok:24c1ea6074dd588c @26934+49
-E1 zero-1-1000 1000 replay-train64k enc:03064b385727feb3 ok:24c1ea6074dd588c @26983+49
-E1 zero-1-1000 1000 freq3-small enc:03064b385727feb3 ok:24c1ea6074dd588c @27032+49
-E1 zero-1-1000 1000 freq3-one enc:03064b385727feb3 ok:24c1ea6074dd588c @27081+49
-E1 zero-1-4096 4096 none enc:862e6cec83bb9fd8 ok:93d76fe148c689ba @27130+144
-E1 zero-1-4096 4096 freq3-train64k enc:0b74aa2967fea17c ok:93d76fe148c689ba @27274+145
-E1 zero-1-4096 4096 replay-train64k enc:0b74aa2967fea17c ok:93d76fe148c689ba @27419+145
-E1 zero-1-4096 4096 freq3-small enc:0b74aa2967fea17c ok:93d76fe148c689ba @27564+145
-E1 zero-1-4096 4096 freq3-one enc:0b74aa2967fea17c ok:93d76fe148c689ba @27709+145
-E1 zero-1-65536 65536 none enc:b53ac4d3e97a700d ok:33b202d302b65caa
-E1 zero-1-65536 65536 freq3-train64k enc:b53ac4d3e97a700d ok:33b202d302b65caa
-E1 zero-1-65536 65536 replay-train64k enc:b53ac4d3e97a700d ok:33b202d302b65caa
-E1 zero-1-65536 65536 freq3-small enc:b53ac4d3e97a700d ok:33b202d302b65caa
-E1 zero-1-65536 65536 freq3-one enc:b53ac4d3e97a700d ok:33b202d302b65caa
-E1 ff-1-1 1 none enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27854+1
-E1 ff-1-1 1 freq3-train64k enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27855+1
-E1 ff-1-1 1 replay-train64k enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27856+1
-E1 ff-1-1 1 freq3-small enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27857+1
-E1 ff-1-1 1 freq3-one enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27858+1
-E1 ff-1-2 2 none enc:b25805c594dec06b ok:b25805c594dec06b @27859+2
-E1 ff-1-2 2 freq3-train64k enc:b25805c594dec06b ok:b25805c594dec06b @27861+2
-E1 ff-1-2 2 replay-train64k enc:b25805c594dec06b ok:b25805c594dec06b @27863+2
-E1 ff-1-2 2 freq3-small enc:b25805c594dec06b ok:b25805c594dec06b @27865+2
-E1 ff-1-2 2 freq3-one enc:b25805c594dec06b ok:b25805c594dec06b @27867+2
-E1 ff-1-5 5 none enc:2db9003b6765d307 ok:2db9003b6765d307 @27869+5
-E1 ff-1-5 5 freq3-train64k enc:2db9003b6765d307 ok:2db9003b6765d307 @27874+5
-E1 ff-1-5 5 replay-train64k enc:2db9003b6765d307 ok:2db9003b6765d307 @27879+5
-E1 ff-1-5 5 freq3-small enc:2db9003b6765d307 ok:2db9003b6765d307 @27884+5
-E1 ff-1-5 5 freq3-one enc:2db9003b6765d307 ok:2db9003b6765d307 @27889+5
-E1 ff-1-31 31 none enc:5f2782c52c164e32 ok:8494dc3e6af21e81 @27894+15
-E1 ff-1-31 31 freq3-train64k enc:3b88eeb6faeadd6d ok:8494dc3e6af21e81 @27909+16
-E1 ff-1-31 31 replay-train64k enc:3b88eeb6faeadd6d ok:8494dc3e6af21e81 @27925+16
-E1 ff-1-31 31 freq3-small enc:3b88eeb6faeadd6d ok:8494dc3e6af21e81 @27941+16
-E1 ff-1-31 31 freq3-one enc:6a39c22543c8612a ok:8494dc3e6af21e81 @27957+15
-E1 ff-1-32 32 none enc:513c58f13e5b6ae9 ok:36f6a79eeaf603f2 @27972+15
-E1 ff-1-32 32 freq3-train64k enc:e28c87b8ab964631 ok:36f6a79eeaf603f2 @27987+16
-E1 ff-1-32 32 replay-train64k enc:e28c87b8ab964631 ok:36f6a79eeaf603f2 @28003+16
-E1 ff-1-32 32 freq3-small enc:e28c87b8ab964631 ok:36f6a79eeaf603f2 @28019+16
-E1 ff-1-32 32 freq3-one enc:15225ace040bd1b0 ok:36f6a79eeaf603f2 @28035+16
-E1 ff-1-33 33 none enc:21a32713d5637513 ok:2d8804858802c6c5 @28051+16
-E1 ff-1-33 33 freq3-train64k enc:b627f11784e310b0 ok:2d8804858802c6c5 @28067+17
-E1 ff-1-33 33 replay-train64k enc:b627f11784e310b0 ok:2d8804858802c6c5 @28084+17
-E1 ff-1-33 33 freq3-small enc:b627f11784e310b0 ok:2d8804858802c6c5 @28101+17
-E1 ff-1-33 33 freq3-one enc:bf6fb5667541c11a ok:2d8804858802c6c5 @28118+16
-E1 ff-1-100 100 none enc:b5cbf6df7b4e05c9 ok:13547f0e31d7b095 @28134+20
-E1 ff-1-100 100 freq3-train64k enc:70d6174654057307 ok:13547f0e31d7b095 @28154+21
-E1 ff-1-100 100 replay-train64k enc:70d6174654057307 ok:13547f0e31d7b095 @28175+21
-E1 ff-1-100 100 freq3-small enc:70d6174654057307 ok:13547f0e31d7b095 @28196+21
-E1 ff-1-100 100 freq3-one enc:c3a3bfc45164769f ok:13547f0e31d7b095 @28217+20
-E1 ff-1-1000 1000 none enc:9572bbee5322b73a ok:b1211256da66eec0 @28237+48
-E1 ff-1-1000 1000 freq3-train64k enc:1f7544349d85d3eb ok:b1211256da66eec0 @28285+49
-E1 ff-1-1000 1000 replay-train64k enc:1f7544349d85d3eb ok:b1211256da66eec0 @28334+49
-E1 ff-1-1000 1000 freq3-small enc:1f7544349d85d3eb ok:b1211256da66eec0 @28383+49
-E1 ff-1-1000 1000 freq3-one enc:e1d4fc433895db4d ok:b1211256da66eec0 @28432+48
-E1 ff-1-4096 4096 none enc:d6e99332d8be9d70 ok:074cfac273851dd6 @28480+144
-E1 ff-1-4096 4096 freq3-train64k enc:baa05e271d1d4d31 ok:074cfac273851dd6 @28624+145
-E1 ff-1-4096 4096 replay-train64k enc:baa05e271d1d4d31 ok:074cfac273851dd6 @28769+145
-E1 ff-1-4096 4096 freq3-small enc:baa05e271d1d4d31 ok:074cfac273851dd6 @28914+145
-E1 ff-1-4096 4096 freq3-one enc:d756af4207c145d1 ok:074cfac273851dd6 @29059+145
-E1 ff-1-65536 65536 none enc:25460a40556c27e2 ok:18244f924ecf01a7
-E1 ff-1-65536 65536 freq3-train64k enc:25460a40556c27e2 ok:18244f924ecf01a7
-E1 ff-1-65536 65536 replay-train64k enc:25460a40556c27e2 ok:18244f924ecf01a7
-E1 ff-1-65536 65536 freq3-small enc:25460a40556c27e2 ok:18244f924ecf01a7
-E1 ff-1-65536 65536 freq3-one enc:431fdc4202363345 ok:18244f924ecf01a7
-E1 runs-1-1 1 none enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @29204+1
-E1 runs-1-1 1 freq3-train64k enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @29205+1
-E1 runs-1-1 1 replay-train64k enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @29206+1
-E1 runs-1-1 1 freq3-small enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @29207+1
-E1 runs-1-1 1 freq3-one enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @29208+1
-E1 runs-1-2 2 none enc:6fbec73f81d7708d ok:6fbec73f81d7708d @29209+2
-E1 runs-1-2 2 freq3-train64k enc:6fbec73f81d7708d ok:6fbec73f81d7708d @29211+2
-E1 runs-1-2 2 replay-train64k enc:6fbec73f81d7708d ok:6fbec73f81d7708d @29213+2
-E1 runs-1-2 2 freq3-small enc:6fbec73f81d7708d ok:6fbec73f81d7708d @29215+2
-E1 runs-1-2 2 freq3-one enc:6fbec73f81d7708d ok:6fbec73f81d7708d @29217+2
-E1 runs-1-5 5 none enc:b14cab621623a765 ok:b14cab621623a765 @29219+5
-E1 runs-1-5 5 freq3-train64k enc:b14cab621623a765 ok:b14cab621623a765 @29224+5
-E1 runs-1-5 5 replay-train64k enc:b14cab621623a765 ok:b14cab621623a765 @29229+5
-E1 runs-1-5 5 freq3-small enc:b14cab621623a765 ok:b14cab621623a765 @29234+5
-E1 runs-1-5 5 freq3-one enc:b14cab621623a765 ok:b14cab621623a765 @29239+5
-E1 runs-1-31 31 none enc:bbe4a303752527e0 ok:345bccd328817739 @29244+21
-E1 runs-1-31 31 freq3-train64k enc:7248c5bf403f98a5 ok:345bccd328817739 @29265+22
-E1 runs-1-31 31 replay-train64k enc:7248c5bf403f98a5 ok:345bccd328817739 @29287+22
-E1 runs-1-31 31 freq3-small enc:7248c5bf403f98a5 ok:345bccd328817739 @29309+22
-E1 runs-1-31 31 freq3-one enc:7248c5bf403f98a5 ok:345bccd328817739 @29331+22
-E1 runs-1-32 32 none enc:bc6506d3827b264d ok:19831d9e4f54faae @29353+22
-E1 runs-1-32 32 freq3-train64k enc:616c2abf59938610 ok:19831d9e4f54faae @29375+23
-E1 runs-1-32 32 replay-train64k enc:616c2abf59938610 ok:19831d9e4f54faae @29398+23
-E1 runs-1-32 32 freq3-small enc:616c2abf59938610 ok:19831d9e4f54faae @29421+23
-E1 runs-1-32 32 freq3-one enc:616c2abf59938610 ok:19831d9e4f54faae @29444+23
-E1 runs-1-33 33 none enc:7c0695c327d4ee15 ok:6c327175be9b5980 @29467+23
-E1 runs-1-33 33 freq3-train64k enc:4cce0e86ebb375d4 ok:6c327175be9b5980 @29490+24
-E1 runs-1-33 33 replay-train64k enc:4cce0e86ebb375d4 ok:6c327175be9b5980 @29514+24
-E1 runs-1-33 33 freq3-small enc:4cce0e86ebb375d4 ok:6c327175be9b5980 @29538+24
-E1 runs-1-33 33 freq3-one enc:4cce0e86ebb375d4 ok:6c327175be9b5980 @29562+24
-E1 runs-1-100 100 none enc:a70e26f57746b072 ok:5cc1b1e651610b5a @29586+70
-E1 runs-1-100 100 freq3-train64k enc:b10e3db41ea6aaf4 ok:5cc1b1e651610b5a @29656+72
-E1 runs-1-100 100 replay-train64k enc:b10e3db41ea6aaf4 ok:5cc1b1e651610b5a @29728+72
-E1 runs-1-100 100 freq3-small enc:b10e3db41ea6aaf4 ok:5cc1b1e651610b5a @29800+72
-E1 runs-1-100 100 freq3-one enc:b10e3db41ea6aaf4 ok:5cc1b1e651610b5a @29872+72
-E1 runs-1-1000 1000 none enc:f7fcdd1786ac63dc ok:e1f0d93ca95c71cb @29944+529
-E1 runs-1-1000 1000 freq3-train64k enc:5c66062b8d189fbb ok:e1f0d93ca95c71cb @30473+557
-E1 runs-1-1000 1000 replay-train64k enc:5c66062b8d189fbb ok:e1f0d93ca95c71cb @31030+557
-E1 runs-1-1000 1000 freq3-small enc:5c66062b8d189fbb ok:e1f0d93ca95c71cb @31587+557
-E1 runs-1-1000 1000 freq3-one enc:5c66062b8d189fbb ok:e1f0d93ca95c71cb @32144+557
-E1 runs-1-4096 4096 none enc:e3bc2b443fe79553 ok:2bb4b2e62e51ab9c @32701+2177
-E1 runs-1-4096 4096 freq3-train64k enc:7b390c871ad8e94f ok:2bb4b2e62e51ab9c @34878+2296
-E1 runs-1-4096 4096 replay-train64k enc:7b390c871ad8e94f ok:2bb4b2e62e51ab9c @37174+2296
-E1 runs-1-4096 4096 freq3-small enc:7b390c871ad8e94f ok:2bb4b2e62e51ab9c @39470+2296
-E1 runs-1-4096 4096 freq3-one enc:7b390c871ad8e94f ok:2bb4b2e62e51ab9c @41766+2296
-E1 runs-1-65536 65536 none enc:25679ce34fb99e69 ok:5859aec34a04b050
-E1 runs-1-65536 65536 freq3-train64k enc:0ec9e6f7e793573a ok:5859aec34a04b050
-E1 runs-1-65536 65536 replay-train64k enc:0ec9e6f7e793573a ok:5859aec34a04b050
-E1 runs-1-65536 65536 freq3-small enc:0ec9e6f7e793573a ok:5859aec34a04b050
-E1 runs-1-65536 65536 freq3-one enc:0ec9e6f7e793573a ok:5859aec34a04b050
-E1 text-1-1 1 none enc:f2386670cff0b396 ok:f2386670cff0b396 @44062+1
-E1 text-1-1 1 freq3-train64k enc:f2386670cff0b396 ok:f2386670cff0b396 @44063+1
-E1 text-1-1 1 replay-train64k enc:f2386670cff0b396 ok:f2386670cff0b396 @44064+1
-E1 text-1-1 1 freq3-small enc:f2386670cff0b396 ok:f2386670cff0b396 @44065+1
-E1 text-1-1 1 freq3-one enc:f2386670cff0b396 ok:f2386670cff0b396 @44066+1
-E1 text-1-2 2 none enc:30021356d1dfa958 ok:30021356d1dfa958 @44067+2
-E1 text-1-2 2 freq3-train64k enc:30021356d1dfa958 ok:30021356d1dfa958 @44069+2
-E1 text-1-2 2 replay-train64k enc:30021356d1dfa958 ok:30021356d1dfa958 @44071+2
-E1 text-1-2 2 freq3-small enc:30021356d1dfa958 ok:30021356d1dfa958 @44073+2
-E1 text-1-2 2 freq3-one enc:30021356d1dfa958 ok:30021356d1dfa958 @44075+2
-E1 text-1-5 5 none enc:85a51db487f3674d ok:85a51db487f3674d @44077+5
-E1 text-1-5 5 freq3-train64k enc:85a51db487f3674d ok:85a51db487f3674d @44082+5
-E1 text-1-5 5 replay-train64k enc:85a51db487f3674d ok:85a51db487f3674d @44087+5
-E1 text-1-5 5 freq3-small enc:85a51db487f3674d ok:85a51db487f3674d @44092+5
-E1 text-1-5 5 freq3-one enc:85a51db487f3674d ok:85a51db487f3674d @44097+5
-E1 text-1-31 31 none enc:dfd20feedb0b4b91 ok:dfd20feedb0b4b91 @44102+31
-E1 text-1-31 31 freq3-train64k enc:32e9395c0eae460a ok:dfd20feedb0b4b91 @44133+18
-E1 text-1-31 31 replay-train64k enc:24770e4876bba99b ok:dfd20feedb0b4b91 @44151+18
-E1 text-1-31 31 freq3-small enc:dfd20feedb0b4b91 ok:dfd20feedb0b4b91 @44169+31
-E1 text-1-31 31 freq3-one enc:dfd20feedb0b4b91 ok:dfd20feedb0b4b91 @44200+31
-E1 text-1-32 32 none enc:e388f38488fee1d6 ok:e388f38488fee1d6 @44231+32
-E1 text-1-32 32 freq3-train64k enc:9bc9b8dfb0953261 ok:e388f38488fee1d6 @44263+19
-E1 text-1-32 32 replay-train64k enc:2bb45212ede39251 ok:e388f38488fee1d6 @44282+19
-E1 text-1-32 32 freq3-small enc:e388f38488fee1d6 ok:e388f38488fee1d6 @44301+32
-E1 text-1-32 32 freq3-one enc:e388f38488fee1d6 ok:e388f38488fee1d6 @44333+32
-E1 text-1-33 33 none enc:bf603acb501a587a ok:bf603acb501a587a @44365+33
-E1 text-1-33 33 freq3-train64k enc:db65c92782615436 ok:bf603acb501a587a @44398+20
-E1 text-1-33 33 replay-train64k enc:c53d5607cf84c94b ok:bf603acb501a587a @44418+20
-E1 text-1-33 33 freq3-small enc:bf603acb501a587a ok:bf603acb501a587a @44438+33
-E1 text-1-33 33 freq3-one enc:bf603acb501a587a ok:bf603acb501a587a @44471+33
-E1 text-1-100 100 none enc:648000cbdb1d904d ok:648000cbdb1d904d @44504+100
-E1 text-1-100 100 freq3-train64k enc:da1efab6a88f7c5d ok:648000cbdb1d904d @44604+44
-E1 text-1-100 100 replay-train64k enc:f29af1cc22994b63 ok:648000cbdb1d904d @44648+43
-E1 text-1-100 100 freq3-small enc:648000cbdb1d904d ok:648000cbdb1d904d @44691+100
-E1 text-1-100 100 freq3-one enc:648000cbdb1d904d ok:648000cbdb1d904d @44791+100
-E1 text-1-1000 1000 none enc:da4e6a331f4a59a9 ok:e32fdf6c7986dc27 @44891+807
-E1 text-1-1000 1000 freq3-train64k enc:a4c5df2fbb11d3bf ok:e32fdf6c7986dc27 @45698+408
-E1 text-1-1000 1000 replay-train64k enc:85139ca47b22b434 ok:e32fdf6c7986dc27 @46106+422
-E1 text-1-1000 1000 freq3-small enc:85fa5ba5095f768b ok:e32fdf6c7986dc27 @46528+832
-E1 text-1-1000 1000 freq3-one enc:85fa5ba5095f768b ok:e32fdf6c7986dc27 @47360+832
-E1 text-1-4096 4096 none enc:3888d930efbfa80a ok:ed1dcc7b55a58098 @48192+2453
-E1 text-1-4096 4096 freq3-train64k enc:053f5138e2778418 ok:ed1dcc7b55a58098 @50645+1714
-E1 text-1-4096 4096 replay-train64k enc:569fa2f03bc39331 ok:ed1dcc7b55a58098 @52359+1749
-E1 text-1-4096 4096 freq3-small enc:abc01baa5dfff4b3 ok:ed1dcc7b55a58098 @54108+2668
-E1 text-1-4096 4096 freq3-one enc:abc01baa5dfff4b3 ok:ed1dcc7b55a58098 @56776+2668
-E1 text-1-65536 65536 none enc:f0059da1cca5833a ok:f2f7bb02b7d9f5f0
-E1 text-1-65536 65536 freq3-train64k enc:90235e023b840c3f ok:f2f7bb02b7d9f5f0
-E1 text-1-65536 65536 replay-train64k enc:9a36ada331f520c9 ok:f2f7bb02b7d9f5f0
-E1 text-1-65536 65536 freq3-small enc:f85d035b45e89381 ok:f2f7bb02b7d9f5f0
-E1 text-1-65536 65536 freq3-one enc:f85d035b45e89381 ok:f2f7bb02b7d9f5f0
-E1 json-1-1 1 none enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @59444+1
-E1 json-1-1 1 freq3-train64k enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @59445+1
-E1 json-1-1 1 replay-train64k enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @59446+1
-E1 json-1-1 1 freq3-small enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @59447+1
-E1 json-1-1 1 freq3-one enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @59448+1
-E1 json-1-2 2 none enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @59449+2
-E1 json-1-2 2 freq3-train64k enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @59451+2
-E1 json-1-2 2 replay-train64k enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @59453+2
-E1 json-1-2 2 freq3-small enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @59455+2
-E1 json-1-2 2 freq3-one enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @59457+2
-E1 json-1-5 5 none enc:e24dfd504871cd03 ok:e24dfd504871cd03 @59459+5
-E1 json-1-5 5 freq3-train64k enc:e24dfd504871cd03 ok:e24dfd504871cd03 @59464+5
-E1 json-1-5 5 replay-train64k enc:e24dfd504871cd03 ok:e24dfd504871cd03 @59469+5
-E1 json-1-5 5 freq3-small enc:e24dfd504871cd03 ok:e24dfd504871cd03 @59474+5
-E1 json-1-5 5 freq3-one enc:e24dfd504871cd03 ok:e24dfd504871cd03 @59479+5
-E1 json-1-31 31 none enc:9bad0b46ec8bfcc5 ok:9bad0b46ec8bfcc5 @59484+31
-E1 json-1-31 31 freq3-train64k enc:d43275c1f9769b75 ok:9bad0b46ec8bfcc5 @59515+16
-E1 json-1-31 31 replay-train64k enc:774753078f529548 ok:9bad0b46ec8bfcc5 @59531+16
-E1 json-1-31 31 freq3-small enc:9bad0b46ec8bfcc5 ok:9bad0b46ec8bfcc5 @59547+31
-E1 json-1-31 31 freq3-one enc:9bad0b46ec8bfcc5 ok:9bad0b46ec8bfcc5 @59578+31
-E1 json-1-32 32 none enc:07af162c393b473d ok:07af162c393b473d @59609+32
-E1 json-1-32 32 freq3-train64k enc:1169f4aaf9ebf46f ok:07af162c393b473d @59641+16
-E1 json-1-32 32 replay-train64k enc:8b1fdf7403f6b44f ok:07af162c393b473d @59657+16
-E1 json-1-32 32 freq3-small enc:07af162c393b473d ok:07af162c393b473d @59673+32
-E1 json-1-32 32 freq3-one enc:07af162c393b473d ok:07af162c393b473d @59705+32
-E1 json-1-33 33 none enc:bc66c343595438ad ok:bc66c343595438ad @59737+33
-E1 json-1-33 33 freq3-train64k enc:a623b44642550068 ok:bc66c343595438ad @59770+16
-E1 json-1-33 33 replay-train64k enc:6bd3ac41edd6c744 ok:bc66c343595438ad @59786+16
-E1 json-1-33 33 freq3-small enc:bc66c343595438ad ok:bc66c343595438ad @59802+33
-E1 json-1-33 33 freq3-one enc:bc66c343595438ad ok:bc66c343595438ad @59835+33
-E1 json-1-100 100 none enc:f52aa09cd250caa2 ok:f52aa09cd250caa2 @59868+100
-E1 json-1-100 100 freq3-train64k enc:44cd1f048c25a407 ok:f52aa09cd250caa2 @59968+40
-E1 json-1-100 100 replay-train64k enc:b2f74bda63d245ab ok:f52aa09cd250caa2 @60008+40
-E1 json-1-100 100 freq3-small enc:f52aa09cd250caa2 ok:f52aa09cd250caa2 @60048+100
-E1 json-1-100 100 freq3-one enc:f52aa09cd250caa2 ok:f52aa09cd250caa2 @60148+100
-E1 json-1-1000 1000 none enc:7573f8fc1ec719a2 ok:f883b78d0bc4b43d @60248+488
-E1 json-1-1000 1000 freq3-train64k enc:a06d40be236e8a74 ok:f883b78d0bc4b43d @60736+342
-E1 json-1-1000 1000 replay-train64k enc:a855e6fe0708f95e ok:f883b78d0bc4b43d @61078+325
-E1 json-1-1000 1000 freq3-small enc:f907355ed83d1cde ok:f883b78d0bc4b43d @61403+511
-E1 json-1-1000 1000 freq3-one enc:f907355ed83d1cde ok:f883b78d0bc4b43d @61914+511
-E1 json-1-4096 4096 none enc:d9ca1e3c5eb06529 ok:a438075521a3553d @62425+1530
-E1 json-1-4096 4096 freq3-train64k enc:d05489c82f198250 ok:a438075521a3553d @63955+1383
-E1 json-1-4096 4096 replay-train64k enc:69600622243ad8fd ok:a438075521a3553d @65338+1338
-E1 json-1-4096 4096 freq3-small enc:91fcc770623a75c9 ok:a438075521a3553d @66676+1667
-E1 json-1-4096 4096 freq3-one enc:91fcc770623a75c9 ok:a438075521a3553d @68343+1667
-E1 json-1-65536 65536 none enc:bd2bcca709ecca97 ok:7ffb4b0aa1dfa95a
-E1 json-1-65536 65536 freq3-train64k enc:58d2c6bb45a9b26e ok:7ffb4b0aa1dfa95a
-E1 json-1-65536 65536 replay-train64k enc:d0712d3b96fb1f6b ok:7ffb4b0aa1dfa95a
-E1 json-1-65536 65536 freq3-small enc:c094e9a03d99e01d ok:7ffb4b0aa1dfa95a
-E1 json-1-65536 65536 freq3-one enc:c094e9a03d99e01d ok:7ffb4b0aa1dfa95a
-E1 mixed-1-1 1 none enc:634f605949bbd098 ok:634f605949bbd098 @70010+1
-E1 mixed-1-1 1 freq3-train64k enc:634f605949bbd098 ok:634f605949bbd098 @70011+1
-E1 mixed-1-1 1 replay-train64k enc:634f605949bbd098 ok:634f605949bbd098 @70012+1
-E1 mixed-1-1 1 freq3-small enc:634f605949bbd098 ok:634f605949bbd098 @70013+1
-E1 mixed-1-1 1 freq3-one enc:634f605949bbd098 ok:634f605949bbd098 @70014+1
-E1 mixed-1-2 2 none enc:94390bc4520ab110 ok:94390bc4520ab110 @70015+2
-E1 mixed-1-2 2 freq3-train64k enc:94390bc4520ab110 ok:94390bc4520ab110 @70017+2
-E1 mixed-1-2 2 replay-train64k enc:94390bc4520ab110 ok:94390bc4520ab110 @70019+2
-E1 mixed-1-2 2 freq3-small enc:94390bc4520ab110 ok:94390bc4520ab110 @70021+2
-E1 mixed-1-2 2 freq3-one enc:94390bc4520ab110 ok:94390bc4520ab110 @70023+2
-E1 mixed-1-5 5 none enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @70025+5
-E1 mixed-1-5 5 freq3-train64k enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @70030+5
-E1 mixed-1-5 5 replay-train64k enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @70035+5
-E1 mixed-1-5 5 freq3-small enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @70040+5
-E1 mixed-1-5 5 freq3-one enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @70045+5
-E1 mixed-1-31 31 none enc:19929194571392ca ok:f46e398efd6f3fab @70050+24
-E1 mixed-1-31 31 freq3-train64k enc:a4d6d415724d07e6 ok:f46e398efd6f3fab @70074+25
-E1 mixed-1-31 31 replay-train64k enc:a4d6d415724d07e6 ok:f46e398efd6f3fab @70099+25
-E1 mixed-1-31 31 freq3-small enc:a4d6d415724d07e6 ok:f46e398efd6f3fab @70124+25
-E1 mixed-1-31 31 freq3-one enc:a4d6d415724d07e6 ok:f46e398efd6f3fab @70149+25
-E1 mixed-1-32 32 none enc:06f718f17e23d50c ok:7fd8ecddc374d71b @70174+25
-E1 mixed-1-32 32 freq3-train64k enc:6bbc2a015f949d48 ok:7fd8ecddc374d71b @70199+26
-E1 mixed-1-32 32 replay-train64k enc:6bbc2a015f949d48 ok:7fd8ecddc374d71b @70225+26
-E1 mixed-1-32 32 freq3-small enc:6bbc2a015f949d48 ok:7fd8ecddc374d71b @70251+26
-E1 mixed-1-32 32 freq3-one enc:6bbc2a015f949d48 ok:7fd8ecddc374d71b @70277+26
-E1 mixed-1-33 33 none enc:3abacf06ddd8e868 ok:aaf0889822da22af @70303+25
-E1 mixed-1-33 33 freq3-train64k enc:4255379bf9872d2f ok:aaf0889822da22af @70328+26
-E1 mixed-1-33 33 replay-train64k enc:4255379bf9872d2f ok:aaf0889822da22af @70354+26
-E1 mixed-1-33 33 freq3-small enc:4255379bf9872d2f ok:aaf0889822da22af @70380+26
-E1 mixed-1-33 33 freq3-one enc:4255379bf9872d2f ok:aaf0889822da22af @70406+26
-E1 mixed-1-100 100 none enc:20b0ee647298a3bc ok:e25ef1da46397287 @70432+67
-E1 mixed-1-100 100 freq3-train64k enc:a6bd9cb25aa8a52f ok:e25ef1da46397287 @70499+69
-E1 mixed-1-100 100 replay-train64k enc:a6bd9cb25aa8a52f ok:e25ef1da46397287 @70568+69
-E1 mixed-1-100 100 freq3-small enc:a6bd9cb25aa8a52f ok:e25ef1da46397287 @70637+69
-E1 mixed-1-100 100 freq3-one enc:a6bd9cb25aa8a52f ok:e25ef1da46397287 @70706+69
-E1 mixed-1-1000 1000 none enc:2bfc7606b4ee5fb5 ok:4ec505b0f6fba880 @70775+683
-E1 mixed-1-1000 1000 freq3-train64k enc:3f94e273a0772256 ok:4ec505b0f6fba880 @71458+571
-E1 mixed-1-1000 1000 replay-train64k enc:6c1810d46830d807 ok:4ec505b0f6fba880 @72029+569
-E1 mixed-1-1000 1000 freq3-small enc:b45bd70c853a6886 ok:4ec505b0f6fba880 @72598+704
-E1 mixed-1-1000 1000 freq3-one enc:b45bd70c853a6886 ok:4ec505b0f6fba880 @73302+704
-E1 mixed-1-4096 4096 none enc:a8b56b19ec1742a5 ok:c76abedbfde965ad @74006+2196
-E1 mixed-1-4096 4096 freq3-train64k enc:e4e3ac66d4d321fc ok:c76abedbfde965ad @76202+1934
-E1 mixed-1-4096 4096 replay-train64k enc:69caa6f7a7c55051 ok:c76abedbfde965ad @78136+1904
-E1 mixed-1-4096 4096 freq3-small enc:c6770f49ff7a6b45 ok:c76abedbfde965ad @80040+2277
-E1 mixed-1-4096 4096 freq3-one enc:c6770f49ff7a6b45 ok:c76abedbfde965ad @82317+2277
-E1 mixed-1-65536 65536 none enc:1dbeb525bbe2bd2a ok:e148b51ce29b7972
-E1 mixed-1-65536 65536 freq3-train64k enc:e9d355a1bde9260c ok:e148b51ce29b7972
-E1 mixed-1-65536 65536 replay-train64k enc:06dbad47f44e2467 ok:e148b51ce29b7972
-E1 mixed-1-65536 65536 freq3-small enc:88c36c6f17b4b62e ok:e148b51ce29b7972
-E1 mixed-1-65536 65536 freq3-one enc:88c36c6f17b4b62e ok:e148b51ce29b7972
+E1 zero-1-31 31 none enc:ebd215a7ede3c82f ok:46968602e8f3e5e0 @26540+15
+E1 zero-1-31 31 freq3-train64k enc:fb7853ec8ab48c98 ok:46968602e8f3e5e0 @26555+16
+E1 zero-1-31 31 replay-train64k enc:fb7853ec8ab48c98 ok:46968602e8f3e5e0 @26571+16
+E1 zero-1-31 31 freq3-small enc:fb7853ec8ab48c98 ok:46968602e8f3e5e0 @26587+16
+E1 zero-1-31 31 freq3-one enc:fb7853ec8ab48c98 ok:46968602e8f3e5e0 @26603+16
+E1 zero-1-32 32 none enc:bb520ac96d15f086 ok:a057271c9071c99d @26619+15
+E1 zero-1-32 32 freq3-train64k enc:b8f986ba5e613de0 ok:a057271c9071c99d @26634+16
+E1 zero-1-32 32 replay-train64k enc:b8f986ba5e613de0 ok:a057271c9071c99d @26650+16
+E1 zero-1-32 32 freq3-small enc:b8f986ba5e613de0 ok:a057271c9071c99d @26666+16
+E1 zero-1-32 32 freq3-one enc:b8f986ba5e613de0 ok:a057271c9071c99d @26682+16
+E1 zero-1-33 33 none enc:c415f1cf99895389 ok:b04859b19481d612 @26698+16
+E1 zero-1-33 33 freq3-train64k enc:0cd61f2e25e723a8 ok:b04859b19481d612 @26714+17
+E1 zero-1-33 33 replay-train64k enc:0cd61f2e25e723a8 ok:b04859b19481d612 @26731+17
+E1 zero-1-33 33 freq3-small enc:0cd61f2e25e723a8 ok:b04859b19481d612 @26748+17
+E1 zero-1-33 33 freq3-one enc:0cd61f2e25e723a8 ok:b04859b19481d612 @26765+17
+E1 zero-1-100 100 none enc:94989861d01f78a5 ok:801fedc74ccd608c @26782+20
+E1 zero-1-100 100 freq3-train64k enc:7e95e61fc89da402 ok:801fedc74ccd608c @26802+21
+E1 zero-1-100 100 replay-train64k enc:7e95e61fc89da402 ok:801fedc74ccd608c @26823+21
+E1 zero-1-100 100 freq3-small enc:7e95e61fc89da402 ok:801fedc74ccd608c @26844+21
+E1 zero-1-100 100 freq3-one enc:7e95e61fc89da402 ok:801fedc74ccd608c @26865+21
+E1 zero-1-1000 1000 none enc:34188a2f93b8bc37 ok:24c1ea6074dd588c @26886+23
+E1 zero-1-1000 1000 freq3-train64k enc:bd4e5d83685e5e81 ok:24c1ea6074dd588c @26909+24
+E1 zero-1-1000 1000 replay-train64k enc:bd4e5d83685e5e81 ok:24c1ea6074dd588c @26933+24
+E1 zero-1-1000 1000 freq3-small enc:bd4e5d83685e5e81 ok:24c1ea6074dd588c @26957+24
+E1 zero-1-1000 1000 freq3-one enc:bd4e5d83685e5e81 ok:24c1ea6074dd588c @26981+24
+E1 zero-1-4096 4096 none enc:a25ea4dd6f6cb01f ok:93d76fe148c689ba @27005+23
+E1 zero-1-4096 4096 freq3-train64k enc:d8bfd4e28787f7cb ok:93d76fe148c689ba @27028+24
+E1 zero-1-4096 4096 replay-train64k enc:d8bfd4e28787f7cb ok:93d76fe148c689ba @27052+24
+E1 zero-1-4096 4096 freq3-small enc:d8bfd4e28787f7cb ok:93d76fe148c689ba @27076+24
+E1 zero-1-4096 4096 freq3-one enc:d8bfd4e28787f7cb ok:93d76fe148c689ba @27100+24
+E1 zero-1-65536 65536 none enc:e687c51f98189b6a ok:33b202d302b65caa
+E1 zero-1-65536 65536 freq3-train64k enc:e687c51f98189b6a ok:33b202d302b65caa
+E1 zero-1-65536 65536 replay-train64k enc:e687c51f98189b6a ok:33b202d302b65caa
+E1 zero-1-65536 65536 freq3-small enc:e687c51f98189b6a ok:33b202d302b65caa
+E1 zero-1-65536 65536 freq3-one enc:e687c51f98189b6a ok:33b202d302b65caa
+E1 zero-1-200000 200000 none enc:250ef541a1911010 ok:91c9851cfe25f231
+E1 zero-1-1048576 1048576 none enc:c8cefa6da69e9516 ok:918780b90550bf34
+E1 ff-1-1 1 none enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27124+1
+E1 ff-1-1 1 freq3-train64k enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27125+1
+E1 ff-1-1 1 replay-train64k enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27126+1
+E1 ff-1-1 1 freq3-small enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27127+1
+E1 ff-1-1 1 freq3-one enc:d6bcec3c6b29d72e ok:d6bcec3c6b29d72e @27128+1
+E1 ff-1-2 2 none enc:b25805c594dec06b ok:b25805c594dec06b @27129+2
+E1 ff-1-2 2 freq3-train64k enc:b25805c594dec06b ok:b25805c594dec06b @27131+2
+E1 ff-1-2 2 replay-train64k enc:b25805c594dec06b ok:b25805c594dec06b @27133+2
+E1 ff-1-2 2 freq3-small enc:b25805c594dec06b ok:b25805c594dec06b @27135+2
+E1 ff-1-2 2 freq3-one enc:b25805c594dec06b ok:b25805c594dec06b @27137+2
+E1 ff-1-5 5 none enc:2db9003b6765d307 ok:2db9003b6765d307 @27139+5
+E1 ff-1-5 5 freq3-train64k enc:2db9003b6765d307 ok:2db9003b6765d307 @27144+5
+E1 ff-1-5 5 replay-train64k enc:2db9003b6765d307 ok:2db9003b6765d307 @27149+5
+E1 ff-1-5 5 freq3-small enc:2db9003b6765d307 ok:2db9003b6765d307 @27154+5
+E1 ff-1-5 5 freq3-one enc:2db9003b6765d307 ok:2db9003b6765d307 @27159+5
+E1 ff-1-31 31 none enc:7a89670384dea2aa ok:8494dc3e6af21e81 @27164+15
+E1 ff-1-31 31 freq3-train64k enc:8f7cb78608a6eeae ok:8494dc3e6af21e81 @27179+16
+E1 ff-1-31 31 replay-train64k enc:8f7cb78608a6eeae ok:8494dc3e6af21e81 @27195+16
+E1 ff-1-31 31 freq3-small enc:8f7cb78608a6eeae ok:8494dc3e6af21e81 @27211+16
+E1 ff-1-31 31 freq3-one enc:8f7cb78608a6eeae ok:8494dc3e6af21e81 @27227+16
+E1 ff-1-32 32 none enc:a3991d168c647146 ok:36f6a79eeaf603f2 @27243+15
+E1 ff-1-32 32 freq3-train64k enc:6a4bfbd2dd7ff4b3 ok:36f6a79eeaf603f2 @27258+16
+E1 ff-1-32 32 replay-train64k enc:6a4bfbd2dd7ff4b3 ok:36f6a79eeaf603f2 @27274+16
+E1 ff-1-32 32 freq3-small enc:6a4bfbd2dd7ff4b3 ok:36f6a79eeaf603f2 @27290+16
+E1 ff-1-32 32 freq3-one enc:6a4bfbd2dd7ff4b3 ok:36f6a79eeaf603f2 @27306+16
+E1 ff-1-33 33 none enc:2ce441286c32d48f ok:2d8804858802c6c5 @27322+16
+E1 ff-1-33 33 freq3-train64k enc:82e2399ba84465c5 ok:2d8804858802c6c5 @27338+17
+E1 ff-1-33 33 replay-train64k enc:82e2399ba84465c5 ok:2d8804858802c6c5 @27355+17
+E1 ff-1-33 33 freq3-small enc:82e2399ba84465c5 ok:2d8804858802c6c5 @27372+17
+E1 ff-1-33 33 freq3-one enc:82e2399ba84465c5 ok:2d8804858802c6c5 @27389+17
+E1 ff-1-100 100 none enc:1688bd7c1939bd7f ok:13547f0e31d7b095 @27406+20
+E1 ff-1-100 100 freq3-train64k enc:bc6c5d52d7433e08 ok:13547f0e31d7b095 @27426+21
+E1 ff-1-100 100 replay-train64k enc:bc6c5d52d7433e08 ok:13547f0e31d7b095 @27447+21
+E1 ff-1-100 100 freq3-small enc:bc6c5d52d7433e08 ok:13547f0e31d7b095 @27468+21
+E1 ff-1-100 100 freq3-one enc:bc6c5d52d7433e08 ok:13547f0e31d7b095 @27489+21
+E1 ff-1-1000 1000 none enc:bf559aaf09414b2d ok:b1211256da66eec0 @27510+23
+E1 ff-1-1000 1000 freq3-train64k enc:2f2e54b9d2180518 ok:b1211256da66eec0 @27533+24
+E1 ff-1-1000 1000 replay-train64k enc:2f2e54b9d2180518 ok:b1211256da66eec0 @27557+24
+E1 ff-1-1000 1000 freq3-small enc:2f2e54b9d2180518 ok:b1211256da66eec0 @27581+24
+E1 ff-1-1000 1000 freq3-one enc:2f2e54b9d2180518 ok:b1211256da66eec0 @27605+24
+E1 ff-1-4096 4096 none enc:3ae7b515613cafd9 ok:074cfac273851dd6 @27629+23
+E1 ff-1-4096 4096 freq3-train64k enc:46cf7d23c47fec50 ok:074cfac273851dd6 @27652+24
+E1 ff-1-4096 4096 replay-train64k enc:46cf7d23c47fec50 ok:074cfac273851dd6 @27676+24
+E1 ff-1-4096 4096 freq3-small enc:46cf7d23c47fec50 ok:074cfac273851dd6 @27700+24
+E1 ff-1-4096 4096 freq3-one enc:46cf7d23c47fec50 ok:074cfac273851dd6 @27724+24
+E1 ff-1-65536 65536 none enc:b282ac0651c23745 ok:18244f924ecf01a7
+E1 ff-1-65536 65536 freq3-train64k enc:b282ac0651c23745 ok:18244f924ecf01a7
+E1 ff-1-65536 65536 replay-train64k enc:b282ac0651c23745 ok:18244f924ecf01a7
+E1 ff-1-65536 65536 freq3-small enc:b282ac0651c23745 ok:18244f924ecf01a7
+E1 ff-1-65536 65536 freq3-one enc:b282ac0651c23745 ok:18244f924ecf01a7
+E1 ff-1-200000 200000 none enc:bc4d8d3ea73db4e8 ok:505cb03a8255efdb
+E1 ff-1-1048576 1048576 none enc:4b383a909b846e00 ok:4e1847f7933211ea
+E1 runs-1-1 1 none enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @27748+1
+E1 runs-1-1 1 freq3-train64k enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @27749+1
+E1 runs-1-1 1 replay-train64k enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @27750+1
+E1 runs-1-1 1 freq3-small enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @27751+1
+E1 runs-1-1 1 freq3-one enc:c89bd4ac74cf4c0f ok:c89bd4ac74cf4c0f @27752+1
+E1 runs-1-2 2 none enc:6fbec73f81d7708d ok:6fbec73f81d7708d @27753+2
+E1 runs-1-2 2 freq3-train64k enc:6fbec73f81d7708d ok:6fbec73f81d7708d @27755+2
+E1 runs-1-2 2 replay-train64k enc:6fbec73f81d7708d ok:6fbec73f81d7708d @27757+2
+E1 runs-1-2 2 freq3-small enc:6fbec73f81d7708d ok:6fbec73f81d7708d @27759+2
+E1 runs-1-2 2 freq3-one enc:6fbec73f81d7708d ok:6fbec73f81d7708d @27761+2
+E1 runs-1-5 5 none enc:b14cab621623a765 ok:b14cab621623a765 @27763+5
+E1 runs-1-5 5 freq3-train64k enc:b14cab621623a765 ok:b14cab621623a765 @27768+5
+E1 runs-1-5 5 replay-train64k enc:b14cab621623a765 ok:b14cab621623a765 @27773+5
+E1 runs-1-5 5 freq3-small enc:b14cab621623a765 ok:b14cab621623a765 @27778+5
+E1 runs-1-5 5 freq3-one enc:b14cab621623a765 ok:b14cab621623a765 @27783+5
+E1 runs-1-31 31 none enc:f65dc6e9592e8ab9 ok:345bccd328817739 @27788+21
+E1 runs-1-31 31 freq3-train64k enc:e6abe0767784ea0f ok:345bccd328817739 @27809+22
+E1 runs-1-31 31 replay-train64k enc:e6abe0767784ea0f ok:345bccd328817739 @27831+22
+E1 runs-1-31 31 freq3-small enc:e6abe0767784ea0f ok:345bccd328817739 @27853+22
+E1 runs-1-31 31 freq3-one enc:e6abe0767784ea0f ok:345bccd328817739 @27875+22
+E1 runs-1-32 32 none enc:65fd40d6bd2a9e27 ok:19831d9e4f54faae @27897+22
+E1 runs-1-32 32 freq3-train64k enc:3de67716bcde3534 ok:19831d9e4f54faae @27919+23
+E1 runs-1-32 32 replay-train64k enc:3de67716bcde3534 ok:19831d9e4f54faae @27942+23
+E1 runs-1-32 32 freq3-small enc:3de67716bcde3534 ok:19831d9e4f54faae @27965+23
+E1 runs-1-32 32 freq3-one enc:3de67716bcde3534 ok:19831d9e4f54faae @27988+23
+E1 runs-1-33 33 none enc:0854de6e370f5005 ok:6c327175be9b5980 @28011+23
+E1 runs-1-33 33 freq3-train64k enc:b3b9d6ad117d914f ok:6c327175be9b5980 @28034+24
+E1 runs-1-33 33 replay-train64k enc:b3b9d6ad117d914f ok:6c327175be9b5980 @28058+24
+E1 runs-1-33 33 freq3-small enc:b3b9d6ad117d914f ok:6c327175be9b5980 @28082+24
+E1 runs-1-33 33 freq3-one enc:b3b9d6ad117d914f ok:6c327175be9b5980 @28106+24
+E1 runs-1-100 100 none enc:2593cf70d53796c8 ok:5cc1b1e651610b5a @28130+70
+E1 runs-1-100 100 freq3-train64k enc:f2267b4a01c2dbcf ok:5cc1b1e651610b5a @28200+72
+E1 runs-1-100 100 replay-train64k enc:f2267b4a01c2dbcf ok:5cc1b1e651610b5a @28272+72
+E1 runs-1-100 100 freq3-small enc:f2267b4a01c2dbcf ok:5cc1b1e651610b5a @28344+72
+E1 runs-1-100 100 freq3-one enc:f2267b4a01c2dbcf ok:5cc1b1e651610b5a @28416+72
+E1 runs-1-1000 1000 none enc:716a01f825abd3c6 ok:e1f0d93ca95c71cb @28488+529
+E1 runs-1-1000 1000 freq3-train64k enc:fc2c91e9c8addb81 ok:e1f0d93ca95c71cb @29017+557
+E1 runs-1-1000 1000 replay-train64k enc:fc2c91e9c8addb81 ok:e1f0d93ca95c71cb @29574+557
+E1 runs-1-1000 1000 freq3-small enc:fc2c91e9c8addb81 ok:e1f0d93ca95c71cb @30131+557
+E1 runs-1-1000 1000 freq3-one enc:fc2c91e9c8addb81 ok:e1f0d93ca95c71cb @30688+557
+E1 runs-1-4096 4096 none enc:28fee40c64f1fee7 ok:2bb4b2e62e51ab9c @31245+2177
+E1 runs-1-4096 4096 freq3-train64k enc:60438653f50a92db ok:2bb4b2e62e51ab9c @33422+2296
+E1 runs-1-4096 4096 replay-train64k enc:60438653f50a92db ok:2bb4b2e62e51ab9c @35718+2296
+E1 runs-1-4096 4096 freq3-small enc:60438653f50a92db ok:2bb4b2e62e51ab9c @38014+2296
+E1 runs-1-4096 4096 freq3-one enc:60438653f50a92db ok:2bb4b2e62e51ab9c @40310+2296
+E1 runs-1-65536 65536 none enc:0b4c3fa46ea1deca ok:5859aec34a04b050
+E1 runs-1-65536 65536 freq3-train64k enc:b8aca41cb1ebc7ab ok:5859aec34a04b050
+E1 runs-1-65536 65536 replay-train64k enc:b8aca41cb1ebc7ab ok:5859aec34a04b050
+E1 runs-1-65536 65536 freq3-small enc:b8aca41cb1ebc7ab ok:5859aec34a04b050
+E1 runs-1-65536 65536 freq3-one enc:b8aca41cb1ebc7ab ok:5859aec34a04b050
+E1 runs-1-200000 200000 none enc:f79fa29cfc8e560e ok:b5ef153e0475d6ab
+E1 runs-1-1048576 1048576 none enc:af4c72083ce16119 ok:c970aba66ad06db7
+E1 text-1-1 1 none enc:f2386670cff0b396 ok:f2386670cff0b396 @42606+1
+E1 text-1-1 1 freq3-train64k enc:f2386670cff0b396 ok:f2386670cff0b396 @42607+1
+E1 text-1-1 1 replay-train64k enc:f2386670cff0b396 ok:f2386670cff0b396 @42608+1
+E1 text-1-1 1 freq3-small enc:f2386670cff0b396 ok:f2386670cff0b396 @42609+1
+E1 text-1-1 1 freq3-one enc:f2386670cff0b396 ok:f2386670cff0b396 @42610+1
+E1 text-1-2 2 none enc:30021356d1dfa958 ok:30021356d1dfa958 @42611+2
+E1 text-1-2 2 freq3-train64k enc:30021356d1dfa958 ok:30021356d1dfa958 @42613+2
+E1 text-1-2 2 replay-train64k enc:30021356d1dfa958 ok:30021356d1dfa958 @42615+2
+E1 text-1-2 2 freq3-small enc:30021356d1dfa958 ok:30021356d1dfa958 @42617+2
+E1 text-1-2 2 freq3-one enc:30021356d1dfa958 ok:30021356d1dfa958 @42619+2
+E1 text-1-5 5 none enc:85a51db487f3674d ok:85a51db487f3674d @42621+5
+E1 text-1-5 5 freq3-train64k enc:85a51db487f3674d ok:85a51db487f3674d @42626+5
+E1 text-1-5 5 replay-train64k enc:85a51db487f3674d ok:85a51db487f3674d @42631+5
+E1 text-1-5 5 freq3-small enc:85a51db487f3674d ok:85a51db487f3674d @42636+5
+E1 text-1-5 5 freq3-one enc:85a51db487f3674d ok:85a51db487f3674d @42641+5
+E1 text-1-31 31 none enc:dfd20feedb0b4b91 ok:dfd20feedb0b4b91 @42646+31
+E1 text-1-31 31 freq3-train64k enc:32e9395c0eae460a ok:dfd20feedb0b4b91 @42677+18
+E1 text-1-31 31 replay-train64k enc:24770e4876bba99b ok:dfd20feedb0b4b91 @42695+18
+E1 text-1-31 31 freq3-small enc:dfd20feedb0b4b91 ok:dfd20feedb0b4b91 @42713+31
+E1 text-1-31 31 freq3-one enc:dfd20feedb0b4b91 ok:dfd20feedb0b4b91 @42744+31
+E1 text-1-32 32 none enc:e388f38488fee1d6 ok:e388f38488fee1d6 @42775+32
+E1 text-1-32 32 freq3-train64k enc:9bc9b8dfb0953261 ok:e388f38488fee1d6 @42807+19
+E1 text-1-32 32 replay-train64k enc:2bb45212ede39251 ok:e388f38488fee1d6 @42826+19
+E1 text-1-32 32 freq3-small enc:e388f38488fee1d6 ok:e388f38488fee1d6 @42845+32
+E1 text-1-32 32 freq3-one enc:e388f38488fee1d6 ok:e388f38488fee1d6 @42877+32
+E1 text-1-33 33 none enc:bf603acb501a587a ok:bf603acb501a587a @42909+33
+E1 text-1-33 33 freq3-train64k enc:db65c92782615436 ok:bf603acb501a587a @42942+20
+E1 text-1-33 33 replay-train64k enc:c53d5607cf84c94b ok:bf603acb501a587a @42962+20
+E1 text-1-33 33 freq3-small enc:bf603acb501a587a ok:bf603acb501a587a @42982+33
+E1 text-1-33 33 freq3-one enc:bf603acb501a587a ok:bf603acb501a587a @43015+33
+E1 text-1-100 100 none enc:648000cbdb1d904d ok:648000cbdb1d904d @43048+100
+E1 text-1-100 100 freq3-train64k enc:da1efab6a88f7c5d ok:648000cbdb1d904d @43148+44
+E1 text-1-100 100 replay-train64k enc:f29af1cc22994b63 ok:648000cbdb1d904d @43192+43
+E1 text-1-100 100 freq3-small enc:648000cbdb1d904d ok:648000cbdb1d904d @43235+100
+E1 text-1-100 100 freq3-one enc:648000cbdb1d904d ok:648000cbdb1d904d @43335+100
+E1 text-1-1000 1000 none enc:078759f11ae31ebd ok:e32fdf6c7986dc27 @43435+807
+E1 text-1-1000 1000 freq3-train64k enc:5129488c0d425fbd ok:e32fdf6c7986dc27 @44242+408
+E1 text-1-1000 1000 replay-train64k enc:811a8198cf91ab96 ok:e32fdf6c7986dc27 @44650+422
+E1 text-1-1000 1000 freq3-small enc:ac071f9197e4d842 ok:e32fdf6c7986dc27 @45072+832
+E1 text-1-1000 1000 freq3-one enc:ac071f9197e4d842 ok:e32fdf6c7986dc27 @45904+832
+E1 text-1-4096 4096 none enc:760b45552aad4570 ok:ed1dcc7b55a58098 @46736+2453
+E1 text-1-4096 4096 freq3-train64k enc:25f891150d6be7e2 ok:ed1dcc7b55a58098 @49189+1714
+E1 text-1-4096 4096 replay-train64k enc:d75b62729f07dbee ok:ed1dcc7b55a58098 @50903+1749
+E1 text-1-4096 4096 freq3-small enc:759168a73f305156 ok:ed1dcc7b55a58098 @52652+2668
+E1 text-1-4096 4096 freq3-one enc:759168a73f305156 ok:ed1dcc7b55a58098 @55320+2668
+E1 text-1-65536 65536 none enc:2b1476b742b342b7 ok:f2f7bb02b7d9f5f0
+E1 text-1-65536 65536 freq3-train64k enc:bd6babc177cb910b ok:f2f7bb02b7d9f5f0
+E1 text-1-65536 65536 replay-train64k enc:e1d339a81b8e2ffd ok:f2f7bb02b7d9f5f0
+E1 text-1-65536 65536 freq3-small enc:7a164df6364c9a52 ok:f2f7bb02b7d9f5f0
+E1 text-1-65536 65536 freq3-one enc:7a164df6364c9a52 ok:f2f7bb02b7d9f5f0
+E1 text-1-200000 200000 none enc:6e6d6b7bab0e5c9f ok:39e65c710ae2a1a8
+E1 text-1-1048576 1048576 none enc:a704235011177657 ok:aa7f245e5eb6ad93
+E1 json-1-1 1 none enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @57988+1
+E1 json-1-1 1 freq3-train64k enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @57989+1
+E1 json-1-1 1 replay-train64k enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @57990+1
+E1 json-1-1 1 freq3-small enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @57991+1
+E1 json-1-1 1 freq3-one enc:c2346e20f5a5dd1e ok:c2346e20f5a5dd1e @57992+1
+E1 json-1-2 2 none enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @57993+2
+E1 json-1-2 2 freq3-train64k enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @57995+2
+E1 json-1-2 2 replay-train64k enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @57997+2
+E1 json-1-2 2 freq3-small enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @57999+2
+E1 json-1-2 2 freq3-one enc:5350fc6e380e7bd2 ok:5350fc6e380e7bd2 @58001+2
+E1 json-1-5 5 none enc:e24dfd504871cd03 ok:e24dfd504871cd03 @58003+5
+E1 json-1-5 5 freq3-train64k enc:e24dfd504871cd03 ok:e24dfd504871cd03 @58008+5
+E1 json-1-5 5 replay-train64k enc:e24dfd504871cd03 ok:e24dfd504871cd03 @58013+5
+E1 json-1-5 5 freq3-small enc:e24dfd504871cd03 ok:e24dfd504871cd03 @58018+5
+E1 json-1-5 5 freq3-one enc:e24dfd504871cd03 ok:e24dfd504871cd03 @58023+5
+E1 json-1-31 31 none enc:9bad0b46ec8bfcc5 ok:9bad0b46ec8bfcc5 @58028+31
+E1 json-1-31 31 freq3-train64k enc:28d63e83b5ab978a ok:9bad0b46ec8bfcc5 @58059+16
+E1 json-1-31 31 replay-train64k enc:a170003872a66cbc ok:9bad0b46ec8bfcc5 @58075+16
+E1 json-1-31 31 freq3-small enc:9bad0b46ec8bfcc5 ok:9bad0b46ec8bfcc5 @58091+31
+E1 json-1-31 31 freq3-one enc:9bad0b46ec8bfcc5 ok:9bad0b46ec8bfcc5 @58122+31
+E1 json-1-32 32 none enc:07af162c393b473d ok:07af162c393b473d @58153+32
+E1 json-1-32 32 freq3-train64k enc:72d239559300cf1c ok:07af162c393b473d @58185+16
+E1 json-1-32 32 replay-train64k enc:262c61ac88c03720 ok:07af162c393b473d @58201+16
+E1 json-1-32 32 freq3-small enc:07af162c393b473d ok:07af162c393b473d @58217+32
+E1 json-1-32 32 freq3-one enc:07af162c393b473d ok:07af162c393b473d @58249+32
+E1 json-1-33 33 none enc:bc66c343595438ad ok:bc66c343595438ad @58281+33
+E1 json-1-33 33 freq3-train64k enc:ef3fe61672230a0e ok:bc66c343595438ad @58314+16
+E1 json-1-33 33 replay-train64k enc:fd3ae20ae837d61d ok:bc66c343595438ad @58330+16
+E1 json-1-33 33 freq3-small enc:bc66c343595438ad ok:bc66c343595438ad @58346+33
+E1 json-1-33 33 freq3-one enc:bc66c343595438ad ok:bc66c343595438ad @58379+33
+E1 json-1-100 100 none enc:f52aa09cd250caa2 ok:f52aa09cd250caa2 @58412+100
+E1 json-1-100 100 freq3-train64k enc:adf7ff348d36247a ok:f52aa09cd250caa2 @58512+40
+E1 json-1-100 100 replay-train64k enc:fb54b7d073beeb22 ok:f52aa09cd250caa2 @58552+40
+E1 json-1-100 100 freq3-small enc:f52aa09cd250caa2 ok:f52aa09cd250caa2 @58592+100
+E1 json-1-100 100 freq3-one enc:f52aa09cd250caa2 ok:f52aa09cd250caa2 @58692+100
+E1 json-1-1000 1000 none enc:77fff865b80c3edc ok:f883b78d0bc4b43d @58792+488
+E1 json-1-1000 1000 freq3-train64k enc:b54318303f8d0fe4 ok:f883b78d0bc4b43d @59280+342
+E1 json-1-1000 1000 replay-train64k enc:24de6ad1a64d0ed0 ok:f883b78d0bc4b43d @59622+325
+E1 json-1-1000 1000 freq3-small enc:7aa744f8bb6a007f ok:f883b78d0bc4b43d @59947+511
+E1 json-1-1000 1000 freq3-one enc:7aa744f8bb6a007f ok:f883b78d0bc4b43d @60458+511
+E1 json-1-4096 4096 none enc:596cb96733e33fbf ok:a438075521a3553d @60969+1530
+E1 json-1-4096 4096 freq3-train64k enc:4770dff8ef01b2b6 ok:a438075521a3553d @62499+1383
+E1 json-1-4096 4096 replay-train64k enc:20675cec9b5bcd23 ok:a438075521a3553d @63882+1338
+E1 json-1-4096 4096 freq3-small enc:cd1cc7b4c33bf61f ok:a438075521a3553d @65220+1667
+E1 json-1-4096 4096 freq3-one enc:cd1cc7b4c33bf61f ok:a438075521a3553d @66887+1667
+E1 json-1-65536 65536 none enc:bf0db3177d8d54cb ok:7ffb4b0aa1dfa95a
+E1 json-1-65536 65536 freq3-train64k enc:29a82bf1f2ba5566 ok:7ffb4b0aa1dfa95a
+E1 json-1-65536 65536 replay-train64k enc:370a62b16a0e7494 ok:7ffb4b0aa1dfa95a
+E1 json-1-65536 65536 freq3-small enc:ef5c147586da13ee ok:7ffb4b0aa1dfa95a
+E1 json-1-65536 65536 freq3-one enc:ef5c147586da13ee ok:7ffb4b0aa1dfa95a
+E1 json-1-200000 200000 none enc:b3ac303ee093b0a4 ok:768b11353c4197cc
+E1 json-1-1048576 1048576 none enc:4fa9bb71bbdb60bf ok:cf87e95e9b7ffb25
+E1 mixed-1-1 1 none enc:634f605949bbd098 ok:634f605949bbd098 @68554+1
+E1 mixed-1-1 1 freq3-train64k enc:634f605949bbd098 ok:634f605949bbd098 @68555+1
+E1 mixed-1-1 1 replay-train64k enc:634f605949bbd098 ok:634f605949bbd098 @68556+1
+E1 mixed-1-1 1 freq3-small enc:634f605949bbd098 ok:634f605949bbd098 @68557+1
+E1 mixed-1-1 1 freq3-one enc:634f605949bbd098 ok:634f605949bbd098 @68558+1
+E1 mixed-1-2 2 none enc:94390bc4520ab110 ok:94390bc4520ab110 @68559+2
+E1 mixed-1-2 2 freq3-train64k enc:94390bc4520ab110 ok:94390bc4520ab110 @68561+2
+E1 mixed-1-2 2 replay-train64k enc:94390bc4520ab110 ok:94390bc4520ab110 @68563+2
+E1 mixed-1-2 2 freq3-small enc:94390bc4520ab110 ok:94390bc4520ab110 @68565+2
+E1 mixed-1-2 2 freq3-one enc:94390bc4520ab110 ok:94390bc4520ab110 @68567+2
+E1 mixed-1-5 5 none enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @68569+5
+E1 mixed-1-5 5 freq3-train64k enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @68574+5
+E1 mixed-1-5 5 replay-train64k enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @68579+5
+E1 mixed-1-5 5 freq3-small enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @68584+5
+E1 mixed-1-5 5 freq3-one enc:a1f900db49bc57f6 ok:a1f900db49bc57f6 @68589+5
+E1 mixed-1-31 31 none enc:dd8d2631ad67cac8 ok:f46e398efd6f3fab @68594+24
+E1 mixed-1-31 31 freq3-train64k enc:82e84f35119ece76 ok:f46e398efd6f3fab @68618+25
+E1 mixed-1-31 31 replay-train64k enc:82e84f35119ece76 ok:f46e398efd6f3fab @68643+25
+E1 mixed-1-31 31 freq3-small enc:82e84f35119ece76 ok:f46e398efd6f3fab @68668+25
+E1 mixed-1-31 31 freq3-one enc:82e84f35119ece76 ok:f46e398efd6f3fab @68693+25
+E1 mixed-1-32 32 none enc:4ce485fe55eab56a ok:7fd8ecddc374d71b @68718+25
+E1 mixed-1-32 32 freq3-train64k enc:671253f012adfaf5 ok:7fd8ecddc374d71b @68743+26
+E1 mixed-1-32 32 replay-train64k enc:671253f012adfaf5 ok:7fd8ecddc374d71b @68769+26
+E1 mixed-1-32 32 freq3-small enc:671253f012adfaf5 ok:7fd8ecddc374d71b @68795+26
+E1 mixed-1-32 32 freq3-one enc:671253f012adfaf5 ok:7fd8ecddc374d71b @68821+26
+E1 mixed-1-33 33 none enc:d7375c629e993d09 ok:aaf0889822da22af @68847+25
+E1 mixed-1-33 33 freq3-train64k enc:545196db021a9e44 ok:aaf0889822da22af @68872+26
+E1 mixed-1-33 33 replay-train64k enc:545196db021a9e44 ok:aaf0889822da22af @68898+26
+E1 mixed-1-33 33 freq3-small enc:545196db021a9e44 ok:aaf0889822da22af @68924+26
+E1 mixed-1-33 33 freq3-one enc:545196db021a9e44 ok:aaf0889822da22af @68950+26
+E1 mixed-1-100 100 none enc:14e3b19ababf7f9b ok:e25ef1da46397287 @68976+67
+E1 mixed-1-100 100 freq3-train64k enc:66d0adade6a0ee2b ok:e25ef1da46397287 @69043+69
+E1 mixed-1-100 100 replay-train64k enc:66d0adade6a0ee2b ok:e25ef1da46397287 @69112+69
+E1 mixed-1-100 100 freq3-small enc:66d0adade6a0ee2b ok:e25ef1da46397287 @69181+69
+E1 mixed-1-100 100 freq3-one enc:66d0adade6a0ee2b ok:e25ef1da46397287 @69250+69
+E1 mixed-1-1000 1000 none enc:1d29b6768fc2eff2 ok:4ec505b0f6fba880 @69319+683
+E1 mixed-1-1000 1000 freq3-train64k enc:89c26317c94f5f6e ok:4ec505b0f6fba880 @70002+571
+E1 mixed-1-1000 1000 replay-train64k enc:3637e70f9558d946 ok:4ec505b0f6fba880 @70573+569
+E1 mixed-1-1000 1000 freq3-small enc:345237f366f33b67 ok:4ec505b0f6fba880 @71142+704
+E1 mixed-1-1000 1000 freq3-one enc:345237f366f33b67 ok:4ec505b0f6fba880 @71846+704
+E1 mixed-1-4096 4096 none enc:733d0ae6506aad40 ok:c76abedbfde965ad @72550+2179
+E1 mixed-1-4096 4096 freq3-train64k enc:c6c6c5b41ab1c125 ok:c76abedbfde965ad @74729+1917
+E1 mixed-1-4096 4096 replay-train64k enc:4ef13ee413ebf26b ok:c76abedbfde965ad @76646+1887
+E1 mixed-1-4096 4096 freq3-small enc:f94f7159d2c2be83 ok:c76abedbfde965ad @78533+2260
+E1 mixed-1-4096 4096 freq3-one enc:f94f7159d2c2be83 ok:c76abedbfde965ad @80793+2260
+E1 mixed-1-65536 65536 none enc:a986a5bc25a26bae ok:e148b51ce29b7972
+E1 mixed-1-65536 65536 freq3-train64k enc:5ec4c60c6acb58b0 ok:e148b51ce29b7972
+E1 mixed-1-65536 65536 replay-train64k enc:b27a5ca37c8910a7 ok:e148b51ce29b7972
+E1 mixed-1-65536 65536 freq3-small enc:2aad7db60ee098ca ok:e148b51ce29b7972
+E1 mixed-1-65536 65536 freq3-one enc:2aad7db60ee098ca ok:e148b51ce29b7972
+E1 mixed-1-200000 200000 none enc:3a43c37449323604 ok:798b19cd24c73f80
+E1 mixed-1-1048576 1048576 none enc:c8c302e669ed56e9 ok:3201064972a68a3d
 D1 raw-1 1 none gen:a921e3704fda881d ok:a921e3704fda881d
 D1 raw-2 2 none gen:e0ddbd3b8606de93 ok:e0ddbd3b8606de93
 D1 raw-3 3 none gen:2aa0455d7880b12e ok:2aa0455d7880b12e
@@ -367,141 +381,197 @@ D1 raw-20 20 none gen:abaaa580a035703e ok:abaaa580a035703e
 D1 raw-4096 4096 none gen:0381935473af07df ok:0381935473af07df
 D1 raw-65536 65536 none gen:5995c963a811227b ok:5995c963a811227b
 D1 raw-65536-ff 65536 none gen:18244f924ecf01a7 ok:18244f924ecf01a7
-D1 example-narrow 40 none gen:97f0664265973be9 ok:8cbb79bc452684e1
-D1 example-wide 40 none gen:bdaffd2fc00e00c3 ok:8cbb79bc452684e1
-D1 narrow-behind-dictionary 40 small gen:97f0664265973be9 ok:8cbb79bc452684e1
-D1 wide-behind-dictionary 40 small gen:bdaffd2fc00e00c3 ok:8cbb79bc452684e1
+D1 example-narrow 40 none gen:e0a949b28f1379bf ok:8cbb79bc452684e1
+D1 example-wide 40 none gen:b8fd697c32fcc1c6 ok:8cbb79bc452684e1
+D1 narrow-behind-dictionary 40 small gen:e0a949b28f1379bf ok:8cbb79bc452684e1
+D1 wide-behind-dictionary 40 small gen:b8fd697c32fcc1c6 ok:8cbb79bc452684e1
 D1 coded-5-bytes 6 small gen:d25ea47944bd99ac ok:e7260b922b3840dd
-D1 coded-11-bytes-false 12 none gen:f08507e5aed36b68 ok:75c864f0f6a793dd
-D1 coded-11-bytes-true 12 none gen:3e2a4220cf223a48 ok:75c864f0f6a793dd
-D1 coded-65535-bytes 65536 none gen:9ca47fa9edb78b12 ok:d670f0b4afc2cac2
-D1 ops-4086-narrow 4096 none gen:e1aafa4ae7d28204 ok:ba8c5bab65bea1e5
-D1 ops-4087 4097 none gen:b96e8e4f163b513b ok:1632b153f787e81f
-D1 ops-32767 65536 none gen:b3cc551730db6be5 ok:06b0dd1693c0661d
-D1 ops-32768 65536 none gen:d90ce773a1858486 ok:06b0dd1693c0661d
-D1 ops-40000 65536 none gen:181877773ecb8641 ok:06b0dd1693c0661d
-D1 ops-65531 65536 small gen:9627beda44e8988e ok:c0f9eaa4a09e2359
-D1 offsets-1-narrow-false 99 none gen:258a4f0bff325cbd ok:5846baf94c93a05f
-D1 offsets-1-narrow-true 99 none gen:a87a400812450a8b ok:5846baf94c93a05f
-D1 offsets-2-narrow-false 131 none gen:644ac05a9065d4d3 ok:910ec44edc15c932
-D1 offsets-2-narrow-true 131 none gen:c2a6133d5277ea4c ok:910ec44edc15c932
-D1 offsets-3-narrow-false 163 none gen:4f10e467a599fcb2 ok:822b088825442981
-D1 offsets-3-narrow-true 163 none gen:52db4b21776bda1d ok:822b088825442981
-D1 offsets-4-narrow-false 195 none gen:e1ce8df131745a11 ok:77c69f9025be405c
-D1 offsets-4-narrow-true 195 none gen:d6056a79e9b92b20 ok:77c69f9025be405c
-D1 offsets-5-narrow-false 227 none gen:874a762fbf325d57 ok:07191f9a2015e92e
-D1 offsets-5-narrow-true 227 none gen:5db2f6bfbd82e262 ok:07191f9a2015e92e
-D1 offsets-6-narrow-false 259 none gen:d3a25da2d3a89b02 ok:7766d1256c4a406c
-D1 offsets-6-narrow-true 259 none gen:38aed3170302fd8d ok:7766d1256c4a406c
-D1 offsets-7-narrow-false 291 none gen:3035c47ff004bbf4 ok:9e7995d24f84b7cc
-D1 offsets-7-narrow-true 291 none gen:6dedd9da37c0b88e ok:9e7995d24f84b7cc
-D1 offsets-8-narrow-false 323 none gen:9a44ef72e34151da ok:479e953239b36b44
-D1 offsets-8-narrow-true 323 none gen:b32d6416492cc6f2 ok:479e953239b36b44
-D1 offsets-9-narrow-false 355 none gen:bfd0e1a5b89a868a ok:7d1365860ab3e1c6
-D1 offsets-9-narrow-true 355 none gen:dbbd632b3e368849 ok:7d1365860ab3e1c6
-D1 spare-bits 163 none gen:7308cec5bda9f0c7 ok:822b088825442981
-D1 offset-4091-narrow-true 4096 none gen:f251bd0d7a674574 ok:8f0eedf54d11b507
-D1 offset-4091-narrow-false 4096 none gen:08f34eda3e1ee081 ok:8f0eedf54d11b507
-D1 offset-65531-narrow-false 65536 none gen:54c740bf06f142a6 ok:7c6bc93258e0e771
-D1 dict-one-first-byte 16 one gen:16c4590f9919e91d ok:3ff44062a2a29d1e
-D1 dict-small-first-byte 35 small gen:fd7b36aaaa3b74c7 ok:d0b1615cddaa6ba0
-D1 dict-small-into-block 13 small gen:baabeec0288781b4 ok:d7427b226ae99f59
+D1 coded-11-bytes-false 12 none gen:11ffdf912bd7aefb ok:75c864f0f6a793dd
+D1 coded-11-bytes-true 12 none gen:f3e983637aec02ec ok:75c864f0f6a793dd
+D1 coded-65535-bytes 65536 none gen:eba14d2f465eb7f0 ok:d670f0b4afc2cac2
+D1 ops-4086-narrow 4096 none gen:72473ee818eb0cc1 ok:ba8c5bab65bea1e5
+D1 ops-4087 4097 none gen:7ecdfef04dd725d3 ok:1632b153f787e81f
+D1 ops-32767 65536 none gen:97ca892928e9d12b ok:06b0dd1693c0661d
+D1 ops-32768 65536 none gen:bd327183cb4839cc ok:06b0dd1693c0661d
+D1 ops-40000 65536 none gen:d33db8a1d8e269f5 ok:06b0dd1693c0661d
+D1 ops-65531 65536 small gen:d2b565e7e0518e42 ok:c0f9eaa4a09e2359
+D1 offsets-1-narrow-false 99 none gen:bda21facbf10ae0f ok:5846baf94c93a05f
+D1 offsets-1-narrow-true 99 none gen:c44e6268da5a6d18 ok:5846baf94c93a05f
+D1 offsets-2-narrow-false 131 none gen:907f0b0e69ff74d1 ok:910ec44edc15c932
+D1 offsets-2-narrow-true 131 none gen:bbd9d4b6174f0a12 ok:910ec44edc15c932
+D1 offsets-3-narrow-false 163 none gen:6abab516023471e7 ok:822b088825442981
+D1 offsets-3-narrow-true 163 none gen:abd0dc0d22e50e52 ok:822b088825442981
+D1 offsets-4-narrow-false 195 none gen:b20f1687b2e4aef6 ok:77c69f9025be405c
+D1 offsets-4-narrow-true 195 none gen:b297f943c32ed402 ok:77c69f9025be405c
+D1 offsets-5-narrow-false 227 none gen:7944ddd726dddfb4 ok:07191f9a2015e92e
+D1 offsets-5-narrow-true 227 none gen:65fbbe9acb34f2c0 ok:07191f9a2015e92e
+D1 offsets-6-narrow-false 259 none gen:48224e71d42d7a49 ok:7766d1256c4a406c
+D1 offsets-6-narrow-true 259 none gen:287bf0a34061a7a4 ok:7766d1256c4a406c
+D1 offsets-7-narrow-false 291 none gen:29194a0aab69ea24 ok:9e7995d24f84b7cc
+D1 offsets-7-narrow-true 291 none gen:899c268f3c8f5037 ok:9e7995d24f84b7cc
+D1 offsets-8-narrow-false 323 none gen:e6dcdd87ec24f3aa ok:479e953239b36b44
+D1 offsets-8-narrow-true 323 none gen:b324d1c63d0b2704 ok:479e953239b36b44
+D1 offsets-9-narrow-false 355 none gen:640d93737330d1a6 ok:7d1365860ab3e1c6
+D1 offsets-9-narrow-true 355 none gen:64f2fc805e4aa5dc ok:7d1365860ab3e1c6
+D1 spare-bits 163 none gen:50976b4fee925ac6 ok:822b088825442981
+D1 offset-4091-narrow-true 4096 none gen:557a80cc586b218d ok:8f0eedf54d11b507
+D1 offset-4091-narrow-false 4096 none gen:c4572b3cd2db929d ok:8f0eedf54d11b507
+D1 offset-65531-narrow-false 65536 none gen:3fd8f63bce531ada ok:7c6bc93258e0e771
+D1 dict-small-first-byte 35 small gen:31a10d33f82af31d ok:d0b1615cddaa6ba0
+D1 dict-small-last-bytes 10 small gen:81766f6be2024072 ok:3ebbb9d872e5844c
 D1 dict-64k-offset-65535 63 synth64k gen:fa4d20b01cbd7c1c ok:879b35d186a274c6
-D1 literal-ops 142 none gen:fb25f0be0c83af92 ok:e5a0dca2b1f0f742
-D1 literal-ops-and-tail 242 none gen:5801acc44e56d6a9 ok:38c958ea10160185
-D1 prog-none-40-narrow-false 40 none gen:7293b1be12f69ea2 ok:b8e1333371883b30
-D1 prog-none-40-narrow-true 40 none gen:6b3ddc20da789196 ok:fcd20d6c1db198df
-D1 prog-none-300-narrow-false 300 none gen:dfec5da83caa2296 ok:3e03cc242a3ceab3
-D1 prog-none-300-narrow-true 300 none gen:b751cc551e57f844 ok:b981d39dd10aff06
-D1 prog-none-4096-narrow-false 4096 none gen:b3b8889eafb8b6be ok:2ec6e84d07f90de8
-D1 prog-none-4096-narrow-true 4096 none gen:d30d2eb149e66c53 ok:8290cd3006d72b65
-D1 prog-none-65536-narrow-false 65536 none gen:bbd4feda320e46ba ok:4f0c0d0210e8bc1c
-D1 prog-one-40-narrow-false 40 one gen:58eefaed2d94a1b3 ok:63f6d510421c2a05
-D1 prog-one-300-narrow-false 300 one gen:633c8177ab8a9987 ok:7bc22d2e5afc698c
-D1 prog-one-4096-narrow-false 4096 one gen:3a14b4a28a641c97 ok:ff2e6b1cb2c862c2
-D1 prog-one-65536-narrow-false 65536 one gen:f4879f620a2bbac2 ok:a653743ee6d9f182
-D1 prog-small-40-narrow-false 40 small gen:b428761d056d1b30 ok:1c2ad08f7f0c5ccd
-D1 prog-small-300-narrow-false 300 small gen:a87c114932181016 ok:97389e309f19d2e2
-D1 prog-small-4096-narrow-false 4096 small gen:a1007ea9bacfaf92 ok:224f8079a86b7791
-D1 prog-small-65536-narrow-false 65536 small gen:eebc9a9095d00bf3 ok:49037d3f9c8fc816
-D1 prog-synth64k-40-narrow-false 40 synth64k gen:a40cc4bcc0ff3fbd ok:f37c6277b99cde9f
-D1 prog-synth64k-300-narrow-false 300 synth64k gen:8fb0ad767f6283e6 ok:980b03d0c650e8e6
-D1 prog-synth64k-4096-narrow-false 4096 synth64k gen:2536e2cbff7e551f ok:5451011b7a0c8e19
-D1 prog-synth64k-65536-narrow-false 65536 synth64k gen:16dedaf3fcf0fa29 ok:eed6908b643aa030
+D1 literal-ops 142 none gen:75e05b38ccd977b8 ok:e5a0dca2b1f0f742
+D1 literal-ops-and-tail 242 none gen:2aeadd3573e8fbef ok:38c958ea10160185
+D1 long-33-narrow-false 100 none gen:1d6f8ac28ec0c340 ok:1a1e93d5d5a12ac1
+D1 long-33-narrow-true 100 none gen:bb1c150ba4b39e9f ok:1a1e93d5d5a12ac1
+D1 long-288-256-65-7-narrow-false 683 none gen:884bd7adcb6f8445 ok:2c6610cee248bd36
+D1 long-288-256-65-7-narrow-true 683 none gen:c02e0d533eeda615 ok:2c6610cee248bd36
+D1 long-two-offsets-narrow-false 545 none gen:26990589b4be114c ok:90d7ffa739b9390e
+D1 long-two-offsets-narrow-true 545 none gen:4ba482b658bb3f68 ok:90d7ffa739b9390e
+D1 long-65024 65536 small gen:e0541c140b352aef ok:7219938433c120cf
+D1 long-dictionary 132 small gen:1894e14ec4b1744d ok:e4e166a4b4cb1c7e
+D1 parts-raw-65537 65537 none gen:a85f3a54cdf3c67c ok:330ac0432d9ffd69
+D1 parts-raw-131072 131072 none gen:27c7f8f89670473c ok:45d54fcad5acac03
+D1 parts-reach-back 131099 none gen:971b99a7be86aec7 ok:9a3c516902eae50d
+D1 parts-1048576 1048576 none gen:8c7a605866cbc7dc ok:76b92be59067e801
+D1 parts-1048575 1048575 none gen:5bc334e182e8b8e0 ok:cf6d45c192255f58
+D1 prog-none-40-narrow-false 40 none gen:de52df701b934a9a ok:00ffc059e84e536b
+D1 prog-none-40-narrow-true 40 none gen:d138c0e98faa4614 ok:54d98a9c24c93383
+D1 prog-none-300-narrow-false 300 none gen:77256f3ca797889c ok:b233c065f724b53a
+D1 prog-none-300-narrow-true 300 none gen:54bf6b7c75ccb39e ok:ae2d155839aa821a
+D1 prog-none-4096-narrow-false 4096 none gen:3362c97bc02de186 ok:146ad5624da73a02
+D1 prog-none-4096-narrow-true 4096 none gen:6a58bdc6e307b1bf ok:e96f1390f2a3a5c8
+D1 prog-none-65536-narrow-false 65536 none gen:515d5a5c28a4c955 ok:2db1eb86e511e4ed
+D1 prog-one-40-narrow-false 40 one gen:a783599c7447a4d4 ok:9b7ba406d26224a2
+D1 prog-one-300-narrow-false 300 one gen:9d907825612321af ok:674c8b4096143527
+D1 prog-one-4096-narrow-false 4096 one gen:a6fea404b5d94f85 ok:2554ea5a529e0374
+D1 prog-one-65536-narrow-false 65536 one gen:e773ca295114af3a ok:2d9f91a57cd8ba6c
+D1 prog-small-40-narrow-false 40 small gen:30787ce4785e4eb6 ok:872eafb0e3a5953b
+D1 prog-small-300-narrow-false 300 small gen:a956fe5594726677 ok:03fb1d3d5f595af5
+D1 prog-small-4096-narrow-false 4096 small gen:9b5666fdb62f8647 ok:e5737f757609fb1a
+D1 prog-small-65536-narrow-false 65536 small gen:9eb718befccfeafe ok:92972a67e125794a
+D1 prog-synth64k-40-narrow-false 40 synth64k gen:b9ab21c3e5617981 ok:62988d9e831d4eff
+D1 prog-synth64k-300-narrow-false 300 synth64k gen:b199bc155ad1e48a ok:f5f67ea6d4cfe078
+D1 prog-synth64k-4096-narrow-false 4096 synth64k gen:515e125a3932ffbc ok:fe6135de3bbd69fa
+D1 prog-synth64k-65536-narrow-false 65536 synth64k gen:5125bf4a4d7f36ed ok:a609ab773df0cba7
 D2 raw-len-0 0 none gen:087686f78be0ea6d err:EmptyInput
-D2 raw-len-65537 65537 none gen:087686f78be0ea6d err:InputTooLarge
+D2 raw-len-1048577 1048577 none gen:087686f78be0ea6d err:InputTooLarge
+D2 raw-len-65537-dict 65537 small gen:087686f78be0ea6d err:InputTooLarge
 D2 block-longer-than-1 1 none gen:087686f78be0ea6d err:InputTooLarge
 D2 block-longer-than-19 19 none gen:087686f78be0ea6d err:InputTooLarge
 D2 block-of-0-bytes 20 none gen:2d06800538d394c2 err:BadHeader
 D2 block-of-1-bytes 20 none gen:e12ef9d2eb86ceeb err:BadHeader
 D2 block-of-2-bytes 20 none gen:ab94ac0ace7276c0 err:BadHeader
-D2 op-count-0-narrow 40 none gen:97e2d86e7074b116 err:Unsupported
-D2 op-count-1-past-end-narrow 40 none gen:b912f2b2301c18dd err:Corrupt
-D2 op-count-4000-narrow 40 none gen:9118739b86503a5c err:Corrupt
+D2 op-count-0-narrow 40 none gen:964cc3f07a639809 err:Unsupported
+D2 op-count-1-past-end-narrow 40 none gen:274b5fe44c5c6d4a err:Corrupt
+D2 op-count-4000-narrow 40 none gen:65aa86bc93adc6aa err:Corrupt
 D2 offsets-past-start-narrow 60 none gen:229418d0e0a48605 err:Corrupt
-D2 first-match-repeats-0-narrow 96 none gen:5232226d9b9ddd7c err:Corrupt
-D2 first-match-repeats-1-narrow 112 none gen:6faa2893aaaf7a37 err:Corrupt
-D2 first-match-repeats-5-narrow 144 none gen:126e31463cfdc386 err:Corrupt
-D2 offset-0-narrow 40 none gen:97fcfd82c9eada66 err:Corrupt
-D2 offset-below-match-narrow 40 none gen:bbd121dfd3e86023 err:Corrupt
-D2 repeat-longer-than-offset-narrow 41 none gen:dccf223fb8c62cb3 err:Corrupt
-D2 offset-past-reach-0-narrow 40 none gen:1ac12b7be6503c5b err:BadOffset
-D2 offset-past-reach-1-narrow 40 none gen:976dab18a5c75db8 err:BadOffset
-D2 literals-past-end-narrow 40 none gen:ce386d3ecf3369f8 err:Corrupt
-D2 literals-far-past-end-narrow 200 none gen:1f2b6fb8f3ce0900 err:*
-D2 one-byte-missing-narrow 41 none gen:d93a4dc68c46d480 err:LengthMismatch
-D2 one-byte-too-many-narrow 39 none gen:d93a4dc68c46d480 err:LengthMismatch
-D2 match-past-raw-len-narrow 39 none gen:31b347a6fbf7d9e2 err:LengthMismatch
-D2 literal-left-over-narrow 40 none gen:f824682e5fec0e4c err:LengthMismatch
-D2 offsets-left-over-narrow 41 none gen:0ce13ec9df3e7d3a err:LengthMismatch
-D2 op-count-0-wide 40 none gen:bcc70ecc56af55e2 err:Unsupported
-D2 op-count-1-past-end-wide 40 none gen:03052d96912d95c9 err:Corrupt
-D2 op-count-4000-wide 40 none gen:62f2fd26038633bd err:Corrupt
+D2 first-match-repeats-0-narrow 96 none gen:399ad7eb85ebcb20 err:Corrupt
+D2 first-match-repeats-1-narrow 112 none gen:d9d86bbce007f726 err:Corrupt
+D2 first-match-repeats-5-narrow 144 none gen:13ce67792ff37fe2 err:Corrupt
+D2 offset-0-narrow 40 none gen:73e973b3ba192e81 err:Corrupt
+D2 offset-below-match-narrow 40 none gen:08b8f9f1b23c6b9a err:Corrupt
+D2 repeat-longer-than-offset-narrow 41 none gen:d212d7406142cc9d err:Corrupt
+D2 offset-past-reach-0-narrow 40 none gen:47c9f3a76e3e5458 err:BadOffset
+D2 offset-past-reach-1-narrow 40 none gen:3bdf1c4c377d64ff err:BadOffset
+D2 long-without-length-narrow 442 none gen:f1b75de7cb631bb4 err:Corrupt
+D2 long-offset-31-narrow 442 none gen:90da6df9d67e9084 err:Corrupt
+D2 long-offset-past-reach-narrow 442 none gen:4dfdc8fed7724cf3 err:BadOffset
+D2 first-match-repeats-by-254-narrow 442 none gen:8f26f9cb1c096363 err:Corrupt
+D2 first-match-repeats-by-255-narrow 442 none gen:840f8f058bd8a58b err:Corrupt
+D2 long-past-raw-len-254-narrow 442 none gen:4cd90c573fb2ad24 err:LengthMismatch
+D2 long-past-raw-len-255-narrow 442 none gen:aef1da21cc0594e4 err:LengthMismatch
+D2 literals-past-end-narrow 442 none gen:3d4badc69b7ab388 err:Corrupt
+D2 literals-far-past-end-narrow 200 none gen:ea0af7672bff58c8 err:*
+D2 one-byte-missing-narrow 41 none gen:ab7fd1cb7b312d82 err:LengthMismatch
+D2 one-byte-too-many-narrow 39 none gen:ab7fd1cb7b312d82 err:LengthMismatch
+D2 match-past-raw-len-narrow 39 none gen:81c86741db6e879f err:LengthMismatch
+D2 literal-left-over-narrow 442 none gen:b5261bf97a73d8d4 err:LengthMismatch
+D2 offsets-left-over-narrow 443 none gen:a1fff7508d7a417a err:LengthMismatch
+D2 op-count-0-wide 40 none gen:11b0eff80842dcde err:Unsupported
+D2 op-count-1-past-end-wide 40 none gen:945d30ec0ee8e31b err:Corrupt
+D2 op-count-4000-wide 40 none gen:769bb68d0dec4be1 err:Corrupt
 D2 offsets-past-start-wide 60 none gen:b8290ce2273e0266 err:Corrupt
-D2 first-match-repeats-0-wide 96 none gen:b18504d0ea24adcb err:Corrupt
-D2 first-match-repeats-1-wide 112 none gen:698e3747698dd399 err:Corrupt
-D2 first-match-repeats-5-wide 144 none gen:b9b37e841a55f653 err:Corrupt
-D2 offset-0-wide 40 none gen:9ef5275cfa8e9d89 err:Corrupt
-D2 offset-below-match-wide 40 none gen:970bf63b7d234ce5 err:Corrupt
-D2 repeat-longer-than-offset-wide 41 none gen:67d59532bab62af4 err:Corrupt
-D2 offset-past-reach-0-wide 40 none gen:e98d68ae67137eae err:BadOffset
-D2 offset-past-reach-1-wide 40 none gen:5066956f1a3568fb err:BadOffset
-D2 literals-past-end-wide 40 none gen:e84067facfb52ab7 err:Corrupt
-D2 literals-far-past-end-wide 200 none gen:6f7fd9b9a5a21ed4 err:*
-D2 one-byte-missing-wide 41 none gen:f1df39af14b263db err:LengthMismatch
-D2 one-byte-too-many-wide 39 none gen:f1df39af14b263db err:LengthMismatch
-D2 match-past-raw-len-wide 39 none gen:e82f2b6372fae18d err:LengthMismatch
-D2 literal-left-over-wide 40 none gen:81a842d87bdbf236 err:LengthMismatch
-D2 offsets-left-over-wide 41 none gen:e0b94f65851f8767 err:LengthMismatch
-D2 op-count-0-dict 40 small gen:bcc70ecc56af55e2 err:Unsupported
-D2 op-count-1-past-end-dict 40 small gen:03052d96912d95c9 err:Corrupt
-D2 op-count-4000-dict 40 small gen:62f2fd26038633bd err:Corrupt
+D2 first-match-repeats-0-wide 96 none gen:b29aaa5aacf72f44 err:Corrupt
+D2 first-match-repeats-1-wide 112 none gen:e016a64124086649 err:Corrupt
+D2 first-match-repeats-5-wide 144 none gen:6277c25d4e218590 err:Corrupt
+D2 offset-0-wide 40 none gen:3e5f83cf8063e3b3 err:Corrupt
+D2 offset-below-match-wide 40 none gen:9116795ed6e6050b err:Corrupt
+D2 repeat-longer-than-offset-wide 41 none gen:c93c863e0a909b8e err:Corrupt
+D2 offset-past-reach-0-wide 40 none gen:43431f96101a918f err:BadOffset
+D2 offset-past-reach-1-wide 40 none gen:4928dca53c74966e err:BadOffset
+D2 long-without-length-wide 442 none gen:28cf343745d6dd7b err:Corrupt
+D2 long-offset-31-wide 442 none gen:9ff6e920bf8389c4 err:Corrupt
+D2 long-offset-past-reach-wide 442 none gen:dede597a01920d11 err:BadOffset
+D2 first-match-repeats-by-254-wide 442 none gen:c96ee04b5ed9cb0e err:Corrupt
+D2 first-match-repeats-by-255-wide 442 none gen:ef848d0cce6b9d7e err:Corrupt
+D2 long-past-raw-len-254-wide 442 none gen:7486e9c8b1c03f6a err:LengthMismatch
+D2 long-past-raw-len-255-wide 442 none gen:5fa5703f25485d93 err:LengthMismatch
+D2 literals-past-end-wide 442 none gen:831bc1fecada2ba5 err:Corrupt
+D2 literals-far-past-end-wide 200 none gen:cd0b0857b8cc7603 err:*
+D2 one-byte-missing-wide 41 none gen:68c16e43b2120478 err:LengthMismatch
+D2 one-byte-too-many-wide 39 none gen:68c16e43b2120478 err:LengthMismatch
+D2 match-past-raw-len-wide 39 none gen:987fe807f52aa011 err:LengthMismatch
+D2 literal-left-over-wide 442 none gen:57693fed71663a1e err:LengthMismatch
+D2 offsets-left-over-wide 443 none gen:9427a80b1bd0f06b err:LengthMismatch
+D2 op-count-0-dict 40 small gen:11b0eff80842dcde err:Unsupported
+D2 op-count-1-past-end-dict 40 small gen:945d30ec0ee8e31b err:Corrupt
+D2 op-count-4000-dict 40 small gen:769bb68d0dec4be1 err:Corrupt
 D2 offsets-past-start-dict 60 small gen:b8290ce2273e0266 err:Corrupt
-D2 first-match-repeats-0-dict 64 small gen:5a5f50a8f0a40a4b err:Corrupt
-D2 first-match-repeats-1-dict 80 small gen:f3e5e7b56e4931a0 err:Corrupt
-D2 first-match-repeats-5-dict 144 small gen:b9b37e841a55f653 err:Corrupt
-D2 offset-0-dict 40 small gen:9ef5275cfa8e9d89 err:Corrupt
-D2 offset-below-match-dict 40 small gen:970bf63b7d234ce5 err:Corrupt
-D2 repeat-longer-than-offset-dict 41 small gen:67d59532bab62af4 err:Corrupt
-D2 offset-past-reach-0-dict 40 small gen:29a651c65c0182df err:BadOffset
-D2 offset-past-reach-1-dict 40 small gen:801ae1409d09ce6e err:BadOffset
-D2 literals-past-end-dict 40 small gen:e84067facfb52ab7 err:Corrupt
-D2 literals-far-past-end-dict 200 small gen:6f7fd9b9a5a21ed4 err:*
-D2 one-byte-missing-dict 41 small gen:f1df39af14b263db err:LengthMismatch
-D2 one-byte-too-many-dict 39 small gen:f1df39af14b263db err:LengthMismatch
-D2 match-past-raw-len-dict 39 small gen:e82f2b6372fae18d err:LengthMismatch
-D2 literal-left-over-dict 40 small gen:81a842d87bdbf236 err:LengthMismatch
-D2 offsets-left-over-dict 41 small gen:e0b94f65851f8767 err:LengthMismatch
-D2 narrow-offset-into-dictionary 24 small gen:3cec9fef1f221535 err:BadOffset
-D2 narrow-4096 4097 none gen:862f9ae9d7cff3aa err:Corrupt
+D2 first-match-repeats-0-dict 64 small gen:40ae26329d1fe4d1 err:Corrupt
+D2 first-match-repeats-1-dict 80 small gen:cbf5769c78ed9313 err:Corrupt
+D2 first-match-repeats-5-dict 144 small gen:6277c25d4e218590 err:Corrupt
+D2 offset-0-dict 40 small gen:3e5f83cf8063e3b3 err:Corrupt
+D2 offset-below-match-dict 40 small gen:9116795ed6e6050b err:Corrupt
+D2 repeat-longer-than-offset-dict 41 small gen:c93c863e0a909b8e err:Corrupt
+D2 offset-past-reach-0-dict 40 small gen:0a71ab86cc24151c err:BadOffset
+D2 offset-past-reach-1-dict 40 small gen:aea29c6ddc428f8c err:BadOffset
+D2 long-without-length-dict 442 small gen:28cf343745d6dd7b err:Corrupt
+D2 long-offset-31-dict 442 small gen:9ff6e920bf8389c4 err:Corrupt
+D2 long-offset-past-reach-dict 442 small gen:fdaf6a350c6eb1ff err:BadOffset
+D2 first-match-repeats-by-254-dict 442 small gen:c96ee04b5ed9cb0e err:Corrupt
+D2 first-match-repeats-by-255-dict 442 small gen:ef848d0cce6b9d7e err:Corrupt
+D2 long-past-raw-len-254-dict 442 small gen:7486e9c8b1c03f6a err:LengthMismatch
+D2 long-past-raw-len-255-dict 442 small gen:5fa5703f25485d93 err:LengthMismatch
+D2 literals-past-end-dict 442 small gen:831bc1fecada2ba5 err:Corrupt
+D2 literals-far-past-end-dict 200 small gen:cd0b0857b8cc7603 err:*
+D2 one-byte-missing-dict 41 small gen:68c16e43b2120478 err:LengthMismatch
+D2 one-byte-too-many-dict 39 small gen:68c16e43b2120478 err:LengthMismatch
+D2 match-past-raw-len-dict 39 small gen:987fe807f52aa011 err:LengthMismatch
+D2 literal-left-over-dict 442 small gen:57693fed71663a1e err:LengthMismatch
+D2 offsets-left-over-dict 443 small gen:9427a80b1bd0f06b err:LengthMismatch
+D2 parts-no-second 65563 none gen:b5ad692081826e2c err:Corrupt
+D2 parts-half-a-length 65563 none gen:92b24084373b8ac7 err:Corrupt
+D2 parts-no-bytes 65563 none gen:2d06800538d394c2 err:Corrupt
+D2 parts-one-byte-missing 65563 none gen:d23532e30d43234e err:Corrupt
+D2 parts-one-byte-left-over 65563 none gen:8d9ab118ea1cff2c err:LengthMismatch
+D2 parts-empty-second 65563 none gen:3677c1be7b05c066 err:BadHeader
+D2 parts-second-too-long 65563 none gen:e15dbaac4a30eb4e err:InputTooLarge
+D2 parts-op-count-0 65563 none gen:6ceae49faecc71d4 err:Unsupported
+D2 parts-first-too-long 65563 none gen:c8de0b7bc78ddd49 err:InputTooLarge
+D2 parts-length-of-24-bits 65563 none gen:470b7a276311f303 err:Corrupt
+D2 parts-narrow-reaches-back 65563 none gen:33bed711c0ce6e04 err:BadOffset
+D2 parts-first-reaches-back 65563 none gen:caa29e586be5073c err:BadOffset
+D2 narrow-offset-into-dictionary 24 small gen:70de80e39d8aa5e4 err:BadOffset
+D2 narrow-4096 4097 none gen:94cc561f53e545f8 err:Corrupt
 D2 op-count-0-of-4096 4096 none gen:1439869ea19e3ecf err:Unsupported
 D2 op-count-0-of-4097 4097 none gen:1439869ea19e3ecf err:Unsupported
-F1 frame-empty 0 none frame:8a34fa1c5f8b41b6 ok:2d06800538d394c2 @0+11 kind=text seed=7 checksum=false block_size=4096
-F1 frame-empty-checksum 0 none frame:850ae95376b071dc ok:2d06800538d394c2 @11+15 kind=text seed=7 checksum=true block_size=4096
-F1 frame-one-block-100 100 none frame:4eab7506d72a13ca ok:23a3187dfcf4991f @26+117 kind=text seed=7 checksum=true block_size=4096
-F1 frame-3-blocks-short-last 10000 none frame:54f3487b7e44ef72 ok:5b976e26d87204c1 @143+3777 kind=json seed=7 checksum=true block_size=4096
-F1 frame-bs256-1000 1000 none frame:aeb8c46e85609779 ok:a7fa9b55cf70ad5c @3920+513 kind=mixed seed=7 checksum=false block_size=256
-F1 frame-bs65536-70000 70000 none frame:ed0ff56da9e6b17f ok:18bec1d99ec3a97f @4433+31684 kind=text seed=7 checksum=true block_size=65536
-F1 frame-exact-2-blocks 8192 none frame:406b9d040ec9cf4e ok:fb4adfd8080bdf9b @36117+4368 kind=runs seed=7 checksum=true block_size=4096
-F1 frame-dict-10000 10000 freq3-train64k frame:ee8b7b99118a250b ok:5b976e26d87204c1 @40485+3323 kind=json seed=7 checksum=true block_size=4096
-F1 frame-dict-no-checksum-5000 5000 freq3-train64k frame:97b55a8ba170c5ae ok:3328651dfe05177d @43808+2180 kind=text seed=7 checksum=false block_size=4096
+F1 frame-empty 0 none frame:ca8f6ee53d5f81bf ok:2d06800538d394c2 @0+11 kind=text seed=7 checksum=false block_size=4096
+F1 frame-empty-checksum 0 none frame:23294425cd7728e7 ok:2d06800538d394c2 @11+15 kind=text seed=7 checksum=true block_size=4096
+F1 frame-one-block-100 100 none frame:9939d6c33c8d09f4 ok:23a3187dfcf4991f @26+117 kind=text seed=7 checksum=true block_size=4096
+F1 frame-3-blocks-short-last 10000 none frame:0edcfc2153bc8b1f ok:5b976e26d87204c1 @143+3777 kind=json seed=7 checksum=true block_size=4096
+F1 frame-bs256-1000 1000 none frame:13bae02c15dd8175 ok:a7fa9b55cf70ad5c @3920+503 kind=mixed seed=7 checksum=false block_size=256
+F1 frame-bs65536-70000 70000 none frame:a5532bdfb61614f7 ok:18bec1d99ec3a97f @4423+31684 kind=text seed=7 checksum=true block_size=65536
+F1 frame-exact-2-blocks 8192 none frame:27405a770dedbb93 ok:fb4adfd8080bdf9b @36107+4369 kind=runs seed=7 checksum=true block_size=4096
+F1 frame-dict-10000 10000 freq3-train64k frame:aa1145ce90846446 ok:5b976e26d87204c1 @40476+3323 kind=json seed=7 checksum=true block_size=4096
+F1 frame-dict-no-checksum-5000 5000 freq3-train64k frame:aad1be4859095102 ok:3328651dfe05177d @43799+2180 kind=text seed=7 checksum=false block_size=4096
+F2 index-one-block-100 100 none frame:2e3e2d6f702de391 ok:08f95b05acbfe710 @45979+169 kind=json seed=7 checksum=true block_size=4096 frames=1 trailers=1
+F2 index-bs4096-140000 140000 none frame:b82637df726c221b ok:2b36271b64d34414 @46148+51984 kind=json seed=7 checksum=true block_size=4096 frames=1 trailers=1
+F2 index-dict-no-checksum-140000 140000 freq3-train64k frame:cdbf15b075c3a73e ok:2b36271b64d34414 @98132+40693 kind=json seed=7 checksum=false block_size=65536 frames=1 trailers=1
+F2 index-flush-140000 140000 none frame:eefddaa91cd05643 ok:2b36271b64d34414 @138825+42699 kind=json seed=7 checksum=true block_size=65536 frames=1 trailers=1 flush=1000
+F2 index-joined-140000 140000 none frame:8bb65e1166f072d2 ok:2b36271b64d34414 @181524+43040 kind=json seed=7 checksum=true block_size=65536 frames=2 trailers=1 split=70000
+F2 index-3-trailers-70000 70000 none frame:fb625378c03d6840 ok:21ffe706f7813cda @224564+26045 kind=json seed=7 checksum=true block_size=4096 frames=1 trailers=3
+F3 user-data-5000 5000 none frame:c0a4e2df488f7519 ok:3328651dfe05177d @250609+3444 kind=text seed=7 checksum=true block_size=4096 index=false user_data=65536:100
+F3 user-data-only 0 none frame:f69182e4de59784b ok:2d06800538d394c2 @254053+56 kind=text seed=7 checksum=true block_size=4096 index=false user_data=0:0,2147483647:1
+F3 user-data-none-100 100 none frame:47145eb84c2aae85 ok:23a3187dfcf4991f @254109+137 kind=text seed=7 checksum=true block_size=4096 index=false user_data=none
+F3 user-data-index-no-checksum-5000 5000 none frame:b29ac3f20ba131ed ok:76d535695e60820f @254246+2087 kind=json seed=7 checksum=false block_size=4096 index=true user_data=0:7,65536:33

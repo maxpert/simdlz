@@ -19,13 +19,13 @@ mod common;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use common::api::{assert_matches_model, isas, mutate, seeds, SentinelDecoders, ALL_ISAS};
-use common::format::{model_decode, parse, Block};
+use common::format::{join_parts, model_decode, parse, split_parts, Block, PART};
 use common::hostile;
 use common::inputs::{gen, Rng, KINDS};
 use common::vectors::{self, dict_bytes, random_block};
 use simdlz::{
     Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, TrainParams,
-    MAX_BLOCK_SIZE, MAX_DICT_SIZE,
+    MAX_BLOCK_SIZE, MAX_BLOCK_SIZE_WITH_DICT, MAX_DICT_SIZE,
 };
 
 fn no_panic<T>(ctx: &str, f: impl FnOnce() -> T) -> T {
@@ -79,6 +79,17 @@ fn compress_arguments() {
                 Err(Error::OutputTooSmall)
             );
         }
+        // With a dictionary, also one of no bytes, a block is shorter.
+        let empty = EncoderDict::new(&[]).unwrap();
+        for dict in [&ed, &empty] {
+            let (mut dst, mut out) = (vec![0; PART + 100], Vec::new());
+            for (n, ok) in [(MAX_BLOCK_SIZE_WITH_DICT, true), (PART + 1, false)] {
+                let into = c.compress_block_into(&big[..n], Some(dict), &mut dst);
+                let append = c.compress_block_append(&big[..n], Some(dict), &mut out);
+                assert_eq!((into, into.is_ok()), (append, ok));
+                assert!(ok || into == Err(Error::InputTooLarge));
+            }
+        }
         assert_eq!(c.reserve(MAX_BLOCK_SIZE + 1), Err(Error::InputTooLarge));
         assert!(c.reserve(usize::MAX).is_err());
         assert_eq!(c.reserve(MAX_BLOCK_SIZE), Ok(()));
@@ -90,7 +101,7 @@ fn compress_arguments() {
         Err(Error::EmptyInput)
     );
     assert_eq!(
-        simdlz::block::compress_into(&big, &mut vec![0u8; 70_000]),
+        simdlz::block::compress_into(&big, &mut vec![0u8; MAX_BLOCK_SIZE + 100]),
         Err(Error::InputTooLarge)
     );
     assert_eq!(
@@ -203,6 +214,10 @@ fn decompress_arguments() {
             Err(Error::OutputTooSmall)
         );
         assert!(dd.reserve(usize::MAX).is_err());
+        assert_eq!(dd.reserve(PART), Ok(()));
+        assert_eq!(dd.reserve(PART + 1), Err(Error::InputTooLarge));
+        let too_long = dd.decompress_block_ref(&block, PART + 1);
+        assert_eq!(too_long.err(), Some(Error::InputTooLarge));
     }
     assert_eq!(simdlz::block::decompress(&block, 0), Err(Error::EmptyInput));
     assert_eq!(
@@ -379,9 +394,9 @@ fn random_bytes_into_every_decode_entry() {
             0 => 1,
             1 => r.range(1, 64),
             2 => r.range(1, 4096),
-            3 => MAX_BLOCK_SIZE,
+            3 => PART,
             4 => len + 1,
-            _ => r.range(1, MAX_BLOCK_SIZE),
+            _ => r.range(1, PART + 5000),
         };
         let dict = &dicts[r.below(dicts.len() as u64) as usize];
         let model = model_decode(&b, dict, raw_len);
@@ -500,6 +515,78 @@ fn every_byte_and_every_length_of_small_blocks() {
     }
 }
 
+/// Blocks of two and three parts, damaged anywhere, or in the length of a part, cut or longer: what the
+/// model says, without a dictionary and with one, with which no block is that long.
+#[test]
+fn damaged_long_blocks() {
+    let mut c = Compressor::new();
+    let mut bases = Vec::new();
+    for (kind, n) in [
+        ("json", PART + 1),
+        ("mixed", PART + 3000),
+        ("text", 2 * PART),
+        ("runs", 2 * PART + 9000),
+        ("random", PART + 100),
+        ("zero", 3 * PART),
+    ] {
+        let mut b = Vec::new();
+        c.compress_block_append(&gen(kind, 12, n), None, &mut b)
+            .unwrap();
+        bases.push((b, n));
+    }
+    for v in vectors::d1() {
+        if v.name == "parts-reach-back" {
+            bases.push((v.block, v.raw_len));
+        }
+    }
+    assert_eq!(bases.len(), 7);
+    let mut ds: Vec<SentinelDecoders> = isas().into_iter().map(SentinelDecoders::new).collect();
+    let mut errors = std::collections::BTreeSet::new();
+    let seeds = seeds(250);
+    for &seed in &seeds {
+        let mut r = Rng::new(seed ^ 0x9A27);
+        let (base, n) = &bases[r.below(bases.len() as u64) as usize];
+        let parts = split_parts(base, *n).unwrap();
+        let mut b = base.clone();
+        // Where the length of one of the parts is.
+        let i = r.below(parts.len() as u64) as usize;
+        let head: usize = parts[..i].iter().map(|p| p.0.len() + 3).sum();
+        let total = parts[i].0.len();
+        let raw_len = match r.below(8) {
+            0 => n + 1,
+            1 => n - 1,
+            2 => r.range(PART + 1, 4 * PART),
+            _ => *n,
+        };
+        match r.below(6) {
+            0 => b[head + r.below(3) as usize] = r.byte(),
+            1 => {
+                let to = (total + r.range(0, 8)).saturating_sub(4) as u32;
+                b[head..head + 3].copy_from_slice(&to.to_le_bytes()[..3]);
+            }
+            2 => b.truncate(head + r.range(0, 5.min(total + 3))),
+            // Damage in one part, whose length then fits.
+            3 | 4 => {
+                let mut new: Vec<Vec<u8>> = parts.iter().map(|p| p.0.to_vec()).collect();
+                new[i] = mutate(&mut r, &new[i]);
+                b = join_parts(&new);
+            }
+            _ => b = mutate(&mut r, &b),
+        }
+        let dict = [vec![], dict_bytes("small")][(r.below(8) == 0) as usize].clone();
+        let model = model_decode(&b, &dict, raw_len);
+        errors.extend(model.as_ref().err().map(|e| format!("{e:?}")));
+        for d in ds.iter_mut() {
+            let ctx = format!("seed {seed} ({:?}); replay with SIMDLZ_SEED={seed}", d.isa);
+            let res = no_panic(&ctx, || d.run(&b, &dict, raw_len, false, &ctx));
+            assert_matches_model(&res, &model, &ctx);
+        }
+    }
+    if seeds.len() >= 250 {
+        assert!(errors.len() >= 5, "only these errors: {errors:?}");
+    }
+}
+
 /// Hand-assembled blocks of the overrun shape (ops that ask for more literals and offsets than
 /// there are) into every decode entry on every ISA: no panic, the model's verdict, no read outside
 /// `src`.
@@ -575,7 +662,7 @@ fn encoder_never_panics_on_any_input() {
         .collect();
     for seed in seeds(300) {
         let mut r = Rng::new(seed ^ 0xE4C0);
-        let n = r.range(1, MAX_BLOCK_SIZE);
+        let n = r.range(1, PART);
         let mut src = vec![0u8; n];
         // Periodic data with random periods 1..=70 and noise: overlap-heavy matches.
         let period = r.range(1, 70);
@@ -613,7 +700,7 @@ fn encoder_never_panics_on_any_input() {
 #[cfg(feature = "frame")]
 #[test]
 fn damaged_frames_into_the_streaming_decoder() {
-    use common::frame::{self as model, Header, Record, TRAILER};
+    use common::frame::{self as model, Header, Record, MORE, TRAILER};
     use common::stream::{decode_in_pieces, Cuts};
     use simdlz::frame::Decoder;
     let dict = gen("text", 5, 700);
@@ -662,6 +749,9 @@ fn damaged_frames_into_the_streaming_decoder() {
         }
         let mut f = model::write(&h, &rs);
         if h.flags & TRAILER != 0 {
+            while r.below(3) == 0 {
+                f.extend(model::trailer(&h, MORE | r.byte() as u32, b"more"));
+            }
             f.extend(model::trailer(&h, r.byte() as u32, &gen("random", 1, 9)));
         }
         match r.below(6) {

@@ -8,7 +8,7 @@
 //! - `manifest.txt`: one line per vector (format in the header it writes);
 //! - `dicts/train64k.bin`: the dictionary trained on the golden samples;
 //! - `blocks.bin`: the encoded blocks of every E1 input of <= 4,096 bytes (set D3);
-//! - `frames.bin`: the F1 frames.
+//! - `frames.bin`: the F1 frames, then those of F2 and of F3.
 //!
 //! Nothing is written unless every check passes: each instruction set the CPU has writes the
 //! same block, and the model decodes it to the input; the model gives each hand-built block its
@@ -28,16 +28,30 @@ mod inputs;
 mod vectors;
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 
-use simdlz::frame::{self, FrameOptions};
+use simdlz::frame::{self, Encoder, FrameOptions, Writer};
 use simdlz::{Compressor, Dict, EncoderDict, Isa, TrainParams};
 use xxhash_rust::xxh3::xxh3_64;
 
 use vectors::Expect;
 
 /// The E1 input sizes (block files are kept for sizes <= 4,096).
-const E1_SIZES: [usize; 10] = [1, 2, 5, 31, 32, 33, 100, 1000, 4096, 65_536];
+const E1_SIZES: [usize; 12] = [
+    1,
+    2,
+    5,
+    31,
+    32,
+    33,
+    100,
+    1000,
+    4096,
+    65_536,
+    200_000,
+    1 << 20,
+];
 const E1_SEED: u64 = 1;
 const MAX_FILE_BLOCK: usize = 4096;
 
@@ -117,6 +131,9 @@ fn main() {
             let src = inputs::gen(kind, E1_SEED, n);
             let mut by_dict = Vec::new();
             for (name, ed) in &encs {
+                if n > format::PART && ed.is_some() {
+                    continue;
+                }
                 let ctx = format!("{kind}-{n} {name}");
                 let mut b = Vec::new();
                 for (i, c) in compressors.iter_mut().enumerate() {
@@ -133,6 +150,7 @@ fn main() {
                     got.err()
                 );
                 let kind_of_block = match format::parse(&b, n) {
+                    _ if n > format::PART => "long",
                     Ok(format::Block::Coded(p)) if p.narrow => "narrow",
                     Ok(format::Block::Coded(_)) => "wide",
                     _ => "raw",
@@ -153,11 +171,15 @@ fn main() {
                 .unwrap();
                 by_dict.push(b);
             }
-            differ_freq3_replay += (by_dict[1] != by_dict[2]) as usize;
+            differ_freq3_replay += (by_dict.len() > 1 && by_dict[1] != by_dict[2]) as usize;
         }
     }
     eprintln!("E1: blocks {kinds:?}; blocks.bin {} B; the two index builds differ on {differ_freq3_replay} inputs", blocks_bin.len());
-    assert_eq!(kinds.len(), 3, "E1 must hold raw, narrow and wide blocks");
+    assert_eq!(
+        kinds.len(),
+        4,
+        "E1 must hold raw, narrow, wide and long blocks"
+    );
     assert!(
         differ_freq3_replay > 0,
         "E1 must contain an input where the two index builds give different blocks"
@@ -217,6 +239,131 @@ fn main() {
         frames_bin.extend_from_slice(&f);
         let (fh, ok) = (hex(&f), hex(&content));
         writeln!(m, "F1 {name} {n} {dn} frame:{fh} ok:{ok} @{at}+{len} kind={kind} seed=7 checksum={ck} block_size={bs}").unwrap();
+    }
+
+    // ---------------------------------------------------------------- F2 frames with an index
+    for (name, n, dict, ck, bs, how) in [
+        ("index-one-block-100", 100usize, false, true, 4096usize, ""),
+        ("index-bs4096-140000", 140_000, false, true, 4096, ""),
+        (
+            "index-dict-no-checksum-140000",
+            140_000,
+            true,
+            false,
+            65_536,
+            "",
+        ),
+        (
+            "index-flush-140000",
+            140_000,
+            false,
+            true,
+            65_536,
+            "flush=1000",
+        ),
+        (
+            "index-joined-140000",
+            140_000,
+            false,
+            true,
+            65_536,
+            "split=70000",
+        ),
+        ("index-3-trailers-70000", 70_000, false, true, 4096, ""),
+    ] {
+        let content = inputs::gen("json", 7, n);
+        let (dn, ed) = &encs[dict as usize];
+        let opts = FrameOptions::new().index(true).checksum(ck);
+        let opts = opts.block_size(bs).unwrap();
+        let (mut frames, mut trailers) = (1, 1);
+        let f = match how
+            .split_once('=')
+            .map(|(k, v)| (k, v.parse::<usize>().unwrap()))
+        {
+            Some(("flush", at)) => {
+                let mut w = Writer::new(Vec::new(), &opts);
+                w.write_all(&content[..at]).unwrap();
+                w.flush().unwrap();
+                w.write_all(&content[at..]).unwrap();
+                w.finish().unwrap()
+            }
+            Some((_, bytes)) => {
+                let mut w = Writer::new(Vec::new(), &opts).split_frames(bytes as u64);
+                w.write_all(&content).unwrap();
+                frames = n.div_ceil(bytes);
+                w.finish().unwrap()
+            }
+            None => frame::compress(&content, ed.as_ref(), &opts).unwrap(),
+        };
+        let f = if name.contains("trailers") {
+            // The model adds them.
+            let m = frame_model::read_frame(&f, 0, None, n as u64).unwrap();
+            let others = frame_model::golden_trailers(&m);
+            trailers += others.len();
+            frame_model::with_trailers(&f, &m, &others)
+        } else {
+            f
+        };
+        let dict_bytes = dict.then_some(&train64k[..]);
+        assert!(
+            frame_model::read(&f, dict_bytes, n as u64).as_ref() == Ok(&content),
+            "{name}: the model does not read the frame"
+        );
+        let (at, len) = (frames_bin.len(), f.len());
+        frames_bin.extend_from_slice(&f);
+        let (fh, ok) = (hex(&f), hex(&content));
+        let how = if how.is_empty() {
+            String::new()
+        } else {
+            format!(" {how}")
+        };
+        writeln!(m, "F2 {name} {n} {dn} frame:{fh} ok:{ok} @{at}+{len} kind=json seed=7 checksum={ck} block_size={bs} frames={frames} trailers={trailers}{how}").unwrap();
+    }
+
+    // ---------------------------------------------------------------- F3 data of an application
+    // The tag and the length of each entry. The third frame announces data and has none.
+    for (name, kind, n, ck, index, entries) in [
+        (
+            "user-data-5000",
+            "text",
+            5000usize,
+            true,
+            false,
+            "65536:100",
+        ),
+        ("user-data-only", "text", 0, true, false, "0:0,2147483647:1"),
+        ("user-data-none-100", "text", 100, true, false, "none"),
+        (
+            "user-data-index-no-checksum-5000",
+            "json",
+            5000,
+            false,
+            true,
+            "0:7,65536:33",
+        ),
+    ] {
+        let content = inputs::gen(kind, 7, n);
+        let opts = FrameOptions::new().checksum(ck).index(index);
+        let opts = opts.block_size(4096).unwrap().user_data(1 << 16);
+        let mut e = Encoder::new(&opts);
+        e.set_content_size(Some(n as u64)).unwrap();
+        for (tag, len) in entries.split(',').filter_map(|d| d.split_once(':')) {
+            let data = inputs::gen("random", 7, len.parse().unwrap());
+            e.add_user_data(tag.parse().unwrap(), &data).unwrap();
+        }
+        let mut f = vec![0; 2 * n + 1000];
+        let p = e.encode(&content, &mut f).unwrap();
+        assert_eq!(p.read, n);
+        let end = p.written + e.finish(&mut f[p.written..]).unwrap().written;
+        f.truncate(end);
+        assert!(
+            frame_model::read(&f, None, n as u64).as_ref() == Ok(&content),
+            "{name}: the model does not read the frame"
+        );
+        let (at, len) = (frames_bin.len(), f.len());
+        frames_bin.extend_from_slice(&f);
+        let (fh, ok) = (hex(&f), hex(&content));
+        writeln!(m, "F3 {name} {n} none frame:{fh} ok:{ok} @{at}+{len} kind={kind} seed=7 checksum={ck} block_size=4096 index={index} user_data={entries}").unwrap();
     }
 
     std::fs::create_dir_all(out_dir.join("dicts")).unwrap();

@@ -20,7 +20,7 @@
 mod common;
 
 use common::api::{dec_into_cap, encode_all, into_checked, isas, seeds};
-use common::format::{model_decode, NARROW_MAX};
+use common::format::{model_decode, NARROW_MAX, PART};
 use common::inputs::{gen, Rng, KINDS};
 use common::vectors::{self, dict_bytes, random_block, Expect};
 use simdlz::{
@@ -49,7 +49,7 @@ fn size_functions_are_const_fn() {
 fn sweep() -> Vec<usize> {
     let mut v: Vec<usize> = (0..=MAX_BLOCK_SIZE + 64).collect();
     for k in [
-        1usize << 20,
+        1usize << 21,
         usize::MAX / 1024,
         usize::MAX / 2,
         usize::MAX - 4096,
@@ -132,13 +132,16 @@ fn valid() -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let ed = EncoderDict::new(&dict_bytes("synth64k")).unwrap();
     let mut c = Compressor::new();
     for kind in KINDS {
-        for n in [1usize, 5, 16, 31, 32, 33, 64, 4096, 65_536] {
+        for n in [1usize, 5, 16, 31, 32, 33, 64, 4096, 65_536, 70_000] {
             let src = gen(kind, 77, n);
             v.push((
                 encode_all(&mut c, &src, None, "valid()"),
                 vec![],
                 src.clone(),
             ));
+            if n > PART {
+                continue;
+            }
             v.push((
                 encode_all(&mut c, &src, Some(&ed), "valid()"),
                 ed.as_bytes().to_vec(),
@@ -219,16 +222,18 @@ fn every_capacity_decodes_the_same_bytes() {
                     "case {k} ({isa:?}, {n} B, dict {} B), dst {cap}",
                     dict.len()
                 );
-                let (r, out) = dec_into_cap(n, cap, &format!("{ctx} DictDecompressor"), |o| {
-                    dd.decompress_block_into(b, n, o)
-                });
-                assert_eq!(r, Ok(()), "{ctx} DictDecompressor");
-                assert!(out[..n] == e[..], "{ctx} DictDecompressor: bytes differ");
-                let (r, out) = dec_into_cap(n, cap, &format!("{ctx} with_dict"), |o| {
-                    wd.decompress_block_into(b, n, o)
-                });
-                assert_eq!(r, Ok(()), "{ctx} with_dict");
-                assert!(out[..n] == e[..], "{ctx} with_dict: bytes differ");
+                if n <= PART {
+                    let (r, out) = dec_into_cap(n, cap, &format!("{ctx} bound"), |o| {
+                        dd.decompress_block_into(b, n, o)
+                    });
+                    assert_eq!(r, Ok(()), "{ctx} DictDecompressor");
+                    assert!(out[..n] == e[..], "{ctx} DictDecompressor: bytes differ");
+                    let (r, out) = dec_into_cap(n, cap, &format!("{ctx} with_dict"), |o| {
+                        wd.decompress_block_into(b, n, o)
+                    });
+                    assert_eq!(r, Ok(()), "{ctx} with_dict");
+                    assert!(out[..n] == e[..], "{ctx} with_dict: bytes differ");
+                }
                 if dict.is_empty() {
                     let (r, out) = dec_into_cap(n, cap, &format!("{ctx} Decompressor"), |o| {
                         dec.decompress_block_into(b, n, o)
@@ -262,6 +267,10 @@ fn unaligned_dst_decodes_the_same_bytes() {
         let mut dd = DictDecompressor::with_isa(&Dict::new(&[]).unwrap(), isa).unwrap();
         for (k, (b, dict, e)) in cases.iter().enumerate() {
             let n = e.len();
+            if n > PART {
+                // Not with a dictionary. The other tests have them.
+                continue;
+            }
             dd.rebind(&Dict::new(dict).unwrap());
             for cap in [n, simdlz::decompressed_buffer_len(n)] {
                 for off in 0..8 {
@@ -416,19 +425,15 @@ fn random_capacities_match_the_model() {
         let n = match r.below(4) {
             0 => r.range(32, 100),
             1 => r.range(32, 4096),
-            2 => MAX_BLOCK_SIZE,
-            _ => r.range(32, MAX_BLOCK_SIZE),
+            2 => PART,
+            _ => r.range(32, PART),
         };
         let narrow = dict.is_empty() && n <= NARROW_MAX && r.below(4) != 0;
         let (mut b, _) = random_block(&mut r, dict, n, narrow);
         if r.below(3) == 0 {
             b = common::api::mutate(&mut r, &b);
         }
-        let raw_len = if r.below(5) == 0 {
-            r.range(1, MAX_BLOCK_SIZE)
-        } else {
-            n
-        };
+        let raw_len = if r.below(5) == 0 { r.range(1, PART) } else { n };
         let model = model_decode(&b, dict, raw_len);
         let pad = simdlz::decompressed_buffer_len(raw_len);
         let cap = match r.below(4) {
@@ -479,6 +484,7 @@ fn random_capacities_match_the_model() {
     ) {
         match (&got, model) {
             (Ok(a), Ok(m)) => assert!(a == m, "{ctx} {entry}: Ok but bytes differ from the model"),
+            (_, Err(common::format::MErr::Crossing)) => {}
             (Err(_), Err(_)) => {}
             (Ok(_), Err(m)) => panic!("{ctx} {entry}: accepted a block the model rejects ({m:?})"),
             (Err(e), Ok(_)) => panic!("{ctx} {entry}: rejected a valid block with {e:?}"),
@@ -497,9 +503,12 @@ fn compress_into_every_capacity_gives_the_same_block() {
     for isa in isas() {
         let mut c = Compressor::with_isa(isa).unwrap();
         for kind in KINDS {
-            for n in [1usize, 5, 33, 4096, 65_536] {
+            for n in [1usize, 5, 33, 4096, 65_536, 65_537, 200_000] {
                 let src = gen(kind, 13, n);
                 for dict in [None, Some(&ed)] {
+                    if n > PART && dict.is_some() {
+                        continue;
+                    }
                     let mut want = Vec::new();
                     c.compress_block_append(&src, dict, &mut want).unwrap();
                     let direct = simdlz::compressed_buffer_len(n);

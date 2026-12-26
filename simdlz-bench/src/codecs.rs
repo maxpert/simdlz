@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 
 use simdlz::{
     train_encoder_dictionary, Compressor, Decompressor, Dict, DictDecompressor, EncoderDict,
-    MAX_DICT_SIZE,
+    MAX_BLOCK_SIZE_WITH_DICT, MAX_DICT_SIZE,
 };
 use zstd::zstd_safe::{zstd_sys, CParameter};
 use zxc_sys as zxc;
@@ -24,29 +24,60 @@ pub trait Codec {
     fn decompress<'a>(&'a mut self, block: &[u8], raw_len: usize, out: &'a mut [u8]) -> &'a [u8];
 }
 
-/// The codecs in the order of the report. Each dictionary is trained on `training`.
-pub fn all(training: &[u8], block: usize) -> Vec<(&'static str, Box<dyn Codec>)> {
-    vec![
-        ("simdlz+dict", Box::new(SimdlzDict::new(training))),
-        ("lz4+dict", Box::new(Lz4Dict::new(training, block))),
-        ("simdlz", Box::new(Simdlz::new())),
-        ("lz4", Box::new(Lz4::new())),
-        ("zstd+dict", Box::new(ZstdDict::new(training, block))),
-        ("zstd", Box::new(Zstd::new())),
-        ("zxc+dict", Box::new(Zxc::new(block, train_zxc(training)))),
-        ("zxc", Box::new(Zxc::new(block, Vec::new()))),
-    ]
+type Make<'a> = Box<dyn Fn() -> Box<dyn Codec> + 'a>;
+
+/// Makes the codecs that `wanted` accepts by their names.
+fn make(list: Vec<(&'static str, Make)>, wanted: &dyn Fn(&str) -> bool) -> Vec<Named> {
+    list.into_iter()
+        .filter(|(name, _)| wanted(name))
+        .map(|(name, make)| (name, make()))
+        .collect()
 }
 
-/// The codecs without a dictionary, as [`all`] has them, except that simdlz writes to `out`. For
+/// A codec with its name in the report.
+pub type Named = (&'static str, Box<dyn Codec>);
+
+/// The wanted codecs in the order of the report. Each dictionary is trained on `training`. simdlz takes
+/// none for blocks of more than 64 KiB, so there are no codecs with a dictionary then.
+pub fn all(training: &[u8], block: usize, wanted: &dyn Fn(&str) -> bool) -> Vec<Named> {
+    let list: Vec<(_, Make)> = vec![
+        (
+            "simdlz+dict",
+            Box::new(|| Box::new(SimdlzDict::new(training))),
+        ),
+        (
+            "lz4+dict",
+            Box::new(|| Box::new(Lz4Dict::new(training, block))),
+        ),
+        ("simdlz", Box::new(|| Box::new(Simdlz::new()))),
+        ("lz4", Box::new(|| Box::new(Lz4::new()))),
+        (
+            "zstd+dict",
+            Box::new(|| Box::new(ZstdDict::new(training, block))),
+        ),
+        ("zstd", Box::new(|| Box::new(Zstd::new()))),
+        (
+            "zxc+dict",
+            Box::new(|| Box::new(Zxc::new(block, train_zxc(training)))),
+        ),
+        ("zxc", Box::new(|| Box::new(Zxc::new(block, Vec::new())))),
+    ];
+    let dict = block <= MAX_BLOCK_SIZE_WITH_DICT;
+    make(list, &|name| {
+        wanted(name) && (dict || !name.ends_with("+dict"))
+    })
+}
+
+/// The wanted codecs without a dictionary, as [`all`] has them, except that simdlz writes to `out`. For
 /// destinations of exactly the length of a block.
-pub fn exact(block: usize) -> Vec<(&'static str, Box<dyn Codec>)> {
-    vec![
-        ("simdlz", Box::new(SimdlzSlice(Simdlz::new()))),
-        ("lz4", Box::new(Lz4::new())),
-        ("zstd", Box::new(Zstd::new())),
-        ("zxc", Box::new(Zxc::new(block, Vec::new()))),
-    ]
+pub fn exact(block: usize, wanted: &dyn Fn(&str) -> bool) -> Vec<Named> {
+    let list: Vec<(_, Make)> = vec![
+        ("simdlz", Box::new(|| Box::new(SimdlzSlice(Simdlz::new())))),
+        ("lz4", Box::new(|| Box::new(Lz4::new()))),
+        ("zstd", Box::new(|| Box::new(Zstd::new()))),
+        ("zxc", Box::new(|| Box::new(Zxc::new(block, Vec::new())))),
+    ];
+    make(list, wanted)
 }
 
 /// Bytes a destination needs for every codec to decompress a block of `raw_len` bytes into it.

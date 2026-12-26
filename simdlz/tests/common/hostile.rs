@@ -26,7 +26,7 @@ pub fn overrun(r: &mut Rng) -> (Vec<u8>, usize) {
     };
     let toks: Vec<u8> = bytes(1, 200)
         .into_iter()
-        .map(|t| if t & 1 == 0 { 238 + t / 2 % 2 } else { t })
+        .map(|t| if t & 1 == 0 { 235 + t / 2 % 2 } else { t })
         .collect();
     let few = toks.iter().filter(|&&t| t < FIRST_LITERAL_TOKEN).count();
     let offs = (0..r.range(0, few)).map(|_| r.range(0, 80) as u16);
@@ -50,7 +50,7 @@ pub fn long_literals(n_ops: usize, n_lit: usize) -> Vec<u8> {
         n_ops: n_ops as u16,
         lits: vec![0x42; n_lit],
         offs: vec![],
-        toks: vec![239; n_ops],
+        toks: vec![236; n_ops],
         spare: 0,
     };
     p.assemble()

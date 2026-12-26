@@ -3,7 +3,8 @@
 //! golden generator, which records their digests: **frozen once the golden files exist**.
 
 use super::format::{
-    fits, literal_ops, lits, op, plan, rep, seq, shapes, Op, Parts, FIRST_LITERAL_TOKEN, NARROW_MAX,
+    execute, fits, join_parts, literal_ops, lits, op, plan, rep, seq, shapes, Op, Parts,
+    FIRST_LITERAL_TOKEN, LONG_TOKEN, MAX_BLOCK, MAX_DICT, NARROW_MAX, PART,
 };
 use super::inputs::{random, text, Rng};
 
@@ -47,28 +48,46 @@ pub fn random_program(r: &mut Rng, dict_len: usize, raw_len: usize) -> (Vec<Op>,
     // Tokens that do not fit here are drawn again; a run of them ends the program.
     let mut misses = 0;
     while misses < 20 {
-        let t = match r.below(8) {
-            0 => r.byte(),
+        let t = match r.below(16) {
+            0 => LONG_TOKEN + r.below(3) as u8,
+            1 | 2 => r.byte(),
             _ => r.below(FIRST_LITERAL_TOKEN as u64) as u8,
         };
-        let s = shapes[t as usize];
+        let mut s = shapes[t as usize];
+        if s.step > 0 {
+            // Often a short one, so that it fits.
+            let most = [3, 255][r.below(2) as usize];
+            s.ml += s.step * r.range(0, most);
+        }
+        // What the offset has to be at least.
+        let least = s.ml.min(32);
         let reach = (d + s.ll + dict_len).min(65_535);
         let bad = if s.takes_offset() {
-            reach < s.ml
+            reach < least
         } else {
-            last < s.ml
+            last < least
         };
         if bad || d + s.ll + s.ml + keep > raw_len {
             misses += 1;
             continue;
         }
-        misses = 0;
+        let mut off = last;
         if s.takes_offset() {
-            last = match r.below(4) {
-                0 => r.range(s.ml, reach.min(s.ml + 2)),
-                1 => r.range(s.ml, reach.min(64)),
-                _ => r.range(s.ml, reach),
+            off = match r.below(4) {
+                0 => r.range(least, reach.min(least + 2)),
+                1 => r.range(least, reach.min(64)),
+                _ => r.range(least, reach),
             };
+        }
+        // A match that starts in the dictionary ends there.
+        let before = off.saturating_sub(d + s.ll);
+        if before > 0 && before < s.ml {
+            misses += 1;
+            continue;
+        }
+        misses = 0;
+        if s.ml > 0 {
+            last = off;
         }
         let l: Vec<u8> = (0..s.ll).map(|_| r.byte()).collect();
         ops.push(Op {
@@ -236,15 +255,7 @@ pub fn d1() -> Vec<Vector> {
         let name = format!("offset-{}-narrow-{narrow}", n - 5);
         coded(&mut v, &name, "none", &ops, b"", narrow);
     }
-    // Matches that begin at the first byte of the dictionary, and that end in the block.
-    coded(
-        &mut v,
-        "dict-one-first-byte",
-        "one",
-        &[op(b"abcdefg", 8, 8)],
-        b"!",
-        false,
-    );
+    // Matches that begin at the first byte of the dictionary, and that end with it.
     coded(
         &mut v,
         "dict-small-first-byte",
@@ -255,9 +266,9 @@ pub fn d1() -> Vec<Vector> {
     );
     coded(
         &mut v,
-        "dict-small-into-block",
+        "dict-small-last-bytes",
         "small",
-        &[op(b"abc", 10, 10)],
+        &[op(b"abc", 10, 7)],
         b"",
         false,
     );
@@ -285,6 +296,34 @@ pub fn d1() -> Vec<Vector> {
         true,
     );
 
+    // Long matches: the shortest and the longest of each token, behind literals, and with a rest.
+    for (name, ops) in [
+        ("33", vec![op(b"", 32, 33)]),
+        (
+            "288-256-65-7",
+            vec![op(b"", 40, 288), rep(40, 256), rep(40, 65), rep(40, 7)],
+        ),
+        (
+            "two-offsets",
+            vec![op(b"", 64, 100), op(b"", 33, 90), rep(33, 288)],
+        ),
+    ] {
+        let ops = [literal_ops(&random(14, 64)), ops].concat();
+        for narrow in [false, true] {
+            let name = format!("long-{name}-narrow-{narrow}");
+            coded(&mut v, &name, "none", &ops, b"end", narrow);
+        }
+    }
+    let ops = [op(b"", 32, 32), rep(32, 65_024), rep(32, 256), rep(32, 224)];
+    coded(&mut v, "long-65024", "small", &ops, b"", false);
+    // One that has all of the dictionary.
+    let ops = [op(b"", 100, 100), op(b"", 32, 32)];
+    coded(&mut v, "long-dictionary", "small", &ops, b"", false);
+
+    for (name, block, content) in long_blocks() {
+        ok(&mut v, name, "none", block, content);
+    }
+
     // Random valid programs.
     for dict in ["none", "one", "small", "synth64k"] {
         let db = dict_bytes(dict);
@@ -304,6 +343,66 @@ pub fn d1() -> Vec<Vector> {
                 );
             }
         }
+    }
+    v
+}
+
+/// The next part of a long block, for `ops` and `tail`, whose content goes to the end of `all`.
+fn part(all: &mut Vec<u8>, ops: &[Op], tail: &[u8], narrow: bool) -> Vec<u8> {
+    let before = if narrow {
+        all.len()
+    } else {
+        all.len().saturating_sub(MAX_DICT)
+    };
+    let (p, content) = plan(&all[before..], ops, tail, narrow);
+    let b = p.assemble();
+    assert!(fits(&b, content.len()) && content == execute(&all[before..], ops, tail));
+    all.extend(content);
+    b
+}
+
+/// Blocks of more than 65,536 bytes: name, block, content.
+fn long_blocks() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    let noise = random(15, 2 * PART);
+    let mut v = Vec::new();
+    // Raw parts, the last one as short as can be.
+    v.push((
+        "parts-raw-65537",
+        join_parts(&[&noise[..PART], b"x"]),
+        [&noise[..PART], b"x"].concat(),
+    ));
+    let raw = [&noise[..PART], &noise[PART..]];
+    v.push(("parts-raw-131072", join_parts(&raw), noise.clone()));
+    // The largest offset, over the start of the part, at its first byte and later; matches that run
+    // from the part before into this one, a short one and a long one. Then a part that is narrow.
+    let mut all = noise[..PART].to_vec();
+    let ops = [
+        vec![op(b"", 65_535, 32), op(b"", 40, 20), op(b"", 60, 32)],
+        vec![op(b"", 200, 288), rep(200, 100), op(b"abcde", 65_535, 7)],
+    ]
+    .concat();
+    let tail = &noise[..PART - 484];
+    let second = part(&mut all, &ops, tail, false);
+    let third = part(&mut all, &[op(b"abcdefgh", 8, 8), rep(8, 8)], b"end", true);
+    let block = join_parts(&[&noise[..PART], &second, &third]);
+    v.push(("parts-reach-back", block, all));
+    // The longest block, and one byte less: its parts take a few bytes each.
+    for (name, n) in [
+        ("parts-1048576", MAX_BLOCK),
+        ("parts-1048575", MAX_BLOCK - 1),
+    ] {
+        let (mut all, mut parts) = (Vec::new(), Vec::new());
+        while all.len() < n {
+            let mut ops = vec![op(b"", 65_535, 32), rep(65_535, 65_024), rep(65_535, 224)];
+            if all.is_empty() {
+                ops = vec![lits(&noise[..32]), op(b"", 32, 288), rep(32, 64_768)];
+                ops.extend([rep(32, 224), rep(32, 224)]);
+            }
+            let done: usize = ops.iter().map(|o| o.lits.len() + o.ml).sum();
+            let tail = &noise[100 * parts.len()..][..PART.min(n - all.len()) - done];
+            parts.push(part(&mut all, &ops, tail, false));
+        }
+        v.push((name, join_parts(&parts), all));
     }
     v
 }
@@ -328,9 +427,17 @@ pub fn d2() -> Vec<Vector> {
     err(&mut v, "raw-len-0", "none", 0, raw.clone(), "EmptyInput");
     err(
         &mut v,
-        "raw-len-65537",
+        "raw-len-1048577",
         "none",
-        65_537,
+        MAX_BLOCK + 1,
+        raw.clone(),
+        "InputTooLarge",
+    );
+    err(
+        &mut v,
+        "raw-len-65537-dict",
+        "small",
+        PART + 1,
         raw.clone(),
         "InputTooLarge",
     );
@@ -407,7 +514,7 @@ pub fn d2() -> Vec<Vector> {
                 .iter()
                 .position(|&t| t < FIRST_LITERAL_TOKEN)
                 .unwrap();
-            p.toks[at] = 230;
+            p.toks[at] = 227;
             p.offs.remove(0);
             bad(&format!("first-match-repeats-{lead}"), p, n, "Corrupt");
         }
@@ -419,7 +526,7 @@ pub fn d2() -> Vec<Vector> {
             bad(&format!("offset-{name}"), p, n, "Corrupt");
         }
         let (mut p, _) = make(&base, b"tail");
-        p.toks[1] = 199 + 8;
+        p.toks[1] = 196 + 8;
         bad("repeat-longer-than-offset", p, n + 1, "Corrupt");
         // One past the first byte that there is, at the first match and later.
         for (i, at) in [(0usize, 8usize), (1, 26)] {
@@ -428,13 +535,48 @@ pub fn d2() -> Vec<Vector> {
             bad(&format!("offset-past-reach-{i}"), p, n, "BadOffset");
         }
 
+        // Long matches.
+        let base = [lits(&[7; 32]), op(b"", 32, 100), rep(32, 256), rep(32, 50)];
+        let (long, n_long) = make(&base, b"tail");
+        let mut p = long.clone();
+        p.toks.pop();
+        p.n_ops -= 1;
+        bad("long-without-length", p, n_long, "Corrupt");
+        let mut p = long.clone();
+        p.offs[0] = 31;
+        bad("long-offset-31", p, n_long, "Corrupt");
+        let mut p = long.clone();
+        p.offs[0] = (32 + reach + 1) as u16;
+        bad("long-offset-past-reach", p, n_long, "BadOffset");
+        for (name, t) in [("254", 254), ("255", 255)] {
+            let mut p = long.clone();
+            p.toks[1] = t;
+            p.offs.clear();
+            bad(
+                &format!("first-match-repeats-by-{name}"),
+                p,
+                n_long,
+                "Corrupt",
+            );
+        }
+        for (name, i, b) in [("254", 6, 255), ("255", 4, 255)] {
+            let mut p = long.clone();
+            p.toks[i] = b;
+            bad(
+                &format!("long-past-raw-len-{name}"),
+                p,
+                n_long,
+                "LengthMismatch",
+            );
+        }
+
         // Ops that use more literals than there are, in a block that adds up.
         let (mut p, n2) = make(&base, b"tail");
-        p.toks.push(240 + 4);
+        p.toks.push(237 + 4);
         p.n_ops += 1;
         bad("literals-past-end", p, n2, "Corrupt");
         let mut p = good.clone();
-        p.toks.extend([239; 8]);
+        p.toks.extend([236; 8]);
         p.n_ops += 8;
         bad("literals-far-past-end", p, 200, "*");
 
@@ -455,6 +597,52 @@ pub fn d2() -> Vec<Vector> {
         p.offs.push(12);
         bad("offsets-left-over", p, n + 1, "LengthMismatch");
     }
+
+    // The parts of long blocks.
+    let first = random(16, PART);
+    let (p, e) = plan(&[], &[op(b"abcdefgh", 8, 8), rep(8, 8)], b"end", false);
+    let (last, n) = (p.assemble(), PART + e.len());
+    let good = join_parts(&[&first, &last]);
+    let mut bad = |name: &str, b: Vec<u8>, class: &str| {
+        err(&mut v, &format!("parts-{name}"), "none", n, b, class);
+    };
+    bad("no-second", good[..3 + PART].to_vec(), "Corrupt");
+    bad("half-a-length", good[..3 + PART + 2].to_vec(), "Corrupt");
+    bad("no-bytes", vec![], "Corrupt");
+    bad(
+        "one-byte-missing",
+        good[..good.len() - 1].to_vec(),
+        "Corrupt",
+    );
+    bad(
+        "one-byte-left-over",
+        [&good[..], b"!"].concat(),
+        "LengthMismatch",
+    );
+    let with = |b: &[u8]| join_parts(&[&first, b]);
+    bad("empty-second", with(&[]), "BadHeader");
+    bad("second-too-long", with(&[1; 40]), "InputTooLarge");
+    bad("op-count-0", with(&[0, 0, 1, 2]), "Unsupported");
+    bad(
+        "first-too-long",
+        [&[1, 0, 1][..], &first, &[1; 300]].concat(),
+        "InputTooLarge",
+    );
+    // The length of a part has 24 bits.
+    let mut b = good.clone();
+    b[2] = 0x81;
+    bad("length-of-24-bits", b, "Corrupt");
+    // A narrow part has nothing before it, and neither has the first part.
+    let mut q = p.clone();
+    (q.narrow, q.offs[0]) = (true, 9);
+    bad("narrow-reaches-back", with(&q.assemble()), "BadOffset");
+    let (mut q, _) = plan(&[], &[op(b"abcdefgh", 8, 8)], &first[16..], false);
+    q.offs[0] = 9;
+    bad(
+        "first-reaches-back",
+        join_parts(&[&q.assemble(), &last]),
+        "BadOffset",
+    );
 
     // The dictionary does not count for a narrow block.
     let (mut p, e) = plan(&[], &[op(b"abcdefgh", 8, 8), rep(8, 8)], b"", true);

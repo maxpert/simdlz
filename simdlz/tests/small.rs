@@ -9,7 +9,7 @@
 mod common;
 
 use common::api::{isas, merr};
-use common::format::{lits, model_decode, op, plan, token, Parts, Shape};
+use common::format::{lits, model_decode, op, plan, rep, token, Parts};
 use common::inputs::Rng;
 use simdlz::{Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa};
 
@@ -147,12 +147,7 @@ fn wrong_ops() {
                     // The same match, with the last offset.
                     let mut p = good.clone();
                     p.offs.remove(0);
-                    p.toks[1] = token(Shape {
-                        ll: 0,
-                        ml: 6,
-                        rep: true,
-                    })
-                    .unwrap();
+                    p.toks[1] = token(&rep(7, 6)).unwrap()[0];
                     assert!(decode(&p).is_err(), "{ctx}, no last offset");
                 }
             }

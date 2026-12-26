@@ -44,9 +44,9 @@ fn refused(d: &mut Decompressor, src: &[u8], dst: &mut [u8]) -> ! {
 /// 64,032 bytes from 2,001 ops, for a destination of 2,560.
 #[test]
 fn too_much_output() {
-    let mut toks = vec![230; 2001];
+    let mut toks = vec![227; 2001];
     // 32 literals, 32 bytes at a new offset, and repeats of them.
-    toks[..2].copy_from_slice(&[238, 27]);
+    toks[..2].copy_from_slice(&[235, 27]);
     let b = Parts {
         narrow: true,
         n_ops: 2001,
